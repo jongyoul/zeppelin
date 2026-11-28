@@ -38,6 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class VFSNotebookRepoTest {
@@ -128,6 +129,26 @@ class VFSNotebookRepoTest {
     notebookRepo.save(note1, AuthenticationInfo.ANONYMOUS);
     Map<String, NoteInfo> noteInfos = notebookRepo.list(AuthenticationInfo.ANONYMOUS);
     assertEquals(1, noteInfos.size());
+  }
+
+  @Test
+  void testMoveFolderDoesNotOverwriteDestination() throws IOException {
+    Note sourceNote = new Note();
+    sourceNote.setPath("/source/source-note");
+    sourceNote.setNoteParser(noteParser);
+    notebookRepo.save(sourceNote, AuthenticationInfo.ANONYMOUS);
+
+    Note destinationNote = new Note();
+    destinationNote.setPath("/destination/private-note");
+    destinationNote.setNoteParser(noteParser);
+    notebookRepo.save(destinationNote, AuthenticationInfo.ANONYMOUS);
+
+    assertThrows(IOException.class,
+        () -> notebookRepo.move("/source", "/destination", AuthenticationInfo.ANONYMOUS));
+
+    assertEquals(2, notebookRepo.list(AuthenticationInfo.ANONYMOUS).size());
+    assertEquals(destinationNote, notebookRepo.get(destinationNote.getId(),
+        destinationNote.getPath(), AuthenticationInfo.ANONYMOUS));
   }
 
   @Test

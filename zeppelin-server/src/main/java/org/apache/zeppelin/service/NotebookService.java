@@ -252,7 +252,43 @@ public class NotebookService {
     if (notePath.contains("..")) {
       throw new IOException("Note name can not contain '..'");
     }
+    NotebookPathValidator.rejectTraversalSegments(notePath);
     return notePath;
+  }
+
+  /**
+   * Normalizes a folder path to the canonical absolute form used by folder operations.
+   * Accepts paths with or without a leading slash.
+   *
+   * @param folderPath
+   * @return
+   * @throws IOException
+   */
+  String normalizeFolderPath(String folderPath) throws IOException {
+    if (folderPath == null) {
+      throw new IOException("Folder path must not be null");
+    }
+    String path = NotebookPathValidator.decodeRepeatedly(folderPath);
+    NotebookPathValidator.rejectTraversalSegments(path);
+    if (path.contains("..")) {
+      throw new IOException("Path can not contain '..'");
+    }
+    if (!path.startsWith("/")) {
+      path = "/" + path;
+    }
+    path = path.replaceAll("/{2,}", "/");
+    if (path.endsWith("/")) {
+      path = path.substring(0, path.length() - 1);
+    }
+    if (path.isEmpty() || path.indexOf('\\') >= 0) {
+      throw new IOException("Invalid folder path: " + folderPath);
+    }
+    for (String segment : path.substring(1).split("/")) {
+      if (StringUtils.isBlank(segment)) {
+        throw new IOException("Invalid folder path: " + folderPath);
+      }
+    }
+    return path;
   }
 
   public void removeNote(String noteId,
@@ -709,14 +745,22 @@ public class NotebookService {
                             ServiceContext context,
                             ServiceCallback<Void> callback) throws IOException {
 
-    if (!folderPath.startsWith("/" + NoteManager.TRASH_FOLDER)) {
+    String normalizedFolderPath = normalizeFolderPath(folderPath);
+    String trashFolderPrefix = "/" + NoteManager.TRASH_FOLDER;
+    if (!normalizedFolderPath.startsWith(trashFolderPrefix + "/")) {
       callback.onFailure(new IOException("Can not restore this folder: " + folderPath +
           " as it is not in trash folder"), context);
       return;
     }
     try {
-      String destFolderPath = folderPath.replace("/" + NoteManager.TRASH_FOLDER, "");
-      notebook.moveFolder(folderPath, destFolderPath, context.getAutheInfo());
+      FolderPermissionSnapshot authorization = checkFolderPermission(
+          normalizedFolderPath, Permission.WRITER, Message.OP.RESTORE_FOLDER, context, callback);
+      if (authorization == null) {
+        return;
+      }
+      String destFolderPath = normalizedFolderPath.substring(trashFolderPrefix.length());
+      notebook.moveFolder(normalizedFolderPath, destFolderPath, context.getAutheInfo(),
+          authorization.getMetadataVersion());
       callback.onSuccess(null, context);
     } catch (IOException e) {
       callback.onFailure(new IOException("Fail to restore folder: " + folderPath, e), context);
@@ -729,7 +773,13 @@ public class NotebookService {
                          ServiceCallback<Void> callback) throws IOException {
 
     try {
-      notebook.restoreAll(context.getAutheInfo());
+      FolderPermissionSnapshot authorization = checkFolderPermission(
+          "/" + NoteManager.TRASH_FOLDER, Permission.WRITER,
+          Message.OP.RESTORE_ALL, context, callback);
+      if (authorization == null) {
+        return;
+      }
+      notebook.restoreAll(context.getAutheInfo(), authorization.getMetadataVersion());
       callback.onSuccess(null, context);
     } catch (IOException e) {
       callback.onFailure(new IOException("Fail to restore all", e), context);
@@ -1261,17 +1311,22 @@ public class NotebookService {
                               ServiceContext context,
                               ServiceCallback<Void> callback) throws IOException {
 
-    //TODO(zjffdu) folder permission check
-    //TODO(zjffdu) folderPath is relative path, need to fix it in frontend
     LOGGER.info("Move folder {} to trash", folderPath);
 
-    String destFolderPath = "/" + NoteManager.TRASH_FOLDER + "/" + folderPath;
-    if (notebook.containsNote(destFolderPath)) {
-      destFolderPath = destFolderPath + " " +
-          TRASH_CONFLICT_TIMESTAMP_FORMATTER.format(Instant.now());
+    String sourceFolderPath = normalizeFolderPath(folderPath);
+    validateMutableFolderPath(sourceFolderPath);
+    FolderPermissionSnapshot authorization = checkFolderPermission(
+        sourceFolderPath, Permission.OWNER,
+        Message.OP.MOVE_FOLDER_TO_TRASH, context, callback);
+    if (authorization == null) {
+      return;
     }
 
-    notebook.moveFolder("/" + folderPath, destFolderPath, context.getAutheInfo());
+    String destFolderPath = findAvailableTrashPath(
+        "/" + NoteManager.TRASH_FOLDER + sourceFolderPath);
+
+    notebook.moveFolder(sourceFolderPath, destFolderPath, context.getAutheInfo(),
+        authorization.getMetadataVersion());
     callback.onSuccess(null, context);
   }
 
@@ -1279,7 +1334,13 @@ public class NotebookService {
                          ServiceCallback<Void> callback) throws IOException {
 
     try {
-      notebook.emptyTrash(context.getAutheInfo());
+      FolderPermissionSnapshot authorization = checkFolderPermission(
+          "/" + NoteManager.TRASH_FOLDER, Permission.OWNER,
+          Message.OP.EMPTY_TRASH, context, callback);
+      if (authorization == null) {
+        return;
+      }
+      notebook.emptyTrash(context.getAutheInfo(), authorization.getMetadataVersion());
       callback.onSuccess(null, context);
     } catch (IOException e) {
       callback.onFailure(e, context);
@@ -1291,7 +1352,15 @@ public class NotebookService {
                            ServiceContext context,
                            ServiceCallback<List<NoteInfo>> callback) throws IOException {
     try {
-      notebook.removeFolder(folderPath, context.getAutheInfo());
+      String normalizedFolderPath = normalizeFolderPath(folderPath);
+      validateMutableFolderPath(normalizedFolderPath);
+      FolderPermissionSnapshot authorization = checkFolderPermission(
+          normalizedFolderPath, Permission.OWNER, Message.OP.REMOVE_FOLDER, context, callback);
+      if (authorization == null) {
+        return null;
+      }
+      notebook.removeFolder(normalizedFolderPath, context.getAutheInfo(),
+          authorization.getMetadataVersion());
       List<NoteInfo> notesInfo = notebook.getNotesInfo(
               noteId -> authorizationService.isReader(noteId, context.getUserAndRoles()));
       callback.onSuccess(notesInfo, context);
@@ -1306,11 +1375,18 @@ public class NotebookService {
                            String newFolderPath,
                            ServiceContext context,
                            ServiceCallback<List<NoteInfo>> callback) throws IOException {
-    //TODO(zjffdu) folder permission check
-
     try {
-      notebook.moveFolder(normalizeNotePath(folderPath),
-              normalizeNotePath(newFolderPath), context.getAutheInfo());
+      String normalizedFolderPath = normalizeFolderPath(folderPath);
+      validateMutableFolderPath(normalizedFolderPath);
+      FolderPermissionSnapshot authorization = checkFolderPermission(
+          normalizedFolderPath, Permission.OWNER, Message.OP.FOLDER_RENAME, context, callback);
+      if (authorization == null) {
+        return null;
+      }
+      String normalizedNewFolderPath = normalizeFolderPath(newFolderPath);
+      validateMutableFolderPath(normalizedNewFolderPath);
+      notebook.moveFolder(normalizedFolderPath, normalizedNewFolderPath, context.getAutheInfo(),
+          authorization.getMetadataVersion());
       List<NoteInfo> notesInfo = notebook.getNotesInfo(
               noteId -> authorizationService.isReader(noteId, context.getUserAndRoles()));
       callback.onSuccess(notesInfo, context);
@@ -1319,6 +1395,68 @@ public class NotebookService {
       callback.onFailure(e, context);
       return null;
     }
+  }
+
+  private <T> FolderPermissionSnapshot checkFolderPermission(
+      String folderPath,
+      Permission permission,
+      Message.OP op,
+      ServiceContext context,
+      ServiceCallback<T> callback) throws IOException {
+    NoteManager.FolderSnapshot metadata = notebook.getNoteManager().getFolderSnapshot(folderPath);
+    int deniedNoteCount = 0;
+    for (NoteInfo note : metadata.getNotes()) {
+      if (!hasPermission(note.getId(), permission, context.getUserAndRoles())) {
+        deniedNoteCount++;
+      }
+    }
+    if (deniedNoteCount == 0) {
+      return new FolderPermissionSnapshot(metadata.getVersion());
+    }
+
+    LOGGER.info("Permission check failed for {} on folder {}, user {} lacks {} on {} notes",
+        op, folderPath, context.getAutheInfo().getUser(), permission, deniedNoteCount);
+    callback.onFailure(new ForbiddenException(
+        "Insufficient privileges to " + permission + " folder " + folderPath),
+        context);
+    return null;
+  }
+
+  private static final class FolderPermissionSnapshot {
+    private final long metadataVersion;
+
+    private FolderPermissionSnapshot(long metadataVersion) {
+      this.metadataVersion = metadataVersion;
+    }
+
+    private long getMetadataVersion() {
+      return metadataVersion;
+    }
+  }
+
+  private String findAvailableTrashPath(String requestedPath) {
+    if (!isNotebookPathOccupied(requestedPath)) {
+      return requestedPath;
+    }
+
+    String timestampedPath = requestedPath + " " +
+        TRASH_CONFLICT_TIMESTAMP_FORMATTER.format(Instant.now());
+    String candidatePath = timestampedPath;
+    int suffix = 2;
+    while (isNotebookPathOccupied(candidatePath)) {
+      candidatePath = timestampedPath + " " + suffix++;
+    }
+    return candidatePath;
+  }
+
+  private void validateMutableFolderPath(String folderPath) throws IOException {
+    if (("/" + NoteManager.TRASH_FOLDER).equals(folderPath)) {
+      throw new IOException("Can not mutate the trash root as a regular folder");
+    }
+  }
+
+  private boolean isNotebookPathOccupied(String path) {
+    return notebook.containsNote(path) || notebook.containsFolder(path);
   }
 
   public void spell(String noteId,
@@ -1567,4 +1705,18 @@ public class NotebookService {
     }
   }
 
+  private boolean hasPermission(String noteId, Permission permission, Set<String> userAndRoles) {
+    switch (permission) {
+      case READER:
+        return authorizationService.isReader(noteId, userAndRoles);
+      case WRITER:
+        return authorizationService.isWriter(noteId, userAndRoles);
+      case RUNNER:
+        return authorizationService.isRunner(noteId, userAndRoles);
+      case OWNER:
+        return authorizationService.isOwner(noteId, userAndRoles);
+      default:
+        return false;
+    }
+  }
 }
