@@ -35,7 +35,7 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Map;
 
-/** Authentication and integrity protection for the server-to-interpreter command channel. */
+/** Authentication and confidentiality protection for interpreter RPC channels. */
 public final class InterpreterRpcSasl {
   public static final String COMMAND_TOKEN_ENV = "ZEPPELIN_INTERPRETER_COMMAND_TOKEN";
   public static final String GROUP_COMMAND_TOKEN_ENV_PREFIX = COMMAND_TOKEN_ENV + "_GROUP_";
@@ -46,12 +46,14 @@ public final class InterpreterRpcSasl {
       "ZEPPELIN_INTERPRETER_LAUNCH_GATE_DEADLINE_EPOCH_MILLIS";
   public static final String PROTOCOL_VERSION_PROPERTY =
       "zeppelin.interpreter.security.protocol.version";
-  public static final String PROTOCOL_VERSION = "1";
+  public static final String PROTOCOL_VERSION = "2";
   public static final String MECHANISM = "DIGEST-MD5";
   public static final String PROTOCOL = "zeppelin";
   public static final String SERVER_NAME = "interpreter-command";
+  public static final String REQUIRED_QOP = "auth-conf";
+  public static final int SASL_SOCKET_TIMEOUT_MILLIS = 10_000;
   public static final Map<String, String> PROPERTIES = Map.of(
-      Sasl.QOP, "auth-int",
+      Sasl.QOP, REQUIRED_QOP,
       Sasl.SERVER_AUTH, "true");
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
@@ -99,6 +101,26 @@ public final class InterpreterRpcSasl {
     return new TSaslClientTransport(
         MECHANISM, authenticationId, PROTOCOL, SERVER_NAME, PROPERTIES,
         clientCallbackHandler(authenticationId, commandToken), delegate);
+  }
+
+  /** Rejects providers or peers that negotiated a weaker QOP than confidentiality. */
+  public static void requireConfidentiality(TSaslClientTransport transport)
+      throws SaslException {
+    Object negotiated = transport == null || transport.getSaslClient() == null
+        ? null : transport.getSaslClient().getNegotiatedProperty(Sasl.QOP);
+    if (!REQUIRED_QOP.equals(negotiated)) {
+      throw new SaslException("Interpreter RPC did not negotiate confidentiality");
+    }
+  }
+
+  /** Rejects server transports before any Thrift handler sees a request. */
+  public static void requireConfidentiality(TSaslServerTransport transport)
+      throws SaslException {
+    Object negotiated = transport == null || transport.getSaslServer() == null
+        ? null : transport.getSaslServer().getNegotiatedProperty(Sasl.QOP);
+    if (!REQUIRED_QOP.equals(negotiated)) {
+      throw new SaslException("Interpreter RPC did not negotiate confidentiality");
+    }
   }
 
   public static TSaslServerTransport.Factory serverTransportFactory(

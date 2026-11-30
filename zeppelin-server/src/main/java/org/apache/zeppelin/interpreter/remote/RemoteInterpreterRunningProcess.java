@@ -20,6 +20,7 @@ import org.apache.zeppelin.interpreter.RemoteInterpreterEventServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Optional;
@@ -97,8 +98,9 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
   }
 
   @Override
-  public void start(String userName) {
-    // assume process is externally managed. nothing to do
+  public void start(String userName) throws IOException {
+    // Persist the operator-attested exact process incarnation before init can authenticate it.
+    admitProviderIdentity();
   }
 
   @Override

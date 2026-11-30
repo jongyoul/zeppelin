@@ -48,12 +48,16 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class DockerInterpreterProcessTest {
+
+  private static final String CONTAINER_ID =
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
   protected static ZeppelinConfiguration zConf = spy(ZeppelinConfiguration.load());
 
@@ -67,7 +71,7 @@ class DockerInterpreterProcessTest {
         "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
     environment.put(InterpreterRpcSasl.COMMAND_TOKEN_ENV,
         "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD");
-    return new DockerInterpreterProcess(
+    DockerInterpreterProcess process = new DockerInterpreterProcess(
         conf,
         "interpreter-container:1.0",
         "test_intp_group",
@@ -78,6 +82,8 @@ class DockerInterpreterProcessTest {
         "zeppelin.server.hostname",
         12320,
         5000, 10);
+    process.setProviderIdentityAdmission(admitted -> { });
+    return process;
   }
 
   // Stubs docker.inspectContainer(...).state() and returns the ContainerState mock
@@ -86,7 +92,7 @@ class DockerInterpreterProcessTest {
     ContainerInfo info = mock(ContainerInfo.class);
     ContainerState state = mock(ContainerState.class);
     when(mockDocker.inspectContainer(anyString())).thenReturn(info);
-    when(info.id()).thenReturn("test-container-id");
+    when(info.id()).thenReturn(CONTAINER_ID);
     when(info.state()).thenReturn(state);
     return state;
   }
@@ -108,6 +114,25 @@ class DockerInterpreterProcessTest {
     assertEquals(1, terminations.get());
   }
 
+  @Test
+  void providerIdentityMustBePersistedBeforeContainerIsStarted() throws Exception {
+    DockerInterpreterProcess intp = spy(newProcess());
+    DockerClient mockDocker = mock(DockerClient.class);
+    doReturn(mockDocker).when(intp).createDockerClient(anyString());
+    when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
+    when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
+        .thenReturn(ContainerCreation.builder().id(CONTAINER_ID).build());
+    intp.setProviderIdentityAdmission(admitted -> {
+      assertEquals("docker:" + CONTAINER_ID, admitted.getProviderIdentity());
+      throw new IOException("simulated durable storage failure");
+    });
+
+    assertThrows(IOException.class, () -> intp.start("user1"));
+
+    verify(mockDocker, never()).startContainer(anyString());
+    verify(mockDocker).removeContainer(CONTAINER_ID);
+  }
+
   // #2: when start() fails after the container has been started, it must be rolled
   // back (kill + remove) instead of being left orphaned.
   @Test
@@ -120,14 +145,14 @@ class DockerInterpreterProcessTest {
 
     when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
-        .thenReturn(ContainerCreation.builder().id("test-container-id").build());
+        .thenReturn(ContainerCreation.builder().id(CONTAINER_ID).build());
     // Container is created and started, then preparation (the first exec) fails.
     doThrow(new DockerException("exec failed"))
         .when(mockDocker).execCreate(anyString(), any(String[].class), any());
 
     assertThrows(IOException.class, () -> intp.start("user1"));
 
-    verify(mockDocker).startContainer("test-container-id");
+    verify(mockDocker).startContainer(CONTAINER_ID);
     verify(mockDocker).killContainer(anyString());
     verify(mockDocker).removeContainer(anyString());
     assertEquals(1, terminations.get());
@@ -141,7 +166,7 @@ class DockerInterpreterProcessTest {
 
     when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
-        .thenReturn(ContainerCreation.builder().id("test-container-id").build());
+        .thenReturn(ContainerCreation.builder().id(CONTAINER_ID).build());
     // Container is created and started, then preparation (the first exec) fails.
     doThrow(new DockerException("exec failed"))
         .when(mockDocker).execCreate(anyString(), any(String[].class), any());

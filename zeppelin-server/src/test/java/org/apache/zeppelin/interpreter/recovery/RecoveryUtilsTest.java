@@ -19,7 +19,9 @@ package org.apache.zeppelin.interpreter.recovery;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.InterpreterSetting;
 import org.apache.zeppelin.interpreter.InterpreterSettingManager;
+import org.apache.zeppelin.interpreter.ManagedInterpreterGroup;
 import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchIdentity;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -27,11 +29,41 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class RecoveryUtilsTest {
+
+  @Test
+  void providerIdentityIsDurableWhileLaunchIsStillBehindItsAdmissionGate() {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    ManagedInterpreterGroup group = mock(ManagedInterpreterGroup.class);
+    RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
+    when(setting.getAllInterpreterGroups()).thenReturn(List.of(group));
+    when(group.getId()).thenReturn("group-a");
+    when(group.getInterpreterProcess()).thenReturn(process);
+    when(process.isProviderRetirementPending()).thenReturn(true);
+    when(process.getIncarnationId()).thenReturn("11111111-1111-1111-1111-111111111111");
+    when(process.getProviderIdentity()).thenReturn("docker:0123456789abcdef");
+
+    String recoveryData = RecoveryUtils.getRecoveryData(setting);
+
+    assertTrue(recoveryData.contains("docker:0123456789abcdef"));
+  }
+
+  @Test
+  void terminalProviderIdentityIsRemovedFromDurableRecoveryData() {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    ManagedInterpreterGroup group = mock(ManagedInterpreterGroup.class);
+    RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
+    when(setting.getAllInterpreterGroups()).thenReturn(List.of(group));
+    when(group.getInterpreterProcess()).thenReturn(process);
+    when(process.isProviderRetirementPending()).thenReturn(false);
+
+    assertTrue(RecoveryUtils.isEmptyRecoveryData(RecoveryUtils.getRecoveryData(setting)));
+  }
 
   @Test
   void validRecordRetiresExactLocalIncarnationWithoutRestoringAClient() {
@@ -52,7 +84,7 @@ class RecoveryUtilsTest {
   }
 
   @Test
-  void malformedAndDuplicateRecordsCannotTriggerRetirement() {
+  void malformedOrDuplicateRecordRejectsEntireDocumentBeforeRetirement() {
     Fixture fixture = new Fixture();
     List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
     String recovery = document(
@@ -63,15 +95,39 @@ class RecoveryUtilsTest {
         record("invalid", "not-a-uuid", "docker:replacement"),
         record("short", "33333333-3333-3333-3333-333333333333", "local:1"));
 
-    RecoveryUtils.restoreFromRecoveryData(recovery, "setting", fixture.manager, fixture.conf,
-        (identity, deadline) -> retired.add(identity));
+    assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
+        recovery, "setting", fixture.manager, fixture.conf,
+        (identity, deadline) -> retired.add(identity)));
 
-    assertEquals(1, retired.size());
-    assertEquals("valid", retired.get(0).getInterpreterGroupId());
+    assertTrue(retired.isEmpty());
   }
 
   @Test
-  void oneRetirementFailureDoesNotAuthorizeOrBlockAnotherRecord() {
+  void providerObservedDockerKubernetesAndYarnLocatorsArePreservedExactly() {
+    Fixture fixture = new Fixture();
+    List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
+    String recovery = document(
+        record("docker", "11111111-1111-1111-1111-111111111111",
+            "docker:0123456789abcdef"),
+        record("k8s", "22222222-2222-2222-2222-222222222222",
+            "k8s:namespace:pod-name:pod-uid-123:service-account"),
+        record("yarn", "33333333-3333-3333-3333-333333333333",
+            "yarn:application_123_0001:appattempt_123_0001_000001"));
+
+    RecoveryUtils.restoreFromRecoveryData(recovery, "setting", fixture.manager, fixture.conf,
+        (identity, deadline) -> retired.add(identity));
+
+    assertEquals(3, retired.size());
+    assertEquals(InterpreterProcessLaunchIdentity.DOCKER_CONTAINER,
+        retired.get(0).getProvider());
+    assertEquals(InterpreterProcessLaunchIdentity.KUBERNETES_POD,
+        retired.get(1).getProvider());
+    assertEquals(InterpreterProcessLaunchIdentity.YARN_APPLICATION,
+        retired.get(2).getProvider());
+  }
+
+  @Test
+  void retirementFailureStopsRecoveryAndPreservesLaterRecordsForDurableRetry() {
     Fixture fixture = new Fixture();
     List<String> attempts = new ArrayList<>();
     String recovery = document(
@@ -80,15 +136,16 @@ class RecoveryUtilsTest {
         record("second", "22222222-2222-2222-2222-222222222222",
             "local:1235:5679:901"));
 
-    RecoveryUtils.restoreFromRecoveryData(recovery, "setting", fixture.manager, fixture.conf,
+    assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
+        recovery, "setting", fixture.manager, fixture.conf,
         (identity, deadline) -> {
           attempts.add(identity.getInterpreterGroupId());
           if ("first".equals(identity.getInterpreterGroupId())) {
             throw new IOException("simulated retirement failure");
           }
-        });
+        }));
 
-    assertEquals(List.of("first", "second"), attempts);
+    assertEquals(List.of("first"), attempts);
   }
 
   @Test
@@ -96,15 +153,30 @@ class RecoveryUtilsTest {
     Fixture fixture = new Fixture();
     List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
 
-    RecoveryUtils.restoreFromRecoveryData(
-        "{\"version\":4,\"records\":[]}", "setting", fixture.manager, fixture.conf,
-        (identity, deadline) -> retired.add(identity));
+    assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
+        "{\"version\":5,\"records\":[]}", "setting", fixture.manager, fixture.conf,
+        (identity, deadline) -> retired.add(identity)));
+
+    assertTrue(retired.isEmpty());
+  }
+
+  @Test
+  void malformedAndEmptyDocumentsFailClosedBeforeRetirement() {
+    Fixture fixture = new Fixture();
+    List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
+
+    assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
+        "{", "setting", fixture.manager, fixture.conf,
+        (identity, deadline) -> retired.add(identity)));
+    assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
+        "", "setting", fixture.manager, fixture.conf,
+        (identity, deadline) -> retired.add(identity)));
 
     assertTrue(retired.isEmpty());
   }
 
   private static String document(String... records) {
-    return "{\"version\":5,\"records\":[" + String.join(",", records) + "]}";
+    return "{\"version\":6,\"records\":[" + String.join(",", records) + "]}";
   }
 
   private static String record(String groupId,
@@ -112,6 +184,8 @@ class RecoveryUtilsTest {
                                String providerIdentity) {
     return "{\"interpreterGroupId\":\"" + groupId
         + "\",\"incarnationId\":\"" + incarnationId
+        + "\",\"provider\":\""
+        + InterpreterProcessLaunchIdentity.providerForLocator(providerIdentity)
         + "\",\"providerIdentity\":\"" + providerIdentity + "\"}";
   }
 

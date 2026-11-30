@@ -183,6 +183,30 @@ public abstract class ProcessLauncher implements ExecuteResultHandler {
     return this.state == State.RUNNING;
   }
 
+  /**
+   * Returns the immutable birth identity of the process created by {@link #launch()}.
+   *
+   * <p>The standard Unix interpreter runner waits behind an owner-only release gate and then
+   * replaces itself with the interpreter JVM using {@code exec}. The operating-system PID and
+   * start instant therefore identify both the gated reservation and the eventual JVM without a
+   * process-start/metadata-persist crash window.
+   */
+  public String getLaunchedProcessIdentity() {
+    Process launched = process;
+    if (launched == null || !launched.isAlive()) {
+      return null;
+    }
+    Optional<Instant> start = launched.info().startInstant();
+    return start.map(instant -> "local:" + launched.pid() + ":"
+        + instant.getEpochSecond() + ":" + instant.getNano())
+        .orElse(null);
+  }
+
+  /** Returns true only while the originally launched PID and birth time are still current. */
+  public boolean isLaunchedProcessIdentityCurrent(String expectedIdentity) {
+    return expectedIdentity != null && expectedIdentity.equals(getLaunchedProcessIdentity());
+  }
+
   /** Returns the exact live descendant that is executing the requested interpreter main class. */
   public String getProcessIdentity(String mainClass, String interpreterGroupId) {
     Process root = process;

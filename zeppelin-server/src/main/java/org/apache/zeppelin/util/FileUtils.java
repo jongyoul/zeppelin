@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.AclEntry;
@@ -115,6 +116,7 @@ public class FileUtils {
     Files.createDirectories(parent);
     Path directory = Files.createTempDirectory(parent, prefix);
     try {
+      verifyCurrentOwner(directory);
       PosixFileAttributeView posix = Files.getFileAttributeView(
           directory, PosixFileAttributeView.class);
       if (posix != null) {
@@ -163,6 +165,76 @@ public class FileUtils {
         e.addSuppressed(cleanupFailure);
       }
       throw e;
+    }
+  }
+
+  /** Creates or tightens a configured directory so only its owner can traverse or mutate it. */
+  public static void ensureOwnerOnlyDirectory(Path directory) throws IOException {
+    if (Files.exists(directory, LinkOption.NOFOLLOW_LINKS)
+        && (Files.isSymbolicLink(directory)
+            || !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS))) {
+      throw new IOException("Owner-only directory path is not a real directory: " + directory);
+    }
+    Files.createDirectories(directory);
+    verifyCurrentOwner(directory);
+    PosixFileAttributeView posix = Files.getFileAttributeView(
+        directory, PosixFileAttributeView.class);
+    if (posix != null) {
+      Set<PosixFilePermission> permissions = EnumSet.of(
+          PosixFilePermission.OWNER_READ,
+          PosixFilePermission.OWNER_WRITE,
+          PosixFilePermission.OWNER_EXECUTE);
+      Files.setPosixFilePermissions(directory, permissions);
+      verifyOwnerOnlyPermissions(directory, permissions);
+      return;
+    }
+    AclFileAttributeView acl = Files.getFileAttributeView(directory, AclFileAttributeView.class);
+    if (acl == null) {
+      throw new IOException("File system cannot enforce an owner-only directory: " + directory);
+    }
+    UserPrincipal owner = Files.getOwner(directory);
+    AclEntry entry = AclEntry.newBuilder()
+        .setType(AclEntryType.ALLOW)
+        .setPrincipal(owner)
+        .setPermissions(EnumSet.of(
+            AclEntryPermission.READ_DATA,
+            AclEntryPermission.WRITE_DATA,
+            AclEntryPermission.APPEND_DATA,
+            AclEntryPermission.EXECUTE,
+            AclEntryPermission.DELETE_CHILD,
+            AclEntryPermission.READ_ATTRIBUTES,
+            AclEntryPermission.WRITE_ATTRIBUTES,
+            AclEntryPermission.READ_ACL,
+            AclEntryPermission.WRITE_ACL,
+            AclEntryPermission.DELETE,
+            AclEntryPermission.SYNCHRONIZE))
+        .build();
+    acl.setAcl(Collections.singletonList(entry));
+    verifyOwnerOnlyPermissions(directory, Collections.emptySet());
+  }
+
+  /** Verifies an existing regular file without following links or weakening its permissions. */
+  public static void verifyOwnerOnlyFile(Path file,
+                                         Set<PosixFilePermission> permissions)
+      throws IOException {
+    if (file == null || permissions == null || permissions.isEmpty()
+        || Files.isSymbolicLink(file)
+        || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("Owner-only file path is not a real regular file: " + file);
+    }
+    verifyCurrentOwner(file);
+    verifyOwnerOnlyPermissions(file, permissions);
+  }
+
+  private static void verifyCurrentOwner(Path path) throws IOException {
+    String userName = System.getProperty("user.name");
+    if (userName == null || userName.isBlank()) {
+      throw new IOException("Current filesystem owner is unavailable");
+    }
+    UserPrincipal current = path.getFileSystem().getUserPrincipalLookupService()
+        .lookupPrincipalByName(userName);
+    if (!Files.getOwner(path, LinkOption.NOFOLLOW_LINKS).equals(current)) {
+      throw new IOException("Filesystem object is not owned by the current user: " + path);
     }
   }
 

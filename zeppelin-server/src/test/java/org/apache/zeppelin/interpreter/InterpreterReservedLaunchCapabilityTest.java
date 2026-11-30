@@ -79,6 +79,31 @@ class InterpreterReservedLaunchCapabilityTest {
     verifyNoInteractions(pluginManager, eventServer);
   }
 
+  @Test
+  void rejectsConfiguredRunnerWithoutSecureProviderAdapter() {
+    PluginManager pluginManager = mock(PluginManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    ZeppelinConfiguration configuration = ZeppelinConfiguration.load();
+    configuration.setRunMode(ZeppelinConfiguration.RUN_MODE.LOCAL);
+    configuration.setProperty(
+        ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_REMOTE_RUNNER.getVarName(),
+        "/opt/custom/interpreter-runner");
+    InterpreterSetting setting = new InterpreterSetting.Builder()
+        .setId("setting")
+        .setName("setting")
+        .setGroup("test")
+        .setOption(new InterpreterOption())
+        .setConf(configuration)
+        .setPluginManager(pluginManager)
+        .setRemoteInterpreterEventServer(eventServer)
+        .setRecoveryStorage(mock(RecoveryStorage.class))
+        .create();
+
+    assertFalse(setting.getReservedLaunchCapability(new Properties()).isSupported());
+    assertFalse(setting.getSecureLaunchCapability(new Properties()).isSupported());
+    verifyNoInteractions(pluginManager, eventServer);
+  }
+
   private static InterpreterSetting setting(String group,
                                             InterpreterOption option,
                                             PluginManager pluginManager,

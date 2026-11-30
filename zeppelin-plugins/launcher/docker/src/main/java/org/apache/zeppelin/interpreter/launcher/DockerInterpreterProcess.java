@@ -45,6 +45,7 @@ import com.spotify.docker.client.DefaultDockerClient;
 import com.spotify.docker.client.DockerClient;
 import com.spotify.docker.client.LogStream;
 import com.spotify.docker.client.ProgressHandler;
+import com.spotify.docker.client.exceptions.ContainerNotFoundException;
 import com.spotify.docker.client.exceptions.DockerException;
 import com.spotify.docker.client.messages.Container;
 import com.spotify.docker.client.messages.ContainerConfig;
@@ -257,6 +258,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       final ContainerCreation containerCreation
           = docker.createContainer(containerConfig, containerName);
       containerId = containerCreation.id();
+      admitProviderIdentity();
 
       // Start container
       docker.startContainer(containerId);
@@ -414,6 +416,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
   @Override
   public void stop() {
+    boolean terminal = false;
     try {
       if (isRunning()) {
         LOGGER.info("Kill interpreter process");
@@ -427,11 +430,15 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
         }
       }
       try {
+        String retirementTarget = StringUtils.isBlank(containerId) ? containerName : containerId;
         // Kill container
-        docker.killContainer(containerName);
+        docker.killContainer(retirementTarget);
 
         // Remove container
-        docker.removeContainer(containerName);
+        docker.removeContainer(retirementTarget);
+        terminal = true;
+      } catch (ContainerNotFoundException e) {
+        terminal = true;
       } catch (InterruptedException e) {
         LOGGER.error(e.getMessage(), e);
         // Restore interrupted state...
@@ -444,14 +451,21 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     } finally {
       callbackToken = null;
       commandToken = null;
+      if (terminal) {
+        markProviderIdentityTerminal();
+      }
       notifyTermination();
     }
   }
 
   // Best-effort removal of a container that was (partially) created during start().
   private void cleanupContainerQuietly() {
+    String retirementTarget = StringUtils.isBlank(containerId) ? containerName : containerId;
+    boolean terminal = false;
     try {
-      docker.killContainer(containerName);
+      docker.killContainer(retirementTarget);
+    } catch (ContainerNotFoundException e) {
+      terminal = true;
     } catch (InterruptedException e) {
       LOGGER.warn("Interrupted while killing container {} during cleanup", containerName, e);
       Thread.currentThread().interrupt();
@@ -460,12 +474,18 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     }
 
     try {
-      docker.removeContainer(containerName);
+      docker.removeContainer(retirementTarget);
+      terminal = true;
+    } catch (ContainerNotFoundException e) {
+      terminal = true;
     } catch (InterruptedException e) {
       LOGGER.warn("Interrupted while removing container {} during cleanup", containerName, e);
       Thread.currentThread().interrupt();
     } catch (DockerException e) {
       LOGGER.warn("Failed to remove container {} during cleanup", containerName, e);
+    }
+    if (terminal) {
+      markProviderIdentityTerminal();
     }
   }
 

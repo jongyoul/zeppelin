@@ -23,6 +23,7 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
@@ -35,6 +36,10 @@ import org.slf4j.LoggerFactory;
 
 import io.fabric8.kubernetes.client.DefaultKubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.api.model.DeleteOptions;
+import io.fabric8.kubernetes.api.model.DeleteOptionsBuilder;
+import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.PreconditionsBuilder;
 
 /**
  * Interpreter Launcher which use shell script to launch the interpreter process.
@@ -150,6 +155,51 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
       env.put(InterpreterRpcSasl.COMMAND_TOKEN_ENV, context.getIntpCommandToken());
     }
     return env;
+  }
+
+  @Override
+  public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
+                                     long deadlineNanos) throws IOException {
+    if (!InterpreterProcessLaunchIdentity.KUBERNETES_POD.equals(identity.getProvider())) {
+      super.retireRecoveredProcess(identity, deadlineNanos);
+      return;
+    }
+    String[] fields = identity.getLocator().split(":", -1);
+    if (fields.length != 5 || !"k8s".equals(fields[0])
+        || fields[1].isBlank() || fields[2].isBlank() || fields[3].isBlank()) {
+      throw new IOException("Kubernetes interpreter retirement locator is invalid");
+    }
+    String namespace = fields[1];
+    String podName = fields[2];
+    String expectedUid = fields[3];
+    DeleteOptions options = new DeleteOptionsBuilder()
+        .withPreconditions(new PreconditionsBuilder().withUid(expectedUid).build())
+        .build();
+    boolean deleteIssued = false;
+    while (System.nanoTime() < deadlineNanos) {
+      Pod pod = client.pods().inNamespace(namespace).withName(podName).get();
+      if (pod == null) {
+        return;
+      }
+      if (pod.getMetadata() == null
+          || !expectedUid.equals(pod.getMetadata().getUid())) {
+        // The exact recorded pod is terminal. Never delete an ABA replacement.
+        return;
+      }
+      if (!deleteIssued) {
+        String path = "/api/v1/namespaces/" + namespace + "/pods/" + podName;
+        client.raw(path, "DELETE", options);
+        deleteIssued = true;
+      }
+      try {
+        Thread.sleep(Math.min(250, Math.max(1, TimeUnit.NANOSECONDS.toMillis(
+            deadlineNanos - System.nanoTime()))));
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while retiring Kubernetes interpreter", e);
+      }
+    }
+    throw new IOException("Kubernetes interpreter pod did not terminate before deadline");
   }
 
 }

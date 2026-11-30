@@ -19,6 +19,7 @@ package org.apache.zeppelin.interpreter.recovery;
 
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.permission.FsPermission;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.InterpreterSetting;
 import org.apache.zeppelin.interpreter.InterpreterSettingManager;
@@ -64,6 +65,15 @@ public class FileSystemRecoveryStorage extends RecoveryStorage {
     this.recoveryDir = this.fs.makeQualified(new Path(recoveryDirProperty));
     LOGGER.info("Using folder {} to store recovery data", recoveryDir);
     this.fs.tryMkDir(recoveryDir);
+    FsPermission directoryPermission = FsPermission.createImmutable((short) 0700);
+    this.fs.getFs().setPermission(recoveryDir, directoryPermission);
+    org.apache.hadoop.fs.FileStatus directoryStatus = this.fs.getFs().getFileStatus(recoveryDir);
+    if (!directoryStatus.isDirectory() || directoryStatus.isSymlink()
+        || !directoryPermission.equals(directoryStatus.getPermission())
+        || !UserGroupInformation.getCurrentUser().getShortUserName().equals(
+            directoryStatus.getOwner())) {
+      throw new IOException("Recovery directory is not an owner-only filesystem object");
+    }
   }
 
   @Override
@@ -83,6 +93,12 @@ public class FileSystemRecoveryStorage extends RecoveryStorage {
     LOGGER.debug("Updating recovery data of {} with {} bytes",
         interpreterSettingName, recoveryData.length());
     Path recoveryFile = new Path(recoveryDir, interpreterSettingName + ".recovery");
+    if (RecoveryUtils.isEmptyRecoveryData(recoveryData)) {
+      if (!fs.getFs().delete(recoveryFile, false) && fs.getFs().exists(recoveryFile)) {
+        throw new IOException("Unable to remove terminal interpreter recovery metadata");
+      }
+      return;
+    }
     fs.writeFile(recoveryData, recoveryFile, true,
         EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
     FsPermission actual = fs.getFs().getFileStatus(recoveryFile).getPermission();
@@ -98,16 +114,27 @@ public class FileSystemRecoveryStorage extends RecoveryStorage {
     List<Path> paths = fs.list(new Path(recoveryDir + "/*.recovery"));
 
     for (Path path : paths) {
-      FsPermission actual = fs.getFs().getFileStatus(path).getPermission();
-      if (!FsPermission.createImmutable((short) 0600).equals(actual)) {
+      org.apache.hadoop.fs.FileStatus status = fs.getFs().getFileStatus(path);
+      FsPermission actual = status.getPermission();
+      if (!status.isFile() || status.isSymlink()
+          || !UserGroupInformation.getCurrentUser().getShortUserName().equals(status.getOwner())
+          || !FsPermission.createImmutable((short) 0600).equals(actual)) {
         throw new IOException("Refusing recovery metadata without owner-only permissions");
       }
       String fileName = path.getName();
       String interpreterSettingName = fileName.substring(0,
           fileName.length() - ".recovery".length());
       String recoveryContent = fs.readFile(path);
-      clients.putAll(RecoveryUtils.restoreFromRecoveryData(
-              recoveryContent, interpreterSettingName, interpreterSettingManager, zConf));
+      try {
+        clients.putAll(RecoveryUtils.restoreFromRecoveryData(
+                recoveryContent, interpreterSettingName, interpreterSettingManager, zConf));
+      } catch (RuntimeException e) {
+        throw new IOException(
+            "Interpreter recovery reconciliation did not reach terminal state", e);
+      }
+      if (!fs.getFs().delete(path, false) && fs.getFs().exists(path)) {
+        throw new IOException("Unable to remove reconciled interpreter recovery metadata");
+      }
     }
 
     return clients;

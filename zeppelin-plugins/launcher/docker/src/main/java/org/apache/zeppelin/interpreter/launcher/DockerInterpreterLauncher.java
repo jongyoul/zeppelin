@@ -16,13 +16,20 @@
  */
 package org.apache.zeppelin.interpreter.launcher;
 
+import com.spotify.docker.client.DefaultDockerClient;
+import com.spotify.docker.client.DockerClient;
+import com.spotify.docker.client.exceptions.ContainerNotFoundException;
+import com.spotify.docker.client.exceptions.DockerException;
+import com.spotify.docker.client.messages.ContainerInfo;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Interpreter Launcher which use shell script to launch the interpreter process.
@@ -80,5 +87,69 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
 
   boolean isFlink() {
     return "flink".equalsIgnoreCase(context.getInterpreterSettingName());
+  }
+
+  @Override
+  public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
+                                     long deadlineNanos) throws IOException {
+    if (!InterpreterProcessLaunchIdentity.DOCKER_CONTAINER.equals(identity.getProvider())
+        || !identity.getLocator().matches("docker:[0-9a-f]{12,64}")) {
+      super.retireRecoveredProcess(identity, deadlineNanos);
+      return;
+    }
+    String containerId = identity.getLocator().substring("docker:".length());
+    DockerClient client = DefaultDockerClient.builder()
+        .uri(URI.create(zConf.getString(
+            ZeppelinConfiguration.ConfVars.ZEPPELIN_DOCKER_HOST))).build();
+    try {
+      IOException lastFailure = null;
+      while (System.nanoTime() < deadlineNanos) {
+        try {
+          ContainerInfo info = client.inspectContainer(containerId);
+          if (!containerId.equals(info.id())) {
+            throw new IOException("Docker interpreter identity was replaced");
+          }
+        } catch (ContainerNotFoundException e) {
+          return;
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IOException("Interrupted while retiring Docker interpreter", e);
+        } catch (DockerException e) {
+          lastFailure = new IOException("Docker interpreter inspection failed", e);
+        }
+        try {
+          client.killContainer(containerId);
+        } catch (ContainerNotFoundException e) {
+          return;
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IOException("Interrupted while killing Docker interpreter", e);
+        } catch (DockerException e) {
+          lastFailure = new IOException("Docker interpreter kill failed", e);
+        }
+        try {
+          client.removeContainer(containerId);
+        } catch (ContainerNotFoundException e) {
+          return;
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IOException("Interrupted while removing Docker interpreter", e);
+        } catch (DockerException e) {
+          lastFailure = new IOException("Docker interpreter removal failed", e);
+        }
+        try {
+          Thread.sleep(Math.min(250, Math.max(1, TimeUnit.NANOSECONDS.toMillis(
+              deadlineNanos - System.nanoTime()))));
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IOException("Interrupted while retiring Docker interpreter", e);
+        }
+      }
+      throw lastFailure == null
+          ? new IOException("Docker interpreter did not terminate before deadline")
+          : lastFailure;
+    } finally {
+      client.close();
+    }
   }
 }

@@ -112,9 +112,10 @@ class K8sRemoteInterpreterProcessTest {
   @Test
   void providerIdentityRejectsSameNamePodReplacement() {
     K8sRemoteInterpreterProcess intp = spy(createProcessForLabelTest());
-    String original = "k8s:original-uid:default:default";
+    String original = "k8s:default:interpreter:original-uid:default";
     intp.setBootstrapProviderIdentityForTesting(original);
-    doReturn("k8s:replacement-uid:default:default").when(intp).observeProviderIdentity();
+    doReturn("k8s:default:interpreter:replacement-uid:default")
+        .when(intp).observeProviderIdentity();
     doReturn(true).when(intp).isAlive();
     doReturn(true).when(intp).isAuthenticatedCommandEndpointCurrent();
 
@@ -481,6 +482,7 @@ class K8sRemoteInterpreterProcessTest {
         10,
         false,
         true);
+    intp.setProviderIdentityAdmission(admitted -> { });
     ExecutorService service = Executors.newFixedThreadPool(1);
     service
       .submit(new PodStatusSimulator(client, intp.getInterpreterNamespace(), intp.getPodName(), intp));
@@ -497,6 +499,32 @@ class K8sRemoteInterpreterProcessTest {
             || InterpreterRpcSasl.COMMAND_TOKEN_ENV.equals(env.getName())));
     assertTrue(pod.getSpec().getInitContainers().stream()
         .anyMatch(container -> "zeppelin-bootstrap-init".equals(container.getName())));
+  }
+
+  @Test
+  void providerIdentityMustBePersistedBeforeBootstrapSecretIsCreated() {
+    Properties properties = new Properties();
+    Map<String, String> envs = new HashMap<>();
+    envs.put("SERVICE_DOMAIN", "mydomain");
+    addBootstrapCredentials(envs);
+    URL url = Thread.currentThread().getContextClassLoader()
+        .getResource("k8s-specs/interpreter-spec.yaml");
+    K8sRemoteInterpreterProcess intp = new K8sRemoteInterpreterProcess(
+        client, "default", new File(url.getPath()), "interpreter-container:1.0",
+        "shared_process", "spark", "myspark", properties, envs,
+        "zeppelin.server.service", 12320, false, "spark-container:1.0",
+        10000, 10, false, true);
+    intp.setProviderIdentityAdmission(admitted -> {
+      assertTrue(admitted.getProviderIdentity().startsWith("k8s:default:"));
+      throw new IOException("simulated durable storage failure");
+    });
+
+    assertThrows(IOException.class, () -> intp.start("TestUser"));
+
+    assertNull(client.pods().inNamespace(intp.getInterpreterNamespace())
+        .withName(intp.getPodName()).get());
+    assertTrue(client.secrets().inNamespace(intp.getInterpreterNamespace()).list()
+        .getItems().isEmpty());
   }
 
   @Test
@@ -528,6 +556,7 @@ class K8sRemoteInterpreterProcessTest {
         10,
         false,
         true);
+    intp.setProviderIdentityAdmission(admitted -> { });
     PodStatusSimulator podStatusSimulator = new PodStatusSimulator(client, intp.getInterpreterNamespace(), intp.getPodName(), intp);
     podStatusSimulator.setSecondPhase("Failed");
     podStatusSimulator.setSuccessfulStart(false);
@@ -574,6 +603,7 @@ class K8sRemoteInterpreterProcessTest {
         10,
         false,
         false);
+    intp.setProviderIdentityAdmission(admitted -> { });
     PodStatusSimulator podStatusSimulator = new PodStatusSimulator(client, intp.getInterpreterNamespace(), intp.getPodName(), intp);
     podStatusSimulator.setFirstPhase("Pending");
     podStatusSimulator.setSecondPhase("Pending");

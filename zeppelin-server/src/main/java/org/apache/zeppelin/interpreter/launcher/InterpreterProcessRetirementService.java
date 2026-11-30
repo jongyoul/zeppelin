@@ -18,12 +18,9 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import java.io.IOException;
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
-
-import org.apache.zeppelin.interpreter.remote.RemoteInterpreterServer;
 
 /** Bounded retirement of one provider-observed interpreter incarnation. */
 public final class InterpreterProcessRetirementService {
@@ -38,13 +35,14 @@ public final class InterpreterProcessRetirementService {
   interface ProcessReference {
     Optional<Instant> startInstant();
 
-    Optional<String[]> arguments();
-
     boolean isAlive();
 
     boolean destroy();
 
     boolean destroyForcibly();
+
+    default void destroyDescendantsForcibly() {
+    }
   }
 
   private final ProcessAccess processAccess;
@@ -76,14 +74,10 @@ public final class InterpreterProcessRetirementService {
     if (observedStart.isEmpty() || !locator.startInstant.equals(observedStart.get())) {
       throw new IOException("Interpreter process identity no longer matches");
     }
-    Optional<String[]> observedArguments = process.arguments();
-    if (observedArguments.isEmpty()
-        || !Arrays.asList(observedArguments.get()).contains(
-            RemoteInterpreterServer.class.getName())
-        || !Arrays.asList(observedArguments.get()).contains(identity.getInterpreterGroupId())) {
-      throw new IOException("Interpreter process group identity no longer matches");
-    }
-
+    // An exec keeps the admitted PID and birth time while replacing the gated shell with the
+    // interpreter JVM (and may briefly pass through spark-submit). The exact birth identity is the
+    // authority; command-line reconstruction would create an unretirable crash window.
+    process.destroyDescendantsForcibly();
     process.destroy();
     long gracefulDeadline = Math.min(
         absoluteDeadlineNanos, saturatingAdd(System.nanoTime(), MAX_GRACEFUL_NANOS));
@@ -93,6 +87,7 @@ public final class InterpreterProcessRetirementService {
     if (System.nanoTime() >= absoluteDeadlineNanos) {
       throw new IOException("Interpreter retirement deadline reached");
     }
+    process.destroyDescendantsForcibly();
     process.destroyForcibly();
     if (!waitForExit(process, absoluteDeadlineNanos)) {
       throw new IOException("Interpreter process did not stop before deadline");
@@ -164,11 +159,6 @@ public final class InterpreterProcessRetirementService {
     }
 
     @Override
-    public Optional<String[]> arguments() {
-      return handle.info().arguments();
-    }
-
-    @Override
     public boolean isAlive() {
       return handle.isAlive();
     }
@@ -181,6 +171,13 @@ public final class InterpreterProcessRetirementService {
     @Override
     public boolean destroyForcibly() {
       return handle.destroyForcibly();
+    }
+
+    @Override
+    public void destroyDescendantsForcibly() {
+      try (java.util.stream.Stream<ProcessHandle> descendants = handle.descendants()) {
+        descendants.forEach(ProcessHandle::destroyForcibly);
+      }
     }
   }
 }

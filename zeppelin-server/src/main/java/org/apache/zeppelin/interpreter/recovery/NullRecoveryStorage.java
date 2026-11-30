@@ -22,34 +22,37 @@ import org.apache.zeppelin.interpreter.InterpreterSettingManager;
 import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
 
 import java.io.IOException;
-import java.util.HashMap;
 import java.util.Map;
 
 
 /**
- * RecoveryStorage that do nothing, used when recovery is not enabled.
- *
+ * RecoveryStorage used when process reconnection is disabled. Security retirement metadata is
+ * still durable: restart reconciliation terminates surviving provider incarnations instead of
+ * reconnecting them with stale credentials.
  */
 public class NullRecoveryStorage extends RecoveryStorage {
+
+  private final LocalRecoveryStorage retirementStorage;
 
   public NullRecoveryStorage(ZeppelinConfiguration zConf,
                              InterpreterSettingManager interpreterSettingManager)
       throws IOException {
     super(zConf);
+    this.retirementStorage = new LocalRecoveryStorage(zConf, interpreterSettingManager);
   }
 
   @Override
   public void onInterpreterClientStart(InterpreterClient client) throws IOException {
-
+    retirementStorage.onInterpreterClientStart(client);
   }
 
   @Override
   public void onInterpreterClientStop(InterpreterClient client) throws IOException {
-
+    retirementStorage.onInterpreterClientStop(client);
   }
 
   @Override
   public Map<String, InterpreterClient> restore() throws IOException {
-    return new HashMap<>();
+    return retirementStorage.restore();
   }
 }

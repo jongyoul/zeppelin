@@ -66,6 +66,7 @@ class InterpreterProcessRetirementServiceTest {
 
     assertTrue(process.destroyed);
     assertTrue(process.destroyedForcibly);
+    assertTrue(process.descendantsDestroyedForcibly);
     assertFalse(process.alive);
   }
 
@@ -86,6 +87,7 @@ class InterpreterProcessRetirementServiceTest {
     private boolean alive = true;
     private boolean destroyed;
     private boolean destroyedForcibly;
+    private boolean descendantsDestroyedForcibly;
     private boolean exitOnForce;
 
     private FakeProcess(Instant start, String group) {
@@ -96,13 +98,6 @@ class InterpreterProcessRetirementServiceTest {
     @Override
     public Optional<Instant> startInstant() {
       return Optional.of(start);
-    }
-
-    @Override
-    public Optional<String[]> arguments() {
-      return Optional.of(new String[] {
-          "org.apache.zeppelin.interpreter.remote.RemoteInterpreterServer", group
-      });
     }
 
     @Override
@@ -123,6 +118,11 @@ class InterpreterProcessRetirementServiceTest {
         alive = false;
       }
       return true;
+    }
+
+    @Override
+    public void destroyDescendantsForcibly() {
+      descendantsDestroyedForcibly = true;
     }
   }
 }

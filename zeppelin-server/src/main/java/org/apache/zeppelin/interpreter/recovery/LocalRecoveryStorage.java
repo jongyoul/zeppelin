@@ -59,6 +59,8 @@ public class LocalRecoveryStorage extends RecoveryStorage {
     if (!this.recoveryDir.isDirectory()) {
       throw new IOException("Recovery dir " + this.recoveryDir.getAbsolutePath() + " is not a directory");
     }
+    org.apache.zeppelin.util.FileUtils.ensureOwnerOnlyDirectory(
+        this.recoveryDir.toPath());
     this.interpreterSettingManager = interpreterSettingManager;
   }
 
@@ -76,13 +78,27 @@ public class LocalRecoveryStorage extends RecoveryStorage {
   public Map<String, InterpreterClient> restore() throws IOException {
     Map<String, InterpreterClient> clients = new HashMap<>();
     File[] recoveryFiles = recoveryDir.listFiles(file -> file.getName().endsWith(".recovery"));
+    if (recoveryFiles == null) {
+      throw new IOException("Unable to enumerate interpreter recovery metadata");
+    }
     for (File recoveryFile : recoveryFiles) {
+      org.apache.zeppelin.util.FileUtils.verifyOwnerOnlyFile(
+          recoveryFile.toPath(),
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
       String fileName = recoveryFile.getName();
       String interpreterSettingName = fileName.substring(0,
               fileName.length() - ".recovery".length());
       String recoveryData = org.apache.zeppelin.util.FileUtils.readFromFile(recoveryFile);
-      clients.putAll(RecoveryUtils.restoreFromRecoveryData(
-              recoveryData, interpreterSettingName, interpreterSettingManager, zConf));
+      try {
+        clients.putAll(RecoveryUtils.restoreFromRecoveryData(
+                recoveryData, interpreterSettingName, interpreterSettingManager, zConf));
+      } catch (RuntimeException e) {
+        throw new IOException(
+            "Interpreter recovery reconciliation did not reach terminal state", e);
+      }
+      if (!recoveryFile.delete() && recoveryFile.exists()) {
+        throw new IOException("Unable to remove reconciled interpreter recovery metadata");
+      }
     }
 
     return clients;
@@ -95,6 +111,12 @@ public class LocalRecoveryStorage extends RecoveryStorage {
     LOGGER.debug("Updating recovery data of {} with {} bytes",
         interpreterSettingName, recoveryData.length());
     File recoveryFile = new File(recoveryDir, interpreterSettingName + ".recovery");
+    if (RecoveryUtils.isEmptyRecoveryData(recoveryData)) {
+      if (!recoveryFile.delete() && recoveryFile.exists()) {
+        throw new IOException("Unable to remove terminal interpreter recovery metadata");
+      }
+      return;
+    }
     org.apache.zeppelin.util.FileUtils.atomicWriteToFile(recoveryData, recoveryFile,
         EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
   }

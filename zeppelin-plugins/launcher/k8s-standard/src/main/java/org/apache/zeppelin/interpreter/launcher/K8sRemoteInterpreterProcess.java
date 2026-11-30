@@ -38,7 +38,6 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterManagedProcess;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
-import org.apache.zeppelin.interpreter.remote.RemoteInterpreterServer;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -50,12 +49,15 @@ import com.hubspot.jinjava.Jinjava;
 
 import io.fabric8.kubernetes.api.model.Container;
 import io.fabric8.kubernetes.api.model.ContainerBuilder;
+import io.fabric8.kubernetes.api.model.DeleteOptions;
+import io.fabric8.kubernetes.api.model.DeleteOptionsBuilder;
 import io.fabric8.kubernetes.api.model.EnvVarBuilder;
 import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.api.model.OwnerReference;
 import io.fabric8.kubernetes.api.model.OwnerReferenceBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodStatus;
+import io.fabric8.kubernetes.api.model.PreconditionsBuilder;
 import io.fabric8.kubernetes.api.model.Secret;
 import io.fabric8.kubernetes.api.model.SecretBuilder;
 import io.fabric8.kubernetes.api.model.VolumeBuilder;
@@ -213,7 +215,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       createBootstrapSecretForPod();
     } catch (IOException | RuntimeException e) {
       try {
-        apply(specTemplates, true, templateProperties);
+        retireStartupPod(bootstrapBindingDeadlineNanos);
       } catch (IOException | RuntimeException cleanupFailure) {
         e.addSuppressed(cleanupFailure);
       }
@@ -265,25 +267,21 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
 
   @Override
   public void stop() {
-    super.stop();
-    // WATCH for soft shutdown
-    PodPhaseWatcher podWatcher = new PodPhaseWatcher(phase -> StringUtils.equalsAny(phase, "Succeeded", "Failed"));
-    try (Watch watch = client.pods().inNamespace(interpreterNamespace).withName(podName).watch(podWatcher)) {
-      if (!podWatcher.getCountDownLatch().await(RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500L,
-          TimeUnit.MILLISECONDS)) {
-        LOGGER.warn("Pod {} doesn't terminate in time", podName);
-      }
-    } catch (InterruptedException e) {
-      LOGGER.error("Interruption received while waiting for stop.", e);
-      processStopped("Stop process was interrupted during termination");
-      Thread.currentThread().interrupt();
+    long nowNanos = System.nanoTime();
+    long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1, getConnectTimeout()));
+    long retirementDeadlineNanos = nowNanos + timeoutNanos;
+    if (retirementDeadlineNanos < nowNanos) {
+      retirementDeadlineNanos = Long.MAX_VALUE;
     }
-    Properties templateProperties = getTemplateBindings(null);
-    // delete pod
+    boolean terminal = false;
+    // Closing the authenticated command clients is non-blocking. Pod deletion then uses the one
+    // caller budget and a UID precondition; no name-based fallback can delete an ABA replacement.
+    super.close();
     try {
-      apply(specTemplates, true, templateProperties);
-    } catch (IOException e) {
-      LOGGER.info("Error on removing interpreter pod", e);
+      retireExactPod(retirementDeadlineNanos);
+      terminal = true;
+    } catch (IOException | RuntimeException e) {
+      LOGGER.warn("Kubernetes interpreter remains pending durable retirement", e);
     } finally {
       deleteBootstrapSecret();
       callbackToken = null;
@@ -297,12 +295,81 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
         LOGGER.info("Error on closing Port Forwarding", e);
       }
     }
+    if (terminal) {
+      markProviderIdentityTerminal();
+    }
+    notifyTermination();
+    if (!terminal) {
+      throw new IllegalStateException(
+          "Kubernetes interpreter remains pending durable retirement");
+    }
+  }
+
+  private void retireExactPod(long deadlineNanos) throws IOException {
+    if (StringUtils.isBlank(bootstrapPodUid)) {
+      throw new IOException("Kubernetes interpreter pod UID is unavailable for retirement");
+    }
+    DeleteOptions options = new DeleteOptionsBuilder()
+        .withPreconditions(new PreconditionsBuilder().withUid(bootstrapPodUid).build())
+        .build();
+    boolean deleteIssued = false;
+    while (System.nanoTime() < deadlineNanos) {
+      Pod pod;
+      try {
+        pod = client.pods().inNamespace(interpreterNamespace).withName(podName).get();
+      } catch (RuntimeException e) {
+        throw new IOException("Unable to observe Kubernetes interpreter retirement", e);
+      }
+      if (pod == null || pod.getMetadata() == null
+          || !bootstrapPodUid.equals(pod.getMetadata().getUid())) {
+        return;
+      }
+      if (!deleteIssued) {
+        String path = "/api/v1/namespaces/" + interpreterNamespace + "/pods/" + podName;
+        try {
+          client.raw(path, "DELETE", options);
+        } catch (RuntimeException e) {
+          throw new IOException("Unable to delete exact Kubernetes interpreter pod", e);
+        }
+        deleteIssued = true;
+      }
+      try {
+        Thread.sleep(Math.min(250, Math.max(1, TimeUnit.NANOSECONDS.toMillis(
+            deadlineNanos - System.nanoTime()))));
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while retiring Kubernetes interpreter pod", e);
+      }
+    }
+    throw new IOException("Kubernetes interpreter pod did not terminate before deadline");
+  }
+
+  private void retireStartupPod(long deadlineNanos) throws IOException {
+    if (StringUtils.isBlank(bootstrapPodUid)) {
+      Pod pod;
+      try {
+        pod = client.pods().inNamespace(interpreterNamespace).withName(podName).get();
+      } catch (RuntimeException e) {
+        throw new IOException("Unable to observe failed Kubernetes interpreter launch", e);
+      }
+      if (pod == null) {
+        return;
+      }
+      if (pod.getMetadata() == null || StringUtils.isBlank(pod.getMetadata().getUid())) {
+        throw new IOException("Failed Kubernetes interpreter launch has no provider UID");
+      }
+      bootstrapPodUid = pod.getMetadata().getUid();
+    }
+    retireExactPod(deadlineNanos);
   }
 
   @Override
   public boolean isAlive() {
     final String podPhase = getPodPhase();
     boolean alive = "Pending".equalsIgnoreCase(podPhase) || "Running".equalsIgnoreCase(podPhase);
+    if (StringUtils.equalsAnyIgnoreCase(podPhase, "Succeeded", "Failed")) {
+      markProviderIdentityTerminal();
+    }
     if (!alive && started.get()) {
       processStopped("Interpreter pod exited with phase " + podPhase);
     }
@@ -340,11 +407,12 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
   private static String providerIdentity(Pod pod) {
     if (pod == null || pod.getMetadata() == null || pod.getSpec() == null
         || StringUtils.isAnyBlank(pod.getMetadata().getUid(), pod.getMetadata().getNamespace(),
-            pod.getSpec().getServiceAccountName())) {
+            pod.getMetadata().getName(), pod.getSpec().getServiceAccountName())) {
       return null;
     }
-    return "k8s:" + pod.getMetadata().getUid() + ":"
-        + pod.getMetadata().getNamespace() + ":" + pod.getSpec().getServiceAccountName();
+    return "k8s:" + pod.getMetadata().getNamespace() + ":"
+        + pod.getMetadata().getName() + ":" + pod.getMetadata().getUid() + ":"
+        + pod.getSpec().getServiceAccountName();
   }
 
   public String getPodPhase() {
@@ -455,6 +523,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     secret.getMetadata().setOwnerReferences(java.util.Collections.singletonList(owner));
     bootstrapPodUid = podUid;
     bootstrapProviderIdentity = providerIdentity;
+    admitProviderIdentity();
     try {
       Secret created = client.secrets().inNamespace(interpreterNamespace)
           .resource(secret).create();

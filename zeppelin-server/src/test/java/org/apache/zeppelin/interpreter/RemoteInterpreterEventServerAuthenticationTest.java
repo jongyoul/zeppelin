@@ -46,6 +46,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.net.Socket;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -182,10 +183,17 @@ class RemoteInterpreterEventServerAuthenticationTest {
     eventServer.bindCallbackCredential(GROUP_ID, processToken, process);
     eventServer.start();
 
+    RegisterInfo registration = new RegisterInfo("127.0.0.1", 12345, GROUP_ID);
+    try (RemoteInterpreterEventClient bootstrapClient = new RemoteInterpreterEventClient(
+        eventServer.getHost(), eventServer.getPort(), 1, GROUP_ID, processToken)) {
+      assertThrows(RuntimeException.class,
+          () -> bootstrapClient.registerInterpreterProcess(registration));
+    }
+    String runtimeToken = RemoteInterpreterEventClient.deriveRuntimeCallbackToken(
+        processToken, registration);
     processClient = new RemoteInterpreterEventClient(
-        eventServer.getHost(), eventServer.getPort(), 1, GROUP_ID, processToken);
-    processClient.registerInterpreterProcess(
-        new RegisterInfo("127.0.0.1", 12345, GROUP_ID));
+        eventServer.getHost(), eventServer.getPort(), 1, GROUP_ID, runtimeToken);
+    processClient.registerInterpreterProcess(registration);
   }
 
   @AfterEach
@@ -283,6 +291,20 @@ class RemoteInterpreterEventServerAuthenticationTest {
   }
 
   @Test
+  void partialSaslFrameIsClosedByFiniteServerReadDeadline() throws Exception {
+    try (Socket socket = new Socket(eventServer.getHost(), eventServer.getPort())) {
+      socket.setSoTimeout(
+          org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl
+              .SASL_SOCKET_TIMEOUT_MILLIS + 2_000);
+      socket.getOutputStream().write(0);
+      socket.getOutputStream().flush();
+      while (socket.getInputStream().read() != -1) {
+        // A SASL error frame may precede EOF; the finite deadline must still close the socket.
+      }
+    }
+  }
+
+  @Test
   void executionCredentialUsesAuthenticatedSubjectAndRoleThroughNotebookServer()
       throws Exception {
     RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
@@ -372,6 +394,40 @@ class RemoteInterpreterEventServerAuthenticationTest {
         new RegisterInfo("127.0.0.1\nforged", 12345, GROUP_ID)));
     assertThrows(RuntimeException.class, () -> processClient.registerInterpreterProcess(
         new RegisterInfo("127.0.0.2", 12346, GROUP_ID)));
+  }
+
+  @Test
+  void registrationRevokesBootstrapAndRequiresRuntimeReauthentication() {
+    String secondBootstrap = eventServer.issueCallbackToken(OTHER_GROUP_ID);
+    RemoteInterpreterProcess secondProcess = mock(RemoteInterpreterProcess.class);
+    ManagedInterpreterGroup secondGroup = mock(ManagedInterpreterGroup.class);
+    InterpreterSetting secondSetting = mock(InterpreterSetting.class);
+    when(secondProcess.getInterpreterGroupId()).thenReturn(OTHER_GROUP_ID);
+    when(secondProcess.getIncarnationId())
+        .thenReturn("33333333-3333-3333-3333-333333333333");
+    when(secondProcess.getProviderIdentity()).thenReturn("local:4321:8765:100");
+    when(secondProcess.isProviderIdentityCurrent("local:4321:8765:100")).thenReturn(true);
+    when(secondGroup.getInterpreterProcess()).thenReturn(secondProcess);
+    when(secondGroup.getInterpreterSetting()).thenReturn(secondSetting);
+    when(manager.getInterpreterGroupById(OTHER_GROUP_ID)).thenReturn(secondGroup);
+    eventServer.bindCallbackCredential(OTHER_GROUP_ID, secondBootstrap, secondProcess);
+    RegisterInfo secondRegistration = new RegisterInfo("127.0.0.1", 23456, OTHER_GROUP_ID);
+
+    try (RemoteInterpreterEventClient bootstrap = new RemoteInterpreterEventClient(
+        eventServer.getHost(), eventServer.getPort(), 1, OTHER_GROUP_ID, secondBootstrap)) {
+      assertThrows(RuntimeException.class,
+          () -> bootstrap.registerInterpreterProcess(secondRegistration));
+      assertThrows(RuntimeException.class,
+          () -> bootstrap.registerInterpreterProcess(secondRegistration));
+    }
+
+    String runtime = RemoteInterpreterEventClient.deriveRuntimeCallbackToken(
+        secondBootstrap, secondRegistration);
+    try (RemoteInterpreterEventClient committed = new RemoteInterpreterEventClient(
+        eventServer.getHost(), eventServer.getPort(), 1, OTHER_GROUP_ID, runtime)) {
+      committed.registerInterpreterProcess(secondRegistration);
+      committed.sendWebUrlInfo("https://example.invalid/runtime");
+    }
   }
 
   @Test

@@ -124,4 +124,15 @@ public abstract class InterpreterLauncher {
     throw new IOException("Interpreter launcher does not support reserved secure launch");
   }
 
+  /** Reconciles one persisted provider identity after a server restart. */
+  public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
+                                     long deadlineNanos) throws IOException {
+    if (InterpreterProcessLaunchIdentity.LOCAL_PROCESS.equals(identity.getProvider())) {
+      new InterpreterProcessRetirementService().retire(identity, deadlineNanos);
+      return;
+    }
+    throw new IOException("Interpreter launcher has no recovery retirement adapter for "
+        + identity.getProvider());
+  }
+
 }

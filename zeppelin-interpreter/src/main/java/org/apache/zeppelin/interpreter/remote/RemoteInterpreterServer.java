@@ -24,6 +24,8 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.thrift.TException;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.server.TThreadPoolServer;
+import org.apache.thrift.server.ServerContext;
+import org.apache.thrift.server.TServerEventHandler;
 import org.apache.thrift.transport.TSaslServerTransport;
 import org.apache.thrift.transport.TServerSocket;
 import org.apache.thrift.transport.TTransportException;
@@ -271,6 +273,10 @@ public class RemoteInterpreterServer extends Thread
                           String commandCredential,
                           boolean callbackRegistrationRequired) throws Exception {
     super("RemoteInterpreterServer-Thread");
+    if (intpEventServerHost == null) {
+      throw new IllegalArgumentException(
+          "Standalone DevInterpreter mode requires an authenticated server endpoint");
+    }
     if (intpEventServerHost != null && StringUtils.isBlank(callbackCredential)) {
       throw new IllegalArgumentException(
           "Interpreter callback credential is required before startup");
@@ -304,7 +310,8 @@ public class RemoteInterpreterServer extends Thread
   public void run() {
     RemoteInterpreterService.Processor<RemoteInterpreterServer> processor =
       new RemoteInterpreterService.Processor<>(this);
-    try (TServerSocket tSocket = new TServerSocket(port)){
+    try (TServerSocket tSocket = new TServerSocket(
+        port, InterpreterRpcSasl.SASL_SOCKET_TIMEOUT_MILLIS)) {
       TSaslServerTransport.Factory commandTransportFactory =
           InterpreterRpcSasl.serverTransportFactory(interpreterGroupId, commandToken);
       commandExecutor = new ThreadPoolExecutor(
@@ -324,6 +331,7 @@ public class RemoteInterpreterServer extends Thread
         .requestTimeoutUnit(TimeUnit.SECONDS)
         .executorService(commandExecutor)
         .processor(processor));
+      server.setServerEventHandler(new ConfidentialCommandTransportVerifier());
 
       if (callbackRegistrationRequired) {
         Thread registerThread = new Thread(new RegisterRunnable());
@@ -340,6 +348,38 @@ public class RemoteInterpreterServer extends Thread
       }
     }
     LOGGER.info("RemoteInterpreterServer-Thread finished");
+  }
+
+  private static final class ConfidentialCommandTransportVerifier
+      implements TServerEventHandler {
+    @Override
+    public void preServe() {
+    }
+
+    @Override
+    public ServerContext createContext(TProtocol input, TProtocol output) {
+      TTransport transport = input.getTransport();
+      if (!(transport instanceof TSaslServerTransport)) {
+        throw new SecurityException("Interpreter command connection is not authenticated");
+      }
+      try {
+        InterpreterRpcSasl.requireConfidentiality((TSaslServerTransport) transport);
+      } catch (SaslException e) {
+        throw new SecurityException(
+            "Interpreter command connection is not confidential", e);
+      }
+      return null;
+    }
+
+    @Override
+    public void deleteContext(ServerContext serverContext, TProtocol input, TProtocol output) {
+    }
+
+    @Override
+    public void processContext(ServerContext serverContext,
+                               TTransport input,
+                               TTransport output) {
+    }
   }
 
   @Override
@@ -466,6 +506,10 @@ public class RemoteInterpreterServer extends Thread
     int port = Constants.ZEPPELIN_INTERPRETER_DEFAUlT_PORT;
     String portRange = ":";
     String interpreterGroupId = null;
+    if (args.length == 0) {
+      throw new IllegalArgumentException(
+          "Standalone DevInterpreter mode requires host, port, and interpreter group");
+    }
     if (args.length > 0) {
       zeppelinServerHost = args[0];
       port = Integer.parseInt(args[1]);
@@ -950,6 +994,10 @@ public class RemoteInterpreterServer extends Thread
       }
       if (!Thread.currentThread().isInterrupted()) {
         RegisterInfo registerInfo = new RegisterInfo(host, port, interpreterGroupId);
+        String bootstrapToken = intpEventCallbackToken;
+        String runtimeToken = RemoteInterpreterEventClient.deriveRuntimeCallbackToken(
+            bootstrapToken, registerInfo);
+        boolean tryRuntimeCredential = false;
         try {
           callbackRegistrationReady.await();
           long registrationDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(
@@ -964,13 +1012,22 @@ public class RemoteInterpreterServer extends Thread
               // soon as processStarted() is handled, before the registration reply is written;
               // sharing the runtime client would let init() close that in-flight transport.
               registrationClient = createInterpreterEventClient(
-                  intpEventServerHost, intpEventServerPort, 1);
+                  intpEventServerHost, intpEventServerPort, 1,
+                  tryRuntimeCredential ? runtimeToken : bootstrapToken);
               LOGGER.info("Registering interpreter process");
               registrationClient.registerInterpreterProcess(registerInfo);
-              callbackRegistrationComplete.countDown();
-              LOGGER.info("Registered interpreter process");
+              if (tryRuntimeCredential) {
+                installRuntimeCallbackCredential(runtimeToken);
+                callbackRegistrationComplete.countDown();
+                LOGGER.info("Registered interpreter process with rotated runtime credential");
+              } else {
+                // A bootstrap success is not sufficient. The server commits by revoking every
+                // bootstrap transport, so the next attempt must prove the derived runtime key.
+                tryRuntimeCredential = true;
+              }
             } catch (Exception e) {
               LOGGER.warn("Interpreter callback registration failed; retrying: {}", e.getMessage());
+              tryRuntimeCredential = !tryRuntimeCredential;
               long remainingMillis = TimeUnit.NANOSECONDS.toMillis(
                   registrationDeadline - System.nanoTime());
               if (remainingMillis > 0) {
@@ -1008,6 +1065,22 @@ public class RemoteInterpreterServer extends Thread
         }
       }
       LOGGER.info("Registration finished");
+    }
+  }
+
+  private void installRuntimeCallbackCredential(String runtimeToken) {
+    synchronized (intpEventClientLock) {
+      intpEventCallbackToken = runtimeToken;
+      if (intpEventClient != null) {
+        intpEventClient.close();
+        intpEventClient = null;
+      }
+      if (zProperties != null) {
+        int connectionPoolSize = Integer.parseInt(
+            zProperties.getProperty("zeppelin.interpreter.connection.poolsize", "100"));
+        intpEventClient = createInterpreterEventClient(
+            intpEventServerHost, intpEventServerPort, connectionPoolSize, runtimeToken);
+      }
     }
   }
 

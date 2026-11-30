@@ -73,4 +73,14 @@ public class YarnInterpreterLauncher extends InterpreterLauncher {
     return env;
   }
 
+  @Override
+  public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
+                                     long deadlineNanos) throws IOException {
+    if (!InterpreterProcessLaunchIdentity.YARN_APPLICATION.equals(identity.getProvider())) {
+      super.retireRecoveredProcess(identity, deadlineNanos);
+      return;
+    }
+    new YarnInterpreterProcessRetirementService().retire(identity, deadlineNanos);
+  }
+
 }

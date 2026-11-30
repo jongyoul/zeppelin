@@ -111,6 +111,136 @@ fi
 BOOTSTRAP_CALLBACK_TOKEN=""
 BOOTSTRAP_COMMAND_TOKEN=""
 BOOTSTRAP_CREDENTIAL_INPUT="${ZEPPELIN_INTERPRETER_CREDENTIAL_FILE-}"
+YARN_REMOTE_CREDENTIAL_DIR=""
+
+function launchGateObjectMetadata() {
+  local target=$1
+  if stat -f '%u:%Lp' "${target}" >/dev/null 2>&1; then
+    stat -f '%u:%Lp' "${target}"
+  else
+    stat -c '%u:%a' "${target}"
+  fi
+}
+
+function awaitDurableLaunchAdmission() {
+  local gate=${ZEPPELIN_INTERPRETER_LAUNCH_GATE_FILE-}
+  if [[ -z "${gate}" ]]; then
+    return
+  fi
+  local deadline_millis=${ZEPPELIN_INTERPRETER_LAUNCH_GATE_DEADLINE_EPOCH_MILLIS-}
+  if [[ ! "${deadline_millis}" =~ ^[1-9][0-9]{12}$ \
+      || -z "${BOOTSTRAP_CREDENTIAL_INPUT}" ]]; then
+    echo "Interpreter launch gate configuration is invalid"
+    exit 1
+  fi
+  local gate_parent_input credential_parent_input gate_parent credential_parent
+  local metadata expected_metadata now_seconds deadline_seconds
+  gate_parent_input=$(dirname "${gate}")
+  credential_parent_input=$(dirname "${BOOTSTRAP_CREDENTIAL_INPUT}")
+  if [[ -L "${gate_parent_input}" || -L "${credential_parent_input}" ]]; then
+    echo "Interpreter launch gate directory is invalid"
+    exit 1
+  fi
+  gate_parent=$(cd "${gate_parent_input}" 2>/dev/null && pwd -P) || {
+    echo "Interpreter launch gate directory is unavailable"
+    exit 1
+  }
+  credential_parent=$(cd "${credential_parent_input}" 2>/dev/null && pwd -P) || {
+    echo "Interpreter bootstrap credential directory is unavailable"
+    exit 1
+  }
+  if [[ "${gate_parent}" != "${credential_parent}" \
+      || -L "${gate_parent}" || ! -d "${gate_parent}" ]]; then
+    echo "Interpreter launch gate directory is invalid"
+    exit 1
+  fi
+  metadata=$(launchGateObjectMetadata "${gate_parent}") || {
+    echo "Unable to verify interpreter launch gate directory"
+    exit 1
+  }
+  expected_metadata="$(id -u):700"
+  if [[ "${metadata}" != "${expected_metadata}" ]]; then
+    echo "Interpreter launch gate directory is not owner-only"
+    exit 1
+  fi
+  now_seconds=$(date +%s)
+  deadline_seconds=$(( (deadline_millis + 999) / 1000 ))
+  if (( deadline_seconds <= now_seconds || deadline_seconds - now_seconds > 600 )); then
+    echo "Interpreter launch gate deadline is invalid"
+    exit 1
+  fi
+  while [[ ! -e "${gate}" && ! -L "${gate}" ]]; do
+    if (( $(date +%s) >= deadline_seconds )); then
+      echo "Interpreter launch was not durably admitted before deadline"
+      exit 1
+    fi
+    sleep 0.05
+  done
+  if [[ -L "${gate}" || ! -f "${gate}" ]]; then
+    echo "Interpreter launch gate is invalid"
+    exit 1
+  fi
+  metadata=$(launchGateObjectMetadata "${gate}") || {
+    echo "Unable to verify interpreter launch gate"
+    exit 1
+  }
+  if [[ "${metadata}" != "$(id -u):600" \
+      || "$(<"${gate}")" != "release" ]]; then
+    echo "Interpreter launch gate is invalid"
+    exit 1
+  fi
+  if ! rm -f -- "${gate}"; then
+    echo "Interpreter launch gate is invalid"
+    exit 1
+  fi
+  unset ZEPPELIN_INTERPRETER_LAUNCH_GATE_FILE
+  unset ZEPPELIN_INTERPRETER_LAUNCH_GATE_DEADLINE_EPOCH_MILLIS
+}
+
+# No bootstrap credential, downloader, provider submission, or callback is reachable until the
+# server has durably recorded this exact PID and birth time. The final exec below preserves both.
+awaitDurableLaunchAdmission
+
+if [[ "${ZEPPELIN_INTERPRETER_LAUNCHER-}" == "yarn" \
+    && ! -f "${BOOTSTRAP_CREDENTIAL_INPUT}" ]]; then
+  REMOTE_CREDENTIAL_URI="${ZEPPELIN_INTERPRETER_REMOTE_CREDENTIAL_URI-}"
+  REMOTE_CREDENTIAL_READY_URI="${ZEPPELIN_INTERPRETER_REMOTE_CREDENTIAL_READY_URI-}"
+  REMOTE_CREDENTIAL_TIMEOUT_SECONDS="${ZEPPELIN_INTERPRETER_REMOTE_CREDENTIAL_TIMEOUT_SECONDS-}"
+  if [[ -z "${REMOTE_CREDENTIAL_URI}" \
+      || -z "${REMOTE_CREDENTIAL_READY_URI}" \
+      || ! "${REMOTE_CREDENTIAL_TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ \
+      || ! -x "$(command -v hadoop)" ]]; then
+    echo "YARN interpreter bootstrap credential channel is unavailable"
+    exit 1
+  fi
+  YARN_REMOTE_CREDENTIAL_DIR=$(mktemp -d \
+    "${TMPDIR:-/tmp}/zeppelin-yarn-credential.XXXXXX")
+  chmod 700 "${YARN_REMOTE_CREDENTIAL_DIR}"
+  BOOTSTRAP_CREDENTIAL_INPUT="${YARN_REMOTE_CREDENTIAL_DIR}/credential"
+  remote_credential_deadline=$(( $(date +%s) + REMOTE_CREDENTIAL_TIMEOUT_SECONDS ))
+  while ! hadoop fs -test -e "${REMOTE_CREDENTIAL_READY_URI}"; do
+    if (( $(date +%s) >= remote_credential_deadline )); then
+      rmdir "${YARN_REMOTE_CREDENTIAL_DIR}" 2>/dev/null || true
+      echo "Timed out waiting for durably admitted YARN interpreter credentials"
+      exit 1
+    fi
+    sleep 1
+  done
+  if ! hadoop fs -copyToLocal "${REMOTE_CREDENTIAL_URI}" \
+      "${BOOTSTRAP_CREDENTIAL_INPUT}"; then
+    rmdir "${YARN_REMOTE_CREDENTIAL_DIR}" 2>/dev/null || true
+    echo "Unable to receive YARN interpreter bootstrap credentials"
+    exit 1
+  fi
+  chmod 600 "${BOOTSTRAP_CREDENTIAL_INPUT}"
+  if ! hadoop fs -rm -f "${REMOTE_CREDENTIAL_URI}" >/dev/null \
+      || ! hadoop fs -rm -f "${REMOTE_CREDENTIAL_READY_URI}" >/dev/null; then
+    rm -f -- "${BOOTSTRAP_CREDENTIAL_INPUT}"
+    rmdir "${YARN_REMOTE_CREDENTIAL_DIR}" 2>/dev/null || true
+    echo "Unable to consume YARN interpreter bootstrap credentials"
+    exit 1
+  fi
+fi
 if [[ -n "${ZEPPELIN_INTERPRETER_EVENT_TOKEN-}" \
     || -n "${ZEPPELIN_INTERPRETER_COMMAND_TOKEN-}" \
     || -z "${BOOTSTRAP_CREDENTIAL_INPUT}" \
@@ -127,7 +257,13 @@ if ! rm -f -- "${BOOTSTRAP_CREDENTIAL_INPUT}"; then
   echo "Unable to consume interpreter bootstrap credential file"
   exit 1
 fi
+if [[ -n "${YARN_REMOTE_CREDENTIAL_DIR}" ]]; then
+  rmdir "${YARN_REMOTE_CREDENTIAL_DIR}" 2>/dev/null || true
+fi
 unset ZEPPELIN_INTERPRETER_CREDENTIAL_FILE
+unset ZEPPELIN_INTERPRETER_REMOTE_CREDENTIAL_URI
+unset ZEPPELIN_INTERPRETER_REMOTE_CREDENTIAL_READY_URI
+unset ZEPPELIN_INTERPRETER_REMOTE_CREDENTIAL_TIMEOUT_SECONDS
 unset ZEPPELIN_INTERPRETER_EVENT_TOKEN ZEPPELIN_INTERPRETER_COMMAND_TOKEN
 if [[ ! "${BOOTSTRAP_CALLBACK_TOKEN}" =~ ^[A-Za-z0-9_-]{43}$ \
     || ! "${BOOTSTRAP_COMMAND_TOKEN}" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
@@ -284,7 +420,39 @@ elif [[ "${INTERPRETER_ID}" == "flink" ]]; then
 
 fi
 
-downloadInterpreterLibraries
+DOWNLOADER_CREDENTIAL_DIR=""
+DOWNLOADER_CREDENTIAL_FILE=""
+function cleanupDownloaderCredentials() {
+  if [[ -n "${DOWNLOADER_CREDENTIAL_FILE}" ]]; then
+    rm -f -- "${DOWNLOADER_CREDENTIAL_FILE}"
+  fi
+  if [[ -n "${DOWNLOADER_CREDENTIAL_DIR}" ]]; then
+    rmdir "${DOWNLOADER_CREDENTIAL_DIR}" 2>/dev/null || true
+  fi
+  unset ZEPPELIN_INTERPRETER_CREDENTIAL_FILE
+}
+
+previous_umask=$(umask)
+umask 077
+DOWNLOADER_CREDENTIAL_DIR=$(mktemp -d \
+  "${ZEPPELIN_PID_DIR}/zeppelin-interpreter-downloader.XXXXXX")
+DOWNLOADER_CREDENTIAL_FILE="${DOWNLOADER_CREDENTIAL_DIR}/credential"
+if ! (set -o noclobber; printf '%s\n%s\n' "${BOOTSTRAP_CALLBACK_TOKEN}" \
+    "${BOOTSTRAP_COMMAND_TOKEN}" > "${DOWNLOADER_CREDENTIAL_FILE}"); then
+  umask "${previous_umask}"
+  cleanupDownloaderCredentials
+  echo "Unable to stage interpreter downloader credentials"
+  exit 1
+fi
+chmod 600 "${DOWNLOADER_CREDENTIAL_FILE}"
+export ZEPPELIN_INTERPRETER_CREDENTIAL_FILE="${DOWNLOADER_CREDENTIAL_FILE}"
+umask "${previous_umask}"
+if ! downloadInterpreterLibraries; then
+  cleanupDownloaderCredentials
+  echo "Interpreter library synchronization failed"
+  exit 1
+fi
+cleanupDownloaderCredentials
 addJarInDirForIntp "${LOCAL_INTERPRETER_REPO}"
 
 CREDENTIAL_WORK_DIR=""

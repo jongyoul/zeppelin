@@ -57,6 +57,8 @@ import javax.security.sasl.RealmCallback;
 import javax.security.sasl.RealmChoiceCallback;
 import javax.security.sasl.Sasl;
 import javax.security.sasl.SaslException;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -88,13 +90,37 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   public static final String SASL_PROTOCOL = "zeppelin";
   public static final String SASL_SERVER_NAME = "interpreter-event";
   public static final Map<String, String> SASL_PROPERTIES = Map.of(
-      Sasl.QOP, "auth-int",
+      Sasl.QOP, InterpreterRpcSasl.REQUIRED_QOP,
       Sasl.SERVER_AUTH, "true");
 
   private PooledRemoteClient<RemoteInterpreterEventService.Client> remoteClient;
   private PooledRemoteClient<RemoteInterpreterEventService.Client> resourceResponseClient;
   private final String intpGroupId;
   private final Supplier<RemoteInterpreterEventClient> executionClientSupplier;
+
+  /**
+   * Binary bridge for extensions compiled against the unauthenticated client API. Authenticated
+   * callback clients must be constructed with an interpreter group and credential in one atomic
+   * operation; delaying the group with setIntpGroupId would reopen the raw-Thrift boundary.
+   */
+  @Deprecated
+  public RemoteInterpreterEventClient(String intpEventHost,
+                                      int intpEventPort,
+                                      int connectionPoolSize) {
+    this.remoteClient = null;
+    this.resourceResponseClient = null;
+    this.intpGroupId = null;
+    this.executionClientSupplier = null;
+    throw new UnsupportedOperationException(
+        "Authenticated interpreter callbacks require the five-argument constructor");
+  }
+
+  /** Binary bridge for the former two-step unauthenticated client initialization. */
+  @Deprecated
+  public void setIntpGroupId(String ignored) {
+    throw new UnsupportedOperationException(
+        "Interpreter callback identity must be supplied during construction");
+  }
 
   public RemoteInterpreterEventClient(String intpEventHost,
                                       int intpEventPort,
@@ -172,6 +198,7 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
           clientCallbackHandler(authenticationId, callbackToken),
           socket);
       transport.open();
+      InterpreterRpcSasl.requireConfidentiality((TSaslClientTransport) transport);
     } catch (SaslException | TTransportException e) {
       socket.close();
       throw new IOException(e);
@@ -181,6 +208,52 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
         : new TBinaryProtocol(transport, ResourceResponseLimits.MAX_CALLBACK_MESSAGE_BYTES,
             ResourceResponseLimits.MAX_CONTAINER_ELEMENTS, true, true);
     return new RemoteInterpreterEventService.Client(protocol);
+  }
+
+  /**
+   * Derives the post-registration credential without sending a second bearer in a Thrift
+   * payload. The authenticated server commits the same transaction before revoking bootstrap.
+   */
+  public static String deriveRuntimeCallbackToken(String bootstrapToken,
+                                                  RegisterInfo registerInfo) {
+    if (bootstrapToken == null || !bootstrapToken.matches("[A-Za-z0-9_-]{43}")
+        || registerInfo == null
+        || registerInfo.getInterpreterGroupId() == null
+        || registerInfo.getHost() == null
+        || registerInfo.getPort() < 1 || registerInfo.getPort() > 65535) {
+      throw new IllegalArgumentException("Interpreter registration transaction is incomplete");
+    }
+    String normalizedHost = normalizeRegistrationHost(registerInfo.getHost());
+    if (normalizedHost == null) {
+      throw new IllegalArgumentException("Interpreter registration host is invalid");
+    }
+    try {
+      Mac mac = Mac.getInstance("HmacSHA256");
+      mac.init(new SecretKeySpec(Base64.getUrlDecoder().decode(bootstrapToken), "HmacSHA256"));
+      mac.update("zeppelin-callback-runtime-v2".getBytes(StandardCharsets.UTF_8));
+      mac.update((byte) 0);
+      mac.update(registerInfo.getInterpreterGroupId().getBytes(StandardCharsets.UTF_8));
+      mac.update((byte) 0);
+      mac.update(normalizedHost.getBytes(StandardCharsets.UTF_8));
+      mac.update((byte) 0);
+      mac.update(Integer.toString(registerInfo.getPort()).getBytes(StandardCharsets.UTF_8));
+      return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal());
+    } catch (java.security.GeneralSecurityException | IllegalArgumentException e) {
+      throw new IllegalStateException("Unable to derive interpreter runtime credential", e);
+    }
+  }
+
+  public static String normalizeRegistrationHost(String host) {
+    if (host == null || host.isBlank() || host.length() > 512
+        || host.indexOf('\n') >= 0 || host.indexOf('\r') >= 0 || host.indexOf('\t') >= 0
+        || host.indexOf('/') >= 0 || (host.startsWith("[") ^ host.endsWith("]"))) {
+      return null;
+    }
+    if (host.startsWith("[")) {
+      String unwrapped = host.substring(1, host.length() - 1);
+      return unwrapped.isBlank() || unwrapped.indexOf(':') < 0 ? null : unwrapped;
+    }
+    return host;
   }
 
 

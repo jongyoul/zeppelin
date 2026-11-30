@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
@@ -35,6 +36,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FileUtilsTest {
@@ -58,6 +60,45 @@ class FileUtilsTest {
     } finally {
       Files.deleteIfExists(directory);
     }
+  }
+
+  @Test
+  void tightensConfiguredRecoveryDirectory(@TempDir Path tempDir) throws Exception {
+    Path directory = tempDir.resolve("recovery");
+    Files.createDirectory(directory);
+
+    FileUtils.ensureOwnerOnlyDirectory(directory);
+
+    PosixFileAttributeView posix = Files.getFileAttributeView(
+        directory, PosixFileAttributeView.class);
+    if (posix != null) {
+      assertEquals(EnumSet.of(
+              PosixFilePermission.OWNER_READ,
+              PosixFilePermission.OWNER_WRITE,
+              PosixFilePermission.OWNER_EXECUTE),
+          Files.getPosixFilePermissions(directory));
+    }
+  }
+
+  @Test
+  void verifiesOwnerOnlyRecoveryFileWithoutFollowingPermissiveMetadata(
+      @TempDir Path tempDir) throws Exception {
+    Path file = tempDir.resolve("setting.recovery");
+    Files.writeString(file, "{}");
+    PosixFileAttributeView posix = Files.getFileAttributeView(
+        file, PosixFileAttributeView.class);
+    if (posix == null) {
+      return;
+    }
+    Set<PosixFilePermission> ownerOnly = EnumSet.of(
+        PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+    Files.setPosixFilePermissions(file, ownerOnly);
+    FileUtils.verifyOwnerOnlyFile(file, ownerOnly);
+
+    Files.setPosixFilePermissions(file, EnumSet.of(
+        PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+        PosixFilePermission.GROUP_READ));
+    assertThrows(IOException.class, () -> FileUtils.verifyOwnerOnlyFile(file, ownerOnly));
   }
 
   /**

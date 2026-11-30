@@ -23,15 +23,14 @@ import org.apache.thrift.transport.TTransport;
 import org.apache.thrift.transport.TSocket;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
+import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchIdentity;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterService.Client;
 import org.apache.zeppelin.resource.ResourceResponseLimits;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
-import java.util.Base64;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
@@ -61,6 +60,8 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   private int observedCommandPort = -1;
   private Runnable terminationListener = () -> { };
   private boolean terminated;
+  private volatile ProviderIdentityAdmission providerIdentityAdmission;
+  private volatile boolean providerRetirementPending;
 
   public RemoteInterpreterProcess(int connectTimeout,
                                   int connectionPoolSize,
@@ -106,6 +107,8 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
       authenticatedTransport = InterpreterRpcSasl.clientTransport(
           transport, getInterpreterGroupId(), token);
       authenticatedTransport.open();
+      InterpreterRpcSasl.requireConfidentiality(
+          (org.apache.thrift.transport.TSaslClientTransport) authenticatedTransport);
     } catch (Exception e) {
       transport.close();
       throw new IOException("Unable to authenticate the interpreter command channel", e);
@@ -146,16 +149,7 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
 
   /** Provider-observed identity used to reject endpoint replacement for this incarnation. */
   public synchronized String getProviderIdentity() {
-    if (restoredProviderIdentity != null) {
-      return restoredProviderIdentity;
-    }
-    if (observedCommandHost == null || observedCommandPort < 1) {
-      return null;
-    }
-    String encodedHost = Base64.getUrlEncoder().withoutPadding().encodeToString(
-        observedCommandHost.getBytes(StandardCharsets.UTF_8));
-    return "authenticated-endpoint:" + incarnationId + ":" + encodedHost
-        + ":" + observedCommandPort;
+    return restoredProviderIdentity;
   }
 
   public synchronized void restoreProviderIdentity(String providerIdentity) {
@@ -164,6 +158,44 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
       throw new IllegalArgumentException("Invalid interpreter provider identity");
     }
     this.restoredProviderIdentity = providerIdentity;
+  }
+
+  /** Installs the durable admission step that providers must complete before releasing secrets. */
+  public void setProviderIdentityAdmission(ProviderIdentityAdmission admission) {
+    if (admission == null) {
+      throw new IllegalArgumentException("Provider identity admission is required");
+    }
+    this.providerIdentityAdmission = admission;
+  }
+
+  /** Persists the exact provider incarnation before it can run or authenticate. */
+  protected final void admitProviderIdentity() throws IOException {
+    String identity = getProviderIdentity();
+    String provider = InterpreterProcessLaunchIdentity.providerForLocator(identity);
+    if (!InterpreterProcessLaunchIdentity.isValidLocator(provider, identity)) {
+      throw new IOException("Interpreter provider identity is unavailable for durable admission");
+    }
+    ProviderIdentityAdmission admission = providerIdentityAdmission;
+    if (admission == null) {
+      throw new IOException("Interpreter provider identity admission is not configured");
+    }
+    providerRetirementPending = true;
+    admission.persist(this);
+  }
+
+  /** Whether restart reconciliation must drive this provider incarnation to terminal state. */
+  public final boolean isProviderRetirementPending() {
+    return providerRetirementPending;
+  }
+
+  /** Called only after the exact provider incarnation is observed terminal. */
+  protected final void markProviderIdentityTerminal() {
+    providerRetirementPending = false;
+  }
+
+  @FunctionalInterface
+  public interface ProviderIdentityAdmission {
+    void persist(RemoteInterpreterProcess process) throws IOException;
   }
 
   public boolean isProviderIdentityCurrent(String expectedIdentity) {
@@ -182,6 +214,11 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
    */
   public void prepareRegistrationEndpoint(String advertisedHost, int advertisedPort)
       throws IOException {
+    String identity = getProviderIdentity();
+    if (identity == null || identity.isEmpty()) {
+      throw new IOException(
+          "Interpreter provider does not attest an exact process incarnation");
+    }
     observeRegistrationEndpoint(advertisedHost, advertisedPort);
   }
 
@@ -239,6 +276,8 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
       transport = InterpreterRpcSasl.clientTransport(
           socket, getInterpreterGroupId(), token);
       transport.open();
+      InterpreterRpcSasl.requireConfidentiality(
+          (org.apache.thrift.transport.TSaslClientTransport) transport);
       return true;
     } catch (Exception e) {
       return false;

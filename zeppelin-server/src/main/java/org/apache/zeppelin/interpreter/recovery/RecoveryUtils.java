@@ -24,7 +24,6 @@ import org.apache.zeppelin.interpreter.InterpreterSettingManager;
 import org.apache.zeppelin.interpreter.ManagedInterpreterGroup;
 import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
 import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchIdentity;
-import org.apache.zeppelin.interpreter.launcher.InterpreterProcessRetirementService;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -36,6 +35,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit;
 public final class RecoveryUtils {
   private static final Logger LOGGER = LoggerFactory.getLogger(RecoveryUtils.class);
   private static final Gson GSON = new Gson();
-  private static final int FORMAT_VERSION = 5;
+  private static final int FORMAT_VERSION = 6;
 
   private RecoveryUtils() {
   }
@@ -56,19 +56,19 @@ public final class RecoveryUtils {
     if (interpreterSetting != null) {
       for (ManagedInterpreterGroup group : interpreterSetting.getAllInterpreterGroups()) {
         RemoteInterpreterProcess process = group.getInterpreterProcess();
-        if (process == null || !process.isRunning()) {
+        if (process == null || !process.isProviderRetirementPending()) {
           continue;
         }
         String providerIdentity = process.getProviderIdentity();
-        if (StringUtils.isBlank(providerIdentity) || !providerIdentity.startsWith("local:")) {
-          LOGGER.warn("Skip recovery data for interpreter group {} because provider {} cannot "
-              + "be re-attested after a server restart; coordinated restart required",
-              group.getId(), providerIdentity);
-          continue;
+        String provider = InterpreterProcessLaunchIdentity.providerForLocator(providerIdentity);
+        if (StringUtils.isBlank(providerIdentity) || provider == null) {
+          throw new IllegalStateException(
+              "Running interpreter lacks a provider retirement identity");
         }
         RecoveryRecord record = new RecoveryRecord();
         record.interpreterGroupId = group.getId();
         record.incarnationId = process.getIncarnationId();
+        record.provider = provider;
         record.providerIdentity = providerIdentity;
         document.records.add(record);
       }
@@ -81,10 +81,8 @@ public final class RecoveryUtils {
       String interpreterSettingName,
       InterpreterSettingManager interpreterSettingManager,
       ZeppelinConfiguration zConf) {
-    InterpreterProcessRetirementService retirementService =
-        new InterpreterProcessRetirementService();
     return restoreFromRecoveryData(recoveryData, interpreterSettingName,
-        interpreterSettingManager, zConf, retirementService::retire);
+        interpreterSettingManager, zConf, null);
   }
 
   static Map<String, InterpreterClient> restoreFromRecoveryData(
@@ -95,50 +93,54 @@ public final class RecoveryUtils {
       RecoveryRetirement retirement) {
     Map<String, InterpreterClient> clients = new HashMap<>();
     if (StringUtils.isBlank(recoveryData)) {
-      return clients;
+      throw new IllegalStateException("Interpreter recovery document is empty");
     }
 
     RecoveryDocument document;
     try {
       document = GSON.fromJson(recoveryData, RecoveryDocument.class);
     } catch (RuntimeException e) {
-      LOGGER.warn("Ignore malformed interpreter recovery document");
-      return clients;
+      throw new IllegalStateException("Interpreter recovery document is malformed", e);
     }
     if (document == null || document.version != FORMAT_VERSION || document.records == null) {
-      LOGGER.warn("Ignore unsupported interpreter recovery document; coordinated restart required");
-      return clients;
+      throw new IllegalStateException(
+          "Unsupported interpreter recovery document; coordinated restart required");
     }
 
     InterpreterSetting setting = interpreterSettingManager.getByName(interpreterSettingName);
     if (setting == null) {
-      LOGGER.warn("Ignore recovery data for unknown interpreter setting {}",
-          interpreterSettingName);
-      return clients;
+      throw new IllegalStateException(
+          "Interpreter recovery data refers to an unknown interpreter setting");
     }
 
     List<RecoveryRecord> validRecords = new ArrayList<>();
     Set<String> groupIds = new HashSet<>();
     for (RecoveryRecord record : document.records) {
-      if (isValid(record) && groupIds.add(record.interpreterGroupId)) {
-        validRecords.add(record);
-      } else {
-        LOGGER.warn("Ignore invalid or duplicate interpreter recovery record");
+      if (!isValid(record) || !groupIds.add(record.interpreterGroupId)) {
+        throw new IllegalStateException(
+            "Interpreter recovery document contains an invalid or duplicate record");
       }
+      validRecords.add(record);
     }
 
     long timeoutMillis = Math.max(1, zConf.getTime(
         ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_CONNECT_TIMEOUT));
     for (RecoveryRecord record : validRecords) {
       try {
-        retirement.retire(new InterpreterProcessLaunchIdentity(
-            InterpreterProcessLaunchIdentity.LOCAL_PROCESS,
-            record.interpreterGroupId, record.incarnationId, record.providerIdentity),
-            deadlineAfterMillis(timeoutMillis));
+        InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+            record.provider, record.interpreterGroupId,
+            record.incarnationId, record.providerIdentity);
+        long deadline = deadlineAfterMillis(timeoutMillis);
+        if (retirement == null) {
+          setting.retireRecoveredProcess(identity, deadline);
+        } else {
+          retirement.retire(identity, deadline);
+        }
         LOGGER.info("Retired surviving interpreter process for group {} after server restart",
             record.interpreterGroupId);
       } catch (Exception e) {
-        LOGGER.warn("Unable to retire one surviving interpreter process", e);
+        throw new IllegalStateException(
+            "Unable to reconcile a surviving interpreter process to terminal state", e);
       }
     }
     return clients;
@@ -153,27 +155,9 @@ public final class RecoveryUtils {
   private static boolean isValid(RecoveryRecord record) {
     return record != null
         && isIdentifier(record.interpreterGroupId)
-        && record.incarnationId != null
-        && record.incarnationId.matches("[0-9a-fA-F-]{36}")
-        && isProviderIdentity(record.providerIdentity);
-  }
-
-  private static boolean isProviderIdentity(String value) {
-    if (value == null
-        || !value.matches("local:[1-9][0-9]*:[1-9][0-9]*:[0-9]{1,9}")) {
-      return false;
-    }
-    String[] parts = value.split(":", -1);
-    if (parts.length != 4) {
-      return false;
-    }
-    try {
-      int nano = Integer.parseInt(parts[3]);
-      return Long.parseLong(parts[1]) > 0
-          && Long.parseLong(parts[2]) > 0 && nano >= 0 && nano <= 999_999_999;
-    } catch (NumberFormatException e) {
-      return false;
-    }
+        && isUuid(record.incarnationId)
+        && InterpreterProcessLaunchIdentity.isValidLocator(
+            record.provider, record.providerIdentity);
   }
 
   private static boolean isIdentifier(String value) {
@@ -181,11 +165,30 @@ public final class RecoveryUtils {
         && value.indexOf('\n') < 0 && value.indexOf('\r') < 0 && value.indexOf('\t') < 0;
   }
 
+  private static boolean isUuid(String value) {
+    if (value == null || value.length() != 36) {
+      return false;
+    }
+    try {
+      return UUID.fromString(value).toString().equalsIgnoreCase(value);
+    } catch (IllegalArgumentException e) {
+      return false;
+    }
+  }
+
   private static long deadlineAfterMillis(long timeoutMillis) {
     long now = System.nanoTime();
     long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
     long deadline = now + timeoutNanos;
     return deadline < now ? Long.MAX_VALUE : deadline;
+  }
+
+  public static String emptyRecoveryData() {
+    return GSON.toJson(new RecoveryDocument());
+  }
+
+  static boolean isEmptyRecoveryData(String recoveryData) {
+    return emptyRecoveryData().equals(recoveryData);
   }
 
   private static final class RecoveryDocument {
@@ -196,6 +199,7 @@ public final class RecoveryUtils {
   private static final class RecoveryRecord {
     private String interpreterGroupId;
     private String incarnationId;
+    private String provider;
     private String providerIdentity;
   }
 }

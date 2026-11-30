@@ -64,23 +64,22 @@ public class RemoteInterpreterDownloader {
       try {
         callbackToken = loadCallbackCredential(System.getenv());
       } catch (IOException e) {
-        LOGGER.warn("Skip remote interpreter library synchronization because bootstrap "
-            + "credentials are invalid");
-        return;
+        LOGGER.error("Interpreter library synchronization credentials are invalid", e);
+        System.exit(74);
       }
       if (StringUtils.isAnyBlank(interpreterGroupId, callbackToken)) {
-        // Externally managed interpreters may be started before Zeppelin can provision their
-        // callback credential through init(). They must use a pre-populated local repository.
-        LOGGER.warn("Skip remote interpreter library synchronization because callback "
-            + "credentials are not available");
-        return;
+        LOGGER.error("Interpreter library synchronization credentials are unavailable");
+        System.exit(78);
       }
-      RemoteInterpreterEventClient intpEventClient = new RemoteInterpreterEventClient(
-          zeppelinServerHost, port, 3, interpreterGroupId, callbackToken);
-
-      RemoteInterpreterDownloader downloader = new RemoteInterpreterDownloader(interpreter,
-          intpEventClient, new File(localRepoPath));
-      downloader.syncAllLibraries();
+      try (RemoteInterpreterEventClient intpEventClient = new RemoteInterpreterEventClient(
+          zeppelinServerHost, port, 3, interpreterGroupId, callbackToken)) {
+        RemoteInterpreterDownloader downloader = new RemoteInterpreterDownloader(interpreter,
+            intpEventClient, new File(localRepoPath));
+        downloader.syncAllLibraries();
+      } catch (RuntimeException | IOException e) {
+        LOGGER.error("Interpreter library synchronization failed", e);
+        System.exit(74);
+      }
     } else {
       LOGGER.error(
           "Wrong amount of Arguments. Expected: [ZeppelinHostname] [ZeppelinPort] [InterpreterName] [LocalRepoPath]");
@@ -112,12 +111,11 @@ public class RemoteInterpreterDownloader {
     return lines.get(0);
   }
 
-  private void syncAllLibraries() {
+  private void syncAllLibraries() throws IOException {
     LOGGER.info("Loading all libraries for interpreter {} to {}", interpreter, localRepoDir);
     List<LibraryMetadata> metadatas = client.getAllLibraryMetadatas(interpreter);
     if (!localRepoDir.isDirectory()) {
-      LOGGER.error("{} is no directory", localRepoDir);
-      return;
+      throw new IOException(localRepoDir + " is not a directory");
     }
     Set<String> syncedLibraries = new HashSet<>();
     // Add or update new libraries
@@ -129,63 +127,48 @@ public class RemoteInterpreterDownloader {
     // Delete old Jar files
     for (File file : FileUtils.listFiles(localRepoDir, new String[] { "jar" }, false)) {
       if (!syncedLibraries.contains(file.getName())) {
-        try {
-          LOGGER.info("Delete {}, because it's not present on the server side", file.toPath());
-          Files.delete(file.toPath());
-        } catch (IOException e) {
-          LOGGER.error("Unable to delete old library {} during sync.", file, e);
-        }
+        LOGGER.info("Delete {}, because it's not present on the server side", file.toPath());
+        Files.delete(file.toPath());
       }
     }
   }
 
-  private void addOrUpdateLibrary(File library, LibraryMetadata metadata) {
-    try {
-      if (library.exists() && library.canRead()) {
-        long localChecksum = FileUtils.checksumCRC32(library);
-        if (localChecksum == metadata.getChecksum()) {
-          // nothing to do if checksum is matching
-          LOGGER.info("Library {} is present ", library.getName());
-        } else {
-          // checksum didn't match
-          Files.delete(library.toPath());
-          downloadLibrary(library, metadata);
-        }
+  private void addOrUpdateLibrary(File library, LibraryMetadata metadata) throws IOException {
+    if (library.exists() && library.canRead()) {
+      long localChecksum = FileUtils.checksumCRC32(library);
+      if (localChecksum == metadata.getChecksum()) {
+        LOGGER.info("Library {} is present ", library.getName());
       } else {
+        Files.delete(library.toPath());
         downloadLibrary(library, metadata);
       }
-    } catch (IOException e) {
-      LOGGER.error("Can not add or update library {}", library, e);
+    } else {
+      downloadLibrary(library, metadata);
     }
   }
 
-  private void downloadLibrary(File library, LibraryMetadata metadata) {
+  private void downloadLibrary(File library, LibraryMetadata metadata) throws IOException {
     LOGGER.debug("Trying to download library {} to {}", metadata.getName(), library);
-    try {
-      if (library.createNewFile()) {
-        int attempt = 0;
-        while (attempt < MAX_LIBRARY_DOWNLOAD_ATTEMPTS) {
-          ByteBuffer bytes = client.getLibrary(interpreter, metadata.getName());
-          if (bytes == null) {
-            LOGGER.error("ByteBuffer of library {} is null."
-                + " For a detailed message take a look into Zeppelin-Server log. Attempt {} of {}",
-                metadata.getName(), ++attempt, MAX_LIBRARY_DOWNLOAD_ATTEMPTS);
-          } else {
-            FileUtils.writeByteArrayToFile(library, bytes.array());
-            if (FileUtils.checksumCRC32(library) == metadata.getChecksum()) {
-              LOGGER.info("Library {} successfully transfered", library.getName());
-              break;
-            } else {
-              LOGGER.error("Library Checksum didn't match. Attempt {} of {}", ++attempt,
-                  MAX_LIBRARY_DOWNLOAD_ATTEMPTS);
-            }
-          }
-        }
-      } else {
-        LOGGER.error("Unable to create a new library file {}", library);
-      }
-    } catch (IOException e) {
-      LOGGER.error("Unable to download Library {}", metadata.getName(), e);
+    if (!library.createNewFile()) {
+      throw new IOException("Unable to create library file " + library);
     }
+    int attempt = 0;
+    while (attempt < MAX_LIBRARY_DOWNLOAD_ATTEMPTS) {
+      ByteBuffer bytes = client.getLibrary(interpreter, metadata.getName());
+      if (bytes == null) {
+        LOGGER.error("Library {} returned no bytes. Attempt {} of {}",
+            metadata.getName(), ++attempt, MAX_LIBRARY_DOWNLOAD_ATTEMPTS);
+      } else {
+        FileUtils.writeByteArrayToFile(library, bytes.array());
+        if (FileUtils.checksumCRC32(library) == metadata.getChecksum()) {
+          LOGGER.info("Library {} successfully transferred", library.getName());
+          return;
+        }
+        LOGGER.error("Library checksum did not match. Attempt {} of {}", ++attempt,
+            MAX_LIBRARY_DOWNLOAD_ATTEMPTS);
+      }
+    }
+    Files.deleteIfExists(library.toPath());
+    throw new IOException("Unable to download verified library " + metadata.getName());
   }
 }

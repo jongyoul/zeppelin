@@ -22,6 +22,8 @@ import org.apache.commons.io.FileUtils;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FSDataInputStream;
+import org.apache.hadoop.fs.FSDataOutputStream;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.FileUtil;
 import org.apache.hadoop.fs.Path;
@@ -46,6 +48,7 @@ import org.apache.hadoop.yarn.exceptions.ApplicationNotFoundException;
 import org.apache.hadoop.yarn.exceptions.YarnException;
 import org.apache.hadoop.yarn.util.ConverterUtils;
 import org.apache.hadoop.yarn.util.Records;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
@@ -68,6 +71,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -98,13 +102,18 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private YarnClient yarnClient;
   private ApplicationId appId;
   private volatile String providerIdentity;
+  private volatile long launchDeadlineNanos;
   private Path stagingDir;
+  private Path remoteCredentialPath;
+  private Path remoteCredentialReadyPath;
 
   // App files are world-wide readable and owner writable -> rw-r--r--
   private static final FsPermission APP_FILE_PERMISSION =
           FsPermission.createImmutable(Short.parseShort("644", 8));
   private static final FsPermission CREDENTIAL_FILE_PERMISSION =
           FsPermission.createImmutable(Short.parseShort("600", 8));
+  private static final FsPermission STAGING_DIRECTORY_PERMISSION =
+          FsPermission.createImmutable(Short.parseShort("700", 8));
 
   public YarnRemoteInterpreterProcess(
           InterpreterLaunchContext launchContext,
@@ -187,6 +196,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         || commandToken == null || !commandToken.matches("[A-Za-z0-9_-]{43}")) {
       throw new IOException("Yarn interpreter bootstrap credentials are unavailable");
     }
+    launchDeadlineNanos = deadlineAfterMillis(getConnectTimeout());
     try {
       LOGGER.info("Submitting zeppelin-interpreter app to yarn");
       final YarnClientApplication yarnApplication = yarnClient.createApplication();
@@ -200,17 +210,22 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       }
       yarnClient.submitApplication(appContext);
 
-      long start = System.currentTimeMillis();
       ApplicationReport appReport = getApplicationReport(appId);
       while (appReport.getYarnApplicationState() != YarnApplicationState.FAILED &&
               appReport.getYarnApplicationState() != YarnApplicationState.FINISHED &&
               appReport.getYarnApplicationState() != YarnApplicationState.KILLED &&
               appReport.getYarnApplicationState() != YarnApplicationState.RUNNING) {
         LOGGER.info("Wait for zeppelin interpreter yarn app to be started");
-        Thread.sleep(2000);
-        if ((System.currentTimeMillis() - start) > getConnectTimeout()) {
+        if (System.nanoTime() >= launchDeadlineNanos) {
           yarnClient.killApplication(this.appId);
           throw new IOException("Launching zeppelin interpreter in yarn is time out, kill it now");
+        }
+        try {
+          TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.SECONDS.toNanos(2),
+              Math.max(1, launchDeadlineNanos - System.nanoTime())));
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IOException("Interrupted while waiting for YARN application startup", e);
         }
         appReport = getApplicationReport(appId);
       }
@@ -227,6 +242,11 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
             "YARN interpreter application has no stable attempt identity");
       }
       isYarnAppRunning.set(true);
+      // Persist the exact non-secret app/attempt locator before credential staging is removed.
+      // Only after this succeeds may the waiting container receive its bootstrap credential.
+      admitProviderIdentity();
+      publishBootstrapCredential();
+      awaitBootstrapCredentialConsumption(launchDeadlineNanos);
     } catch (Exception e) {
       LOGGER.error("Fail to launch yarn interpreter process", e);
       if (appId != null) {
@@ -242,8 +262,38 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       throw new IOException(e);
     } finally {
       if (stagingDir != null) {
-        this.fs.delete(stagingDir, true);
+        try {
+          if (!this.fs.delete(stagingDir, true)) {
+            throw new IOException(
+                "YARN credential staging was not durably revoked; application killed");
+          }
+        } catch (IOException e) {
+          revokeSubmittedApplication(launchDeadlineNanos);
+          throw e;
+        }
       }
+    }
+  }
+
+  private void killSubmittedApplication() throws IOException {
+    if (appId == null) {
+      return;
+    }
+    try {
+      yarnClient.killApplication(appId);
+      isYarnAppRunning.set(false);
+    } catch (YarnException e) {
+      throw new IOException("Unable to revoke submitted YARN application " + appId, e);
+    }
+  }
+
+  private void revokeSubmittedApplication(long deadlineNanos) throws IOException {
+    if (providerIdentity == null) {
+      killSubmittedApplication();
+    } else {
+      retireExactApplication(deadlineNanos);
+      isYarnAppRunning.set(false);
+      markProviderIdentityTerminal();
     }
   }
 
@@ -283,6 +333,12 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     // Set the resources to localize
     this.stagingDir = new Path(fs.getHomeDirectory() + "/.zeppelinStaging", appId.toString());
     LOGGER.info("Use staging directory: {}", this.stagingDir);
+    if (!fs.mkdirs(stagingDir, STAGING_DIRECTORY_PERMISSION)
+        && !fs.getFileStatus(stagingDir).isDirectory()) {
+      throw new IOException("Unable to create private YARN staging directory");
+    }
+    fs.setPermission(stagingDir, STAGING_DIRECTORY_PERMISSION);
+    verifyRemoteOwnerAndPermission(stagingDir, STAGING_DIRECTORY_PERMISSION);
     Map<String, LocalResource> localResources = new HashMap<>();
 
     File interpreterZip = createInterpreterZip();
@@ -343,26 +399,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       }
     }
 
-    java.nio.file.Path localCredentialDirectory =
-        org.apache.zeppelin.util.FileUtils.createOwnerOnlyTempDirectory(
-            java.nio.file.Path.of(System.getProperty("java.io.tmpdir")),
-            "zeppelin-yarn-credential-");
-    java.nio.file.Path localCredential = localCredentialDirectory.resolve("credential");
-    try {
-      org.apache.zeppelin.util.FileUtils.atomicWriteToFile(
-          callbackToken + "\n" + commandToken + "\n", localCredential.toFile(),
-          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-      srcPath = localFs.makeQualified(new Path(localCredential.toUri()));
-      destPath = copyFileToRemote(
-          stagingDir, srcPath, (short) 1, CREDENTIAL_FILE_PERMISSION);
-      addResource(fs, destPath, localResources, LocalResourceType.FILE,
-          "zeppelin-interpreter-credential", LocalResourceVisibility.PRIVATE);
-      callbackToken = null;
-      commandToken = null;
-    } finally {
-      Files.deleteIfExists(localCredential);
-      Files.deleteIfExists(localCredentialDirectory);
-    }
+    remoteCredentialPath = new Path(stagingDir, "zeppelin-interpreter-credential");
+    remoteCredentialReadyPath = new Path(stagingDir, "zeppelin-interpreter-credential.ready");
 
     amContainer.setLocalResources(localResources);
 
@@ -411,6 +449,12 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     this.envs.put("ZEPPELIN_INTP_MEM", "-Xmx" + memory + "m");
     this.envs.put(InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV,
         ApplicationConstants.Environment.PWD.$() + "/zeppelin-interpreter-credential");
+    this.envs.put("ZEPPELIN_INTERPRETER_REMOTE_CREDENTIAL_URI",
+        fs.makeQualified(remoteCredentialPath).toString());
+    this.envs.put("ZEPPELIN_INTERPRETER_REMOTE_CREDENTIAL_READY_URI",
+        fs.makeQualified(remoteCredentialReadyPath).toString());
+    this.envs.put("ZEPPELIN_INTERPRETER_REMOTE_CREDENTIAL_TIMEOUT_SECONDS",
+        Long.toString(Math.max(1, TimeUnit.MILLISECONDS.toSeconds(getConnectTimeout()))));
     amContainer.setEnvironment(this.envs);
 
     return amContainer;
@@ -646,6 +690,104 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     return destPath;
   }
 
+  private Path copyCredentialToRemote(Path destDir, Path srcPath, short replication)
+      throws IOException {
+    FileSystem destFs = destDir.getFileSystem(hadoopConf);
+    FileSystem srcFs = srcPath.getFileSystem(hadoopConf);
+    if (!sameFileSystem(destFs, fs)) {
+      throw new IOException("YARN credential destination filesystem changed");
+    }
+    Path destPath = new Path(destDir, srcPath.getName());
+    if (destFs.exists(destPath)) {
+      throw new IOException("Refusing to replace an existing YARN credential object");
+    }
+    long blockSize = destFs.getDefaultBlockSize(destPath);
+    int bufferSize = hadoopConf.getInt("io.file.buffer.size", 4096);
+    try (FSDataInputStream input = srcFs.open(srcPath);
+         FSDataOutputStream output = destFs.create(destPath, CREDENTIAL_FILE_PERMISSION,
+             false, bufferSize, replication, blockSize, null)) {
+      byte[] buffer = new byte[Math.min(bufferSize, 16 * 1024)];
+      int read;
+      while ((read = input.read(buffer)) != -1) {
+        if (read > 0) {
+          output.write(buffer, 0, read);
+        }
+      }
+      output.hsync();
+    }
+    verifyRemoteOwnerAndPermission(destPath, CREDENTIAL_FILE_PERMISSION);
+    return destPath;
+  }
+
+  private void publishBootstrapCredential() throws IOException {
+    if (remoteCredentialPath == null || remoteCredentialReadyPath == null
+        || StringUtils.isAnyBlank(callbackToken, commandToken)) {
+      throw new IOException("YARN bootstrap credential publication is unavailable");
+    }
+    java.nio.file.Path localCredentialDirectory =
+        org.apache.zeppelin.util.FileUtils.createOwnerOnlyTempDirectory(
+            java.nio.file.Path.of(System.getProperty("java.io.tmpdir")),
+            "zeppelin-yarn-credential-");
+    java.nio.file.Path localCredential =
+        localCredentialDirectory.resolve("zeppelin-interpreter-credential");
+    try {
+      org.apache.zeppelin.util.FileUtils.atomicWriteToFile(
+          callbackToken + "\n" + commandToken + "\n", localCredential.toFile(),
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+      Path srcPath = localFs.makeQualified(new Path(localCredential.toUri()));
+      Path published = copyCredentialToRemote(stagingDir, srcPath, (short) 1);
+      if (!published.equals(remoteCredentialPath)) {
+        throw new IOException("YARN bootstrap credential destination changed");
+      }
+      try (FSDataOutputStream ready = fs.create(remoteCredentialReadyPath,
+          CREDENTIAL_FILE_PERMISSION, false,
+          hadoopConf.getInt("io.file.buffer.size", 4096), (short) 1,
+          fs.getDefaultBlockSize(remoteCredentialReadyPath), null)) {
+        ready.writeUTF("ready");
+        ready.hsync();
+      }
+      verifyRemoteOwnerAndPermission(remoteCredentialReadyPath, CREDENTIAL_FILE_PERMISSION);
+    } finally {
+      callbackToken = null;
+      commandToken = null;
+      Files.deleteIfExists(localCredential);
+      Files.deleteIfExists(localCredentialDirectory);
+    }
+  }
+
+  private void awaitBootstrapCredentialConsumption(long deadlineNanos) throws IOException {
+    while (System.nanoTime() < deadlineNanos) {
+      if (!fs.exists(remoteCredentialPath) && !fs.exists(remoteCredentialReadyPath)) {
+        return;
+      }
+      try {
+        Thread.sleep(Math.min(250, Math.max(1, TimeUnit.NANOSECONDS.toMillis(
+            deadlineNanos - System.nanoTime()))));
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while waiting for YARN credential consumption", e);
+      }
+    }
+    throw new IOException("YARN bootstrap credential was not consumed before deadline");
+  }
+
+  private void verifyRemoteOwnerAndPermission(Path path, FsPermission expected)
+      throws IOException {
+    FileStatus status = fs.getFileStatus(path);
+    String currentUser = UserGroupInformation.getCurrentUser().getShortUserName();
+    if (!expected.equals(status.getPermission())
+        || !currentUser.equals(status.getOwner())
+        || !sameFileSystem(path.getFileSystem(hadoopConf), fs)) {
+      throw new IOException("YARN secure staging ownership or filesystem identity changed");
+    }
+  }
+
+  private static boolean sameFileSystem(FileSystem left, FileSystem right) {
+    return left != null && right != null
+        && java.util.Objects.equals(left.getUri().getScheme(), right.getUri().getScheme())
+        && java.util.Objects.equals(left.getUri().getAuthority(), right.getUri().getAuthority());
+  }
+
   private void addResource(
           FileSystem fs,
           Path destPath,
@@ -677,6 +819,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
 
   @Override
   public void stop() {
+    boolean terminal = false;
+    long retirementDeadlineNanos = deadlineAfterMillis(getConnectTimeout());
     try {
       if (isRunning()) {
         LOGGER.info("Kill interpreter process");
@@ -693,13 +837,64 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         super.close();
       }
 
+      if (appId != null) {
+        retireExactApplication(retirementDeadlineNanos);
+      }
+      terminal = true;
       yarnClient.stop();
       LOGGER.info("Remote process terminated");
+    } catch (IOException e) {
+      throw new IllegalStateException(
+          "YARN interpreter remains pending durable retirement", e);
     } finally {
       callbackToken = null;
       commandToken = null;
-      notifyTermination();
+      if (terminal) {
+        isYarnAppRunning.set(false);
+        markProviderIdentityTerminal();
+        notifyTermination();
+      }
     }
+  }
+
+  private void retireExactApplication(long deadlineNanos) throws IOException {
+    IOException lastFailure = null;
+    while (System.nanoTime() < deadlineNanos) {
+      try {
+        ApplicationReport report = getApplicationReport(appId);
+        YarnApplicationState state = report.getYarnApplicationState();
+        if (state == YarnApplicationState.FAILED || state == YarnApplicationState.FINISHED
+            || state == YarnApplicationState.KILLED) {
+          return;
+        }
+        String observed = providerIdentity(report);
+        if (!StringUtils.equals(providerIdentity, observed)) {
+          throw new IOException("YARN application attempt identity was replaced");
+        }
+        yarnClient.killApplication(appId);
+      } catch (ApplicationNotFoundException e) {
+        return;
+      } catch (YarnException | IOException e) {
+        lastFailure = e instanceof IOException
+            ? (IOException) e : new IOException("YARN ResourceManager retirement failed", e);
+      }
+      try {
+        Thread.sleep(Math.min(250, Math.max(1, TimeUnit.NANOSECONDS.toMillis(
+            deadlineNanos - System.nanoTime()))));
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while retiring YARN application", e);
+      }
+    }
+    throw lastFailure == null
+        ? new IOException("YARN application did not reach terminal state before deadline")
+        : lastFailure;
+  }
+
+  private static long deadlineAfterMillis(long timeoutMillis) {
+    long now = System.nanoTime();
+    long deadline = now + TimeUnit.MILLISECONDS.toNanos(Math.max(1, timeoutMillis));
+    return deadline < now ? Long.MAX_VALUE : deadline;
   }
 
   @Override
@@ -728,6 +923,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
           || state == YarnApplicationState.RUNNING;
       if (!running) {
         isYarnAppRunning.set(false);
+        markProviderIdentityTerminal();
         notifyTermination();
       }
       return running;

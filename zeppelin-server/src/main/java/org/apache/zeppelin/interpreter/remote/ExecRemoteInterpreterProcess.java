@@ -78,19 +78,18 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   @Override
   public void start(String userName) throws IOException {
-    if (interpreterProcessLauncher != null) {
-      throw new IOException("Interpreter process has already been started");
-    }
-    long deadlineNanos = deadlineAfterMillis(getConnectTimeout());
-    Map<String, String> launchEnvironment = prepareCredentialEnvironment();
+    prepareStart(userName);
     try {
-      launch(userName, launchEnvironment);
-      interpreterProcessLauncher.waitForReadyUntil(deadlineNanos);
-      validateReadyProcess();
-      detectAndMonitorYarnApplication();
-    } finally {
-      cleanupLaunchFiles();
+      admitProviderIdentity();
+    } catch (IOException | RuntimeException e) {
+      try {
+        abortPreparedStart();
+      } catch (IOException abortFailure) {
+        e.addSuppressed(abortFailure);
+      }
+      throw e;
     }
+    releasePreparedStart();
   }
 
   /**
@@ -114,9 +113,10 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     addReservedLaunchGate(reservedEnvironment);
     try {
       launch(userName, reservedEnvironment);
-      String locator = interpreterProcessLauncher.waitForProcessIdentity(
-          RemoteInterpreterServer.class.getName(), getInterpreterGroupId(),
-          reservedAdmissionDeadlineNanos);
+      String locator = interpreterProcessLauncher.getLaunchedProcessIdentity();
+      if (locator == null) {
+        throw new IOException("Unable to identify the gated interpreter process incarnation");
+      }
       reservedLaunchIdentity = new InterpreterProcessLaunchIdentity(
           InterpreterProcessLaunchIdentity.LOCAL_PROCESS,
           getInterpreterGroupId(), getIncarnationId(), locator);
@@ -162,6 +162,12 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
           EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
       interpreterProcessLauncher.waitForReadyUntil(reservedAdmissionDeadlineNanos);
       validateReadyProcess();
+      if (!interpreterProcessLauncher.isProcessIdentityCurrent(
+          reservedLaunchIdentity.getLocator(), RemoteInterpreterServer.class.getName(),
+          getInterpreterGroupId())) {
+        throw new IOException(
+            "Registered interpreter JVM did not preserve the admitted process incarnation");
+      }
       detectAndMonitorYarnApplication();
     } catch (IOException | RuntimeException e) {
       try {
@@ -208,8 +214,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   public synchronized boolean isPreparedLaunchIdentityCurrent(String expectedIdentity) {
     return interpreterProcessLauncher != null
-        && interpreterProcessLauncher.isProcessIdentityCurrent(
-            expectedIdentity, RemoteInterpreterServer.class.getName(), getInterpreterGroupId());
+        && interpreterProcessLauncher.isLaunchedProcessIdentityCurrent(expectedIdentity);
   }
 
   private void launch(String userName, Map<String, String> launchEnvironment) {
@@ -358,7 +363,14 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   }
 
   @Override
+  public void processStopped(String errorMessage) {
+    markProviderIdentityTerminal();
+    super.processStopped(errorMessage);
+  }
+
+  @Override
   public void stop() {
+    boolean terminal = false;
     try {
       if (isRunning()) {
         super.stop();
@@ -368,6 +380,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
         // kill process
         this.interpreterProcessLauncher.stop();
         this.interpreterProcessLauncher = null;
+        terminal = true;
         LOGGER.info("Remote exec process of interpreter group: {} is terminated",
             getInterpreterGroupId());
       } else {
@@ -375,8 +388,12 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
         super.close();
         LOGGER.warn("Try to stop a not running interpreter process of interpreter group: {}",
             getInterpreterGroupId());
+        terminal = interpreterProcessLauncher == null || !interpreterProcessLauncher.isAlive();
       }
     } finally {
+      if (terminal) {
+        markProviderIdentityTerminal();
+      }
       notifyTermination();
     }
   }
@@ -398,12 +415,16 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   @Override
   public String getProviderIdentity() {
+    InterpreterProcessLaunchIdentity reservedIdentity = reservedLaunchIdentity;
+    if (reservedIdentity != null) {
+      return reservedIdentity.getLocator();
+    }
     org.apache.hadoop.yarn.api.records.ApplicationId appId = detectYarnApplicationId();
     if (appId != null) {
       return YarnAppMonitor.get().getApplicationIdentity(appId, this);
     }
     return interpreterProcessLauncher == null
-        ? super.getProviderIdentity() : providerIdentityOrAuthenticatedEndpoint();
+        ? super.getProviderIdentity() : localProcessIdentityOrRestoredIdentity();
   }
 
   @Override
@@ -424,7 +445,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     return super.isProviderIdentityCurrent(expectedIdentity);
   }
 
-  private String providerIdentityOrAuthenticatedEndpoint() {
+  private String localProcessIdentityOrRestoredIdentity() {
     String localIdentity = interpreterProcessLauncher.getProcessIdentity(
         RemoteInterpreterServer.class.getName(), getInterpreterGroupId());
     return localIdentity == null ? super.getProviderIdentity() : localIdentity;

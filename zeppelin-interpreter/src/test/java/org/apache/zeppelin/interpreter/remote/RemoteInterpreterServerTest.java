@@ -20,6 +20,7 @@ package org.apache.zeppelin.interpreter.remote;
 import org.apache.thrift.TException;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.transport.TSocket;
+import org.apache.thrift.transport.TSaslServerTransport;
 import org.apache.thrift.transport.TTransport;
 import org.apache.zeppelin.interpreter.Interpreter;
 import org.apache.zeppelin.interpreter.InterpreterContext;
@@ -38,12 +39,16 @@ import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.security.sasl.Sasl;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -59,6 +64,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -68,6 +74,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.atLeastOnce;
@@ -79,6 +86,170 @@ import static org.mockito.Mockito.verify;
 class RemoteInterpreterServerTest {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterServerTest.class);
+
+  @Test
+  void rpcTransportsRequireConfidentialityAndLegacyClientFailsClosed() throws Exception {
+    assertEquals(InterpreterRpcSasl.REQUIRED_QOP,
+        InterpreterRpcSasl.PROPERTIES.get(Sasl.QOP));
+    assertEquals(InterpreterRpcSasl.REQUIRED_QOP,
+        RemoteInterpreterEventClient.SASL_PROPERTIES.get(Sasl.QOP));
+    assertThrows(UnsupportedOperationException.class,
+        () -> new RemoteInterpreterEventClient("localhost", 12345, 1));
+    assertNotNull(RemoteInterpreterEventClient.class.getMethod(
+        "setIntpGroupId", String.class));
+    assertThrows(IllegalArgumentException.class,
+        () -> new RemoteInterpreterServer(null, 12345, "group", ":"));
+  }
+
+  @Test
+  void runtimeCallbackCredentialIsTransactionBoundAndNotTheBootstrapBearer() {
+    String bootstrap = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    org.apache.zeppelin.interpreter.thrift.RegisterInfo first =
+        new org.apache.zeppelin.interpreter.thrift.RegisterInfo("127.0.0.1", 12345, "group");
+    org.apache.zeppelin.interpreter.thrift.RegisterInfo second =
+        new org.apache.zeppelin.interpreter.thrift.RegisterInfo("127.0.0.1", 12346, "group");
+    String firstRuntime = RemoteInterpreterEventClient.deriveRuntimeCallbackToken(
+        bootstrap, first);
+    assertFalse(bootstrap.equals(firstRuntime));
+    assertFalse(firstRuntime.equals(
+        RemoteInterpreterEventClient.deriveRuntimeCallbackToken(bootstrap, second)));
+  }
+
+  @Test
+  void passiveCaptureCannotReadPayloadAfterAuthConfNegotiation() throws Exception {
+    String group = "capture-group";
+    String commandToken = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    byte[] marker = "execution-bearer-must-not-appear".getBytes(StandardCharsets.UTF_8);
+    AtomicReference<Throwable> serverFailure = new AtomicReference<>();
+    try (ServerSocket listener = new ServerSocket(0)) {
+      Thread serverThread = new Thread(() -> {
+        try (Socket accepted = listener.accept()) {
+          TTransport raw = new TSocket(accepted);
+          TSaslServerTransport.Factory factory =
+              InterpreterRpcSasl.serverTransportFactory(group, commandToken);
+          TTransport confidential = factory.getTransport(raw);
+          confidential.open();
+          InterpreterRpcSasl.requireConfidentiality(
+              (TSaslServerTransport) confidential);
+          byte[] received = new byte[marker.length];
+          confidential.readAll(received, 0, received.length);
+          assertTrue(java.util.Arrays.equals(marker, received));
+          confidential.close();
+        } catch (Throwable failure) {
+          serverFailure.set(failure);
+        }
+      });
+      serverThread.start();
+
+      CapturingTransport capture = new CapturingTransport(
+          new TSocket("127.0.0.1", listener.getLocalPort(), 5_000));
+      TTransport confidential = InterpreterRpcSasl.clientTransport(
+          capture, group, commandToken);
+      confidential.open();
+      InterpreterRpcSasl.requireConfidentiality(
+          (org.apache.thrift.transport.TSaslClientTransport) confidential);
+      capture.resetCapture();
+      confidential.write(marker, 0, marker.length);
+      confidential.flush();
+      confidential.close();
+      serverThread.join(5_000);
+
+      assertFalse(serverThread.isAlive());
+      if (serverFailure.get() != null) {
+        throw new AssertionError(serverFailure.get());
+      }
+      assertFalse(containsSequence(capture.capturedBytes(), marker));
+    }
+  }
+
+  @Test
+  void partialCommandSaslFrameIsClosedByFiniteReadDeadline() throws Exception {
+    int port = RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces();
+    RemoteInterpreterServer server = new RemoteInterpreterServer(
+        "localhost", port, ":", "partial-frame-group", true,
+        "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", false);
+    server.start();
+    long startDeadline = System.currentTimeMillis() + 5_000;
+    while (!server.isRunning() && System.currentTimeMillis() < startDeadline) {
+      Thread.sleep(25);
+    }
+    assertTrue(server.isRunning());
+    try (Socket socket = new Socket("127.0.0.1", server.getPort())) {
+      socket.setSoTimeout(InterpreterRpcSasl.SASL_SOCKET_TIMEOUT_MILLIS + 2_000);
+      socket.getOutputStream().write(0);
+      socket.getOutputStream().flush();
+      while (socket.getInputStream().read() != -1) {
+        // A SASL error frame may precede EOF.
+      }
+    } finally {
+      server.shutdown();
+    }
+  }
+
+  private static boolean containsSequence(byte[] haystack, byte[] needle) {
+    for (int start = 0; start <= haystack.length - needle.length; start++) {
+      int index = 0;
+      while (index < needle.length && haystack[start + index] == needle[index]) {
+        index++;
+      }
+      if (index == needle.length) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static final class CapturingTransport extends TTransport {
+    private final TTransport delegate;
+    private final ByteArrayOutputStream capture = new ByteArrayOutputStream();
+
+    private CapturingTransport(TTransport delegate) {
+      this.delegate = delegate;
+    }
+
+    private void resetCapture() {
+      capture.reset();
+    }
+
+    private byte[] capturedBytes() {
+      return capture.toByteArray();
+    }
+
+    @Override
+    public boolean isOpen() {
+      return delegate.isOpen();
+    }
+
+    @Override
+    public void open() throws org.apache.thrift.transport.TTransportException {
+      delegate.open();
+    }
+
+    @Override
+    public void close() {
+      delegate.close();
+    }
+
+    @Override
+    public int read(byte[] bytes, int offset, int length)
+        throws org.apache.thrift.transport.TTransportException {
+      return delegate.read(bytes, offset, length);
+    }
+
+    @Override
+    public void write(byte[] bytes, int offset, int length)
+        throws org.apache.thrift.transport.TTransportException {
+      capture.write(bytes, offset, length);
+      delegate.write(bytes, offset, length);
+    }
+
+    @Override
+    public void flush() throws org.apache.thrift.transport.TTransportException {
+      delegate.flush();
+    }
+  }
+
   @Test
   void launchGateBlocksUntilDurableReleaseAndConsumesGate(
       @TempDir Path temporaryDirectory) throws Exception {
@@ -406,17 +577,31 @@ class RemoteInterpreterServerTest {
 
   @Test
   void testExistingProcessRegistersOnlyAfterInitReadiness() throws Exception {
+    String bootstrapToken = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    RemoteInterpreterEventClient initialClient = mock(RemoteInterpreterEventClient.class);
+    RemoteInterpreterEventClient bootstrapClient = mock(RemoteInterpreterEventClient.class);
     RemoteInterpreterEventClient runtimeClient = mock(RemoteInterpreterEventClient.class);
-    RemoteInterpreterEventClient registrationClient = mock(RemoteInterpreterEventClient.class);
+    doThrow(new RuntimeException("bootstrap transport revoked"))
+        .when(bootstrapClient).registerInterpreterProcess(any());
     AtomicInteger createdClients = new AtomicInteger();
     RemoteInterpreterServer server = new RemoteInterpreterServer("localhost",
         RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":",
-        "setting-existing_process", true, "callback-token", true) {
+        "setting-existing_process", true, bootstrapToken, true) {
       @Override
       RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
                                                                  int eventServerPort,
                                                                  int connectionPoolSize) {
-        return createdClients.getAndIncrement() == 0 ? runtimeClient : registrationClient;
+        createdClients.incrementAndGet();
+        return initialClient;
+      }
+
+      @Override
+      RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
+                                                                 int eventServerPort,
+                                                                 int connectionPoolSize,
+                                                                 String callbackToken) {
+        createdClients.incrementAndGet();
+        return bootstrapToken.equals(callbackToken) ? bootstrapClient : runtimeClient;
       }
     };
     server.start();
@@ -433,15 +618,18 @@ class RemoteInterpreterServerTest {
     properties.put("zeppelin.interpreter.connection.poolsize", "1");
     server.init(properties);
 
-    assertEquals(2, createdClients.get());
+    assertEquals(4, createdClients.get());
     assertSame(runtimeClient, server.intpEventClient);
-    verify(registrationClient).registerInterpreterProcess(argThat(info ->
+    verify(bootstrapClient).registerInterpreterProcess(argThat(info ->
+        info.getInterpreterGroupId().equals("setting-existing_process")));
+    verify(runtimeClient).registerInterpreterProcess(argThat(info ->
         info.getInterpreterGroupId().equals("setting-existing_process")));
     stopRemoteInterpreterServer(server, 10_000);
   }
 
   @Test
   void testRegistrationFailureStopsInterpreterServer() throws Exception {
+    String bootstrapToken = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
     RemoteInterpreterEventClient runtimeClient = mock(RemoteInterpreterEventClient.class);
     RemoteInterpreterEventClient registrationClient = mock(RemoteInterpreterEventClient.class);
     doThrow(new RuntimeException("callback registration failed"))
@@ -450,12 +638,20 @@ class RemoteInterpreterServerTest {
     AtomicInteger createdClients = new AtomicInteger();
     RemoteInterpreterServer server = new RemoteInterpreterServer("localhost",
         RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":",
-        "setting-existing_process", true, "callback-token", true) {
+        "setting-existing_process", true, bootstrapToken, true) {
       @Override
       RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
                                                                  int eventServerPort,
                                                                  int connectionPoolSize) {
         return createdClients.getAndIncrement() == 0 ? runtimeClient : registrationClient;
+      }
+
+      @Override
+      RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
+                                                                 int eventServerPort,
+                                                                 int connectionPoolSize,
+                                                                 String callbackToken) {
+        return registrationClient;
       }
 
       @Override

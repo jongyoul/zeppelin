@@ -36,6 +36,7 @@ import org.apache.zeppelin.interpreter.remote.AppendOutputRunner;
 import org.apache.zeppelin.interpreter.remote.InvokeResourceMethodEventMessage;
 import org.apache.zeppelin.interpreter.remote.RemoteAngularObject;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
@@ -153,8 +154,10 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     Thread startingThread = new Thread() {
       @Override
       public void run() {
-        try (TServerSocket tSocket = new TServerSocket(zConf.getZeppelinServerRpcPort().orElse(
-            RemoteInterpreterUtils.findAvailablePort(zConf.getZeppelinServerRPCPortRange())))
+        try (TServerSocket tSocket = new TServerSocket(
+            zConf.getZeppelinServerRpcPort().orElse(
+                RemoteInterpreterUtils.findAvailablePort(zConf.getZeppelinServerRPCPortRange())),
+            InterpreterRpcSasl.SASL_SOCKET_TIMEOUT_MILLIS)
         ) {
           port = tSocket.getServerSocket().getLocalPort();
           host = RemoteInterpreterUtils.findAvailableHostAddress();
@@ -299,6 +302,14 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   public void revokeCallbackToken(String interpreterGroupId, String callbackToken) {
     CallbackCredential credential = callbackCredentials.get(interpreterGroupId);
     if (credential != null && credential.token.equals(callbackToken)) {
+      removeCallbackCredential(interpreterGroupId, credential);
+    }
+  }
+
+  public synchronized void revokeCallbackCredential(String interpreterGroupId,
+                                                     RemoteInterpreterProcess process) {
+    CallbackCredential credential = callbackCredentials.get(interpreterGroupId);
+    if (credential != null && credential.process == process) {
       removeCallbackCredential(interpreterGroupId, credential);
     }
   }
@@ -745,6 +756,39 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     return replacement;
   }
 
+  private synchronized CallbackCredential rotateBootstrapCredential(
+      CallbackCredential bootstrap,
+      String runtimeToken,
+      String registeredHost,
+      int registeredPort,
+      String providerIdentity) throws InterpreterRPCException {
+    if (bootstrap == null || bootstrap.state != CallbackCredentialState.BOOTSTRAP
+        || callbackCredentials.get(bootstrap.interpreterGroupId) != bootstrap) {
+      throw new InterpreterRPCException(
+          "Interpreter bootstrap credential is no longer current");
+    }
+    bootstrap.state = CallbackCredentialState.ROTATING;
+    CallbackCredential runtime = new CallbackCredential(
+        bootstrap.interpreterGroupId, runtimeToken, registeredHost, registeredPort,
+        CallbackCredentialState.ACTIVE);
+    runtime.process = bootstrap.process;
+    runtime.incarnationId = bootstrap.incarnationId;
+    runtime.providerIdentity = providerIdentity;
+    callbackCredentialsByAuthenticationId.put(runtime.authenticationId, runtime);
+    if (!callbackCredentials.replace(bootstrap.interpreterGroupId, bootstrap, runtime)) {
+      callbackCredentialsByAuthenticationId.remove(runtime.authenticationId, runtime);
+      bootstrap.state = CallbackCredentialState.REVOKED;
+      closeConnections(bootstrap.connections);
+      throw new InterpreterRPCException(
+          "Interpreter runtime credential transaction was replaced");
+    }
+    callbackCredentialsByAuthenticationId.remove(bootstrap.authenticationId, bootstrap);
+    bootstrap.state = CallbackCredentialState.REVOKED;
+    closeConnections(bootstrap.connections);
+    revokeExecutions(bootstrap.interpreterGroupId);
+    return runtime;
+  }
+
   private synchronized void removeCallbackCredential(String interpreterGroupId,
                                                      CallbackCredential credential) {
     if (callbackCredentials.remove(interpreterGroupId, credential)) {
@@ -799,7 +843,9 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
           boolean authorized = authorizeCallback.getAuthenticationID().equals(
               authorizeCallback.getAuthorizationID())
               && ((credential != null
-                  && callbackCredentials.get(credential.interpreterGroupId) == credential)
+                  && callbackCredentials.get(credential.interpreterGroupId) == credential
+                  && credential.state != CallbackCredentialState.ROTATING
+                  && credential.state != CallbackCredentialState.REVOKED)
                   || (execution != null && isExecutionValid(execution, false)));
           authorizeCallback.setAuthorized(authorized);
           if (authorized) {
@@ -872,6 +918,12 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         throw new SecurityException(
             "Interpreter callback connection is not authenticated");
       }
+      try {
+        InterpreterRpcSasl.requireConfidentiality((TSaslServerTransport) transport);
+      } catch (javax.security.sasl.SaslException e) {
+        throw new SecurityException(
+            "Interpreter callback connection is not confidential", e);
+      }
       String authenticationId = ((TSaslServerTransport) transport)
           .getSaslServer().getAuthorizationID();
       CallbackCredential credential =
@@ -917,6 +969,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
       }
       AuthenticatedConnectionContext context = (AuthenticatedConnectionContext) serverContext;
       if (callbackCredentials.get(context.interpreterGroupId) != context.credential
+          || context.credential.state == CallbackCredentialState.ROTATING
+          || context.credential.state == CallbackCredentialState.REVOKED
           || (context.execution != null && !isExecutionValid(context.execution, false))) {
         throw new SecurityException("Interpreter callback credential is no longer valid");
       }
@@ -932,6 +986,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   private enum CallbackCredentialState {
     BOOTSTRAP,
+    ROTATING,
     PENDING_RECOVERY,
     ACTIVE,
     REVOKED
@@ -1235,12 +1290,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         interpreterProcess.abortRegistrationEndpointPreparation();
         throw e;
       }
-      authenticatedCredential.providerIdentity = providerIdentity;
       LOGGER.info("Register interpreter process: {}:{}, interpreterGroup: {}",
           endpointHost, registerInfo.getPort(), registerInfo.getInterpreterGroupId());
-      authenticatedCredential.registeredHost = endpointHost;
-      authenticatedCredential.registeredPort = registerInfo.getPort();
-      authenticatedCredential.state = CallbackCredentialState.ACTIVE;
       try {
         interpreterProcess.processStarted(registerInfo.port, endpointHost);
       } catch (RuntimeException e) {
@@ -1248,23 +1299,17 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         removeCallbackCredential(registerInfo.getInterpreterGroupId(), authenticatedCredential);
         throw e;
       }
+      RegisterInfo normalizedRegistration = new RegisterInfo(
+          endpointHost, registerInfo.getPort(), registerInfo.getInterpreterGroupId());
+      String runtimeToken = RemoteInterpreterEventClient.deriveRuntimeCallbackToken(
+          authenticatedCredential.token, normalizedRegistration);
+      rotateBootstrapCredential(authenticatedCredential, runtimeToken,
+          endpointHost, registerInfo.getPort(), providerIdentity);
     }
   }
 
   static String normalizeEndpointHost(String host) {
-    if (StringUtils.isBlank(host) || host.length() > 512
-        || host.indexOf('\n') >= 0 || host.indexOf('\r') >= 0 || host.indexOf('\t') >= 0
-        || host.indexOf('/') >= 0) {
-      return null;
-    }
-    if (host.startsWith("[") ^ host.endsWith("]")) {
-      return null;
-    }
-    if (host.startsWith("[")) {
-      String unwrapped = host.substring(1, host.length() - 1);
-      return StringUtils.isBlank(unwrapped) || unwrapped.indexOf(':') < 0 ? null : unwrapped;
-    }
-    return host;
+    return RemoteInterpreterEventClient.normalizeRegistrationHost(host);
   }
 
   @Override

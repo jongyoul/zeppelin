@@ -61,6 +61,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -270,7 +271,8 @@ public class InterpreterSetting {
       try {
         this.recoveryStorage = new NullRecoveryStorage(zConf, interpreterSettingManager);
       } catch (IOException e) {
-        // ignore this exception as NullRecoveryStorage will do nothing.
+        throw new IllegalStateException(
+            "Unable to initialize interpreter retirement storage", e);
       }
     }
   }
@@ -299,6 +301,11 @@ public class InterpreterSetting {
   private InterpreterLauncher createLauncher(Properties properties) throws IOException {
     return pluginManager.loadInterpreterLauncher(
         getLauncherPlugin(properties), recoveryStorage);
+  }
+
+  public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
+                                     long deadlineNanos) throws IOException {
+    createLauncher(getJavaProperties()).retireRecoveredProcess(identity, deadlineNanos);
   }
 
   public AngularObjectRegistryListener getAngularObjectRegistryListener() {
@@ -833,6 +840,10 @@ public class InterpreterSetting {
       return InterpreterLaunchCapability.unsupported(
           "Reserved secure launch is unavailable on Windows");
     }
+    if (!usesStandardUnixInterpreterRunner()) {
+      return InterpreterLaunchCapability.unsupported(
+          "Configured interpreter runner requires an explicit secure provider adapter");
+    }
     String configuredLauncher = properties.getProperty("zeppelin.interpreter.launcher");
     if (StringUtils.isNotBlank(configuredLauncher)) {
       return InterpreterLaunchCapability.unsupported(
@@ -856,6 +867,90 @@ public class InterpreterSetting {
     }
     return InterpreterLaunchCapability.supported(
         InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
+  }
+
+  /**
+   * Side-effect-free preflight for every authenticated launch. Unknown launchers, parent-only
+   * identities, and application modes without a provider retirement adapter fail before plugin
+   * construction, credential issuance, filesystem writes, or provider submission.
+   */
+  public InterpreterLaunchCapability getSecureLaunchCapability(Properties properties) {
+    if (option.isExistingProcess()) {
+      // The group-specific value is validated in createInterpreterProcess; this branch only
+      // records that existing processes require an explicit attested locator contract.
+      return InterpreterLaunchCapability.supported(
+          InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
+    }
+    if (option.isUserImpersonate()) {
+      return InterpreterLaunchCapability.unsupported(
+          "Interpreter impersonation lacks an attested child-process identity adapter");
+    }
+    if (interpreterRunner != null) {
+      return InterpreterLaunchCapability.unsupported(
+          "Custom interpreter runners require an explicit secure provider adapter");
+    }
+    String launcherPlugin = getLauncherPlugin(properties);
+    if ("DockerInterpreterLauncher".equals(launcherPlugin)) {
+      return InterpreterLaunchCapability.supported(
+          InterpreterProcessLaunchIdentity.DOCKER_CONTAINER);
+    }
+    if ("K8sStandardInterpreterLauncher".equals(launcherPlugin)) {
+      return InterpreterLaunchCapability.supported(
+          InterpreterProcessLaunchIdentity.KUBERNETES_POD);
+    }
+    if ("YarnInterpreterLauncher".equals(launcherPlugin)) {
+      return InterpreterLaunchCapability.supported(
+          InterpreterProcessLaunchIdentity.YARN_APPLICATION);
+    }
+    if ("SparkInterpreterLauncher".equals(launcherPlugin)) {
+      String master = properties.getProperty("spark.master", "local[*]")
+          .toLowerCase(java.util.Locale.ROOT);
+      String deployMode = properties.getProperty("spark.submit.deployMode", "client");
+      if ("cluster".equalsIgnoreCase(deployMode)) {
+        return InterpreterLaunchCapability.unsupported(
+            "Spark cluster mode requires an explicit secure provider adapter");
+      }
+      if (!usesStandardUnixInterpreterRunner()) {
+        return InterpreterLaunchCapability.unsupported(
+            "Configured interpreter runner requires an explicit secure provider adapter");
+      }
+      return InterpreterLaunchCapability.supported(
+          InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
+    }
+    if ("FlinkInterpreterLauncher".equals(launcherPlugin)) {
+      String mode = properties.getProperty("flink.execution.mode", "local");
+      if (!"local".equalsIgnoreCase(mode) && !"remote".equalsIgnoreCase(mode)) {
+        return InterpreterLaunchCapability.unsupported(
+            "Flink application mode requires an explicit secure provider adapter");
+      }
+      if (!usesStandardUnixInterpreterRunner()) {
+        return InterpreterLaunchCapability.unsupported(
+            "Configured interpreter runner requires an explicit secure provider adapter");
+      }
+      return InterpreterLaunchCapability.supported(
+          InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
+    }
+    if ("StandardInterpreterLauncher".equals(launcherPlugin)) {
+      if (!usesStandardUnixInterpreterRunner()) {
+        return InterpreterLaunchCapability.unsupported(
+            "Configured interpreter runner requires an explicit secure provider adapter");
+      }
+      return InterpreterLaunchCapability.supported(
+          InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
+    }
+    return InterpreterLaunchCapability.unsupported(
+        "Interpreter launcher requires an explicit secure provider adapter");
+  }
+
+  private boolean usesStandardUnixInterpreterRunner() {
+    String configured = zConf.getInterpreterRemoteRunnerPath();
+    String home = zConf.getZeppelinHome();
+    if (StringUtils.isAnyBlank(configured, home)) {
+      return false;
+    }
+    Path configuredPath = Path.of(configured).toAbsolutePath().normalize();
+    Path standardPath = Path.of(home, "bin", "interpreter.sh").toAbsolutePath().normalize();
+    return configuredPath.equals(standardPath);
   }
 
   /**
@@ -895,7 +990,7 @@ public class InterpreterSetting {
       }
       interpreterEventServer.bindCallbackCredential(interpreterGroupId, callbackToken, process);
       process.setTerminationListener(() -> {
-        interpreterEventServer.revokeCallbackToken(interpreterGroupId, callbackToken);
+        interpreterEventServer.revokeCallbackCredential(interpreterGroupId, process);
         try {
           recoveryStorage.onInterpreterClientStop(process);
         } catch (IOException e) {
@@ -1043,6 +1138,20 @@ public class InterpreterSetting {
                                                                  String userName,
                                                                  Properties properties)
       throws IOException {
+    getSecureLaunchCapability(properties).requireSupported();
+    String existingProviderIdentity = null;
+    if (option.isExistingProcess()) {
+      String identityVariable =
+          InterpreterProcessLaunchIdentity.existingProcessIdentityEnvironmentVariable(
+              interpreterGroupId);
+      existingProviderIdentity = System.getenv(identityVariable);
+      if (!InterpreterProcessLaunchIdentity.isValidLocator(
+          InterpreterProcessLaunchIdentity.LOCAL_PROCESS, existingProviderIdentity)) {
+        throw new IOException("Externally managed interpreters require an attested local PID "
+            + "and start-time identity in " + identityVariable
+            + "; other providers need an explicit secure adapter");
+      }
+    }
     InterpreterLauncher launcher = createLauncher(properties);
     String callbackToken = interpreterEventServer.getCallbackToken(interpreterGroupId);
     InterpreterClient recoveredClient = zConf.isRecoveryEnabled()
@@ -1091,11 +1200,14 @@ public class InterpreterSetting {
     try {
       RemoteInterpreterProcess process = (RemoteInterpreterProcess) launcher.launch(launchContext);
       process.setCommandToken(commandToken);
+      process.setProviderIdentityAdmission(
+          admitted -> recoveryStorage.onInterpreterClientStart(admitted));
+      if (existingProviderIdentity != null) {
+        process.restoreProviderIdentity(existingProviderIdentity);
+      }
       interpreterEventServer.bindCallbackCredential(interpreterGroupId, callbackToken, process);
-      String launchedCallbackToken = callbackToken;
       process.setTerminationListener(() -> {
-        interpreterEventServer.revokeCallbackToken(
-            interpreterGroupId, launchedCallbackToken);
+        interpreterEventServer.revokeCallbackCredential(interpreterGroupId, process);
         try {
           recoveryStorage.onInterpreterClientStop(process);
         } catch (IOException e) {

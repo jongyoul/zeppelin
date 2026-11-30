@@ -24,6 +24,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -261,6 +264,89 @@ class InterpreterShellScriptTest {
         Files.readString(captureFile, StandardCharsets.UTF_8));
     assertEquals("\n\n\n", Files.readString(downloaderCapture, StandardCharsets.UTF_8));
     assertFalse(Files.exists(credentialFile));
+    assertFalse(output.contains(CALLBACK_TOKEN));
+    assertFalse(output.contains(COMMAND_TOKEN));
+  }
+
+  @Test
+  void reservedLaunchCannotReadCredentialsOrRunDownloaderBeforeAdmission(
+      @TempDir Path temporaryDirectory) throws Exception {
+    Path zeppelinHome = Paths.get("..").toAbsolutePath().normalize();
+    Path fakeJavaHome = Files.createDirectories(temporaryDirectory.resolve("java-home/bin"))
+        .getParent();
+    Path captureFile = temporaryDirectory.resolve("java-capture");
+    Path fakeJava = fakeJavaHome.resolve("bin/java");
+    Files.writeString(fakeJava,
+        "#!/bin/bash\n"
+            + "if [[ \"$1\" == \"-version\" ]]; then\n"
+            + "  echo 'openjdk version \"11.0.0\"' >&2\n"
+            + "  exit 0\n"
+            + "fi\n"
+            + "if [[ \"$*\" == *RemoteInterpreterDownloader* ]]; then\n"
+            + "  printf 'downloader\\n' >> \"${CAPTURE_FILE}\"\n"
+            + "  exit 0\n"
+            + "fi\n"
+            + "printf 'server\\n' >> \"${CAPTURE_FILE}\"\n"
+            + "cat \"${ZEPPELIN_INTERPRETER_CREDENTIAL_FILE}\" >> \"${CAPTURE_FILE}\"\n",
+        StandardCharsets.UTF_8);
+    fakeJava.toFile().setExecutable(true);
+
+    Path confDirectory = Files.createDirectory(temporaryDirectory.resolve("conf"));
+    Path interpreterDirectory = Files.createDirectory(temporaryDirectory.resolve("interpreter"));
+    Path localRepo = Files.createDirectory(temporaryDirectory.resolve("local-repo"));
+    Path logDirectory = Files.createDirectory(temporaryDirectory.resolve("logs"));
+    Path pidDirectory = Files.createDirectory(temporaryDirectory.resolve("run"));
+    Path launchDirectory = Files.createDirectory(pidDirectory.resolve("launch"));
+    Files.setPosixFilePermissions(launchDirectory,
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE,
+            PosixFilePermission.OWNER_EXECUTE));
+    Path credentialFile = launchDirectory.resolve("credential");
+    Files.writeString(credentialFile, CALLBACK_TOKEN + "\n" + COMMAND_TOKEN + "\n",
+        StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(credentialFile,
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+    Path gateFile = launchDirectory.resolve("release");
+
+    ProcessBuilder processBuilder = new ProcessBuilder(
+        zeppelinHome.resolve("bin/interpreter.sh").toString(),
+        "-p", "12345", "-r", ":", "-i", "group-id",
+        "-d", interpreterDirectory.toString(), "-l", localRepo.toString(),
+        "-g", "test");
+    processBuilder.redirectErrorStream(true);
+    Map<String, String> environment = processBuilder.environment();
+    environment.put("JAVA_HOME", fakeJavaHome.toString());
+    environment.put("ZEPPELIN_HOME", zeppelinHome.toString());
+    environment.put("ZEPPELIN_CONF_DIR", confDirectory.toString());
+    environment.put("ZEPPELIN_LOG_DIR", logDirectory.toString());
+    environment.put("ZEPPELIN_PID_DIR", pidDirectory.toString());
+    environment.put("INTERPRETER_GROUP_ID", "group-id");
+    environment.put("ZEPPELIN_INTERPRETER_CREDENTIAL_FILE", credentialFile.toString());
+    environment.put("ZEPPELIN_INTERPRETER_LAUNCH_GATE_FILE", gateFile.toString());
+    environment.put("ZEPPELIN_INTERPRETER_LAUNCH_GATE_DEADLINE_EPOCH_MILLIS",
+        Long.toString(System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(30)));
+    environment.put("CAPTURE_FILE", captureFile.toString());
+    environment.remove("ZEPPELIN_INTERPRETER_EVENT_TOKEN");
+    environment.remove("ZEPPELIN_INTERPRETER_COMMAND_TOKEN");
+
+    Process process = processBuilder.start();
+    Thread.sleep(200);
+    assertTrue(process.isAlive());
+    assertTrue(Files.exists(credentialFile));
+    assertFalse(Files.exists(captureFile));
+
+    Path pendingGate = launchDirectory.resolve("release.pending");
+    Files.writeString(pendingGate, "release\n", StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(pendingGate,
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+    Files.move(pendingGate, gateFile, StandardCopyOption.ATOMIC_MOVE);
+
+    assertTrue(process.waitFor(30, TimeUnit.SECONDS));
+    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    assertEquals(0, process.exitValue(), output);
+    assertEquals("downloader\nserver\n" + CALLBACK_TOKEN + "\n" + COMMAND_TOKEN + "\n",
+        Files.readString(captureFile, StandardCharsets.UTF_8));
+    assertFalse(Files.exists(credentialFile));
+    assertFalse(Files.exists(gateFile));
     assertFalse(output.contains(CALLBACK_TOKEN));
     assertFalse(output.contains(COMMAND_TOKEN));
   }
