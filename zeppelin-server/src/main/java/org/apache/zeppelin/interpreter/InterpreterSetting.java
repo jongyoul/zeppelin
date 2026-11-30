@@ -37,11 +37,13 @@ import org.apache.zeppelin.dep.DependencyResolver;
 import org.apache.zeppelin.display.AngularObjectRegistry;
 import org.apache.zeppelin.display.AngularObjectRegistryListener;
 import org.apache.zeppelin.interpreter.launcher.InterpreterLaunchContext;
+import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
 import org.apache.zeppelin.interpreter.launcher.InterpreterLauncher;
 import org.apache.zeppelin.interpreter.recovery.NullRecoveryStorage;
 import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
 import org.apache.zeppelin.interpreter.remote.RemoteAngularObjectRegistry;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreter;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
 import org.apache.zeppelin.plugin.PluginManager;
@@ -460,6 +462,16 @@ public class InterpreterSetting {
     }
   }
 
+  void removeInterpreterGroup(String groupId, ManagedInterpreterGroup expected) {
+    try {
+      interpreterGroupWriteLock.lock();
+      interpreterGroups.remove(groupId, expected);
+    } finally {
+      interpreterGroupWriteLock.unlock();
+    }
+  }
+
+
   public ManagedInterpreterGroup getInterpreterGroup(String user, String noteId) {
     return getInterpreterGroup(getExecutionContext(user, noteId));
   }
@@ -845,12 +857,53 @@ public class InterpreterSetting {
                                                                  Properties properties)
       throws IOException {
     InterpreterLauncher launcher = createLauncher(properties);
+    String callbackToken = interpreterEventServer.getCallbackToken(interpreterGroupId);
+    InterpreterClient recoveredClient = zConf.isRecoveryEnabled()
+        ? recoveryStorage.getInterpreterClient(interpreterGroupId) : null;
+    boolean reusableRecoveryCredential = recoveredClient != null && recoveredClient.isRunning();
+    boolean installedLaunchCredential = false;
+    if (!reusableRecoveryCredential) {
+      if (option.isExistingProcess()) {
+        String tokenVariable =
+            RemoteInterpreterEventClient.existingProcessTokenEnvironmentVariable(interpreterGroupId);
+        callbackToken = System.getenv(tokenVariable);
+        if (callbackToken == null || !callbackToken.matches("[A-Za-z0-9_-]{43}")) {
+          throw new IOException("Externally managed interpreters require a distinct 32-byte "
+              + "base64url callback credential in " + tokenVariable + " on the Zeppelin server "
+              + "and " + RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV + " on the interpreter");
+        }
+        interpreterEventServer.registerCallbackToken(interpreterGroupId, callbackToken);
+      } else {
+        callbackToken = interpreterEventServer.issueCallbackToken(interpreterGroupId);
+      }
+      installedLaunchCredential = true;
+    } else if (StringUtils.isBlank(callbackToken)) {
+      throw new IOException("Recovered interpreter callback credential is unavailable");
+    }
     InterpreterLaunchContext launchContext = new
         InterpreterLaunchContext(properties, option, interpreterRunner, userName,
-        interpreterGroupId, id, group, name, interpreterEventServer.getPort(), interpreterEventServer.getHost());
-    RemoteInterpreterProcess process = (RemoteInterpreterProcess) launcher.launch(launchContext);
-    recoveryStorage.onInterpreterClientStart(process);
-    return process;
+        interpreterGroupId, id, group, name, interpreterEventServer.getPort(),
+        interpreterEventServer.getHost());
+    launchContext.setIntpEventCallbackToken(callbackToken);
+    try {
+      RemoteInterpreterProcess process = (RemoteInterpreterProcess) launcher.launch(launchContext);
+      String launchedCallbackToken = callbackToken;
+      process.setTerminationListener(() -> {
+        interpreterEventServer.revokeCallbackToken(
+            interpreterGroupId, launchedCallbackToken);
+        try {
+          recoveryStorage.onInterpreterClientStop(process);
+        } catch (IOException e) {
+          LOGGER.warn("Fail to remove terminated interpreter process from recovery storage", e);
+        }
+      });
+      return process;
+    } catch (IOException | RuntimeException e) {
+      if (installedLaunchCredential) {
+        interpreterEventServer.revokeCallbackToken(interpreterGroupId, callbackToken);
+      }
+      throw e;
+    }
   }
 
   List<Interpreter> getOrCreateSession(String user, String noteId) {

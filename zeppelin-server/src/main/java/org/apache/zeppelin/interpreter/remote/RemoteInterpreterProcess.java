@@ -30,7 +30,6 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.text.SimpleDateFormat;
-import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
@@ -49,6 +48,8 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   private PooledRemoteClient<Client> resourceResponseClient;
   private final long startTimeMs;
   private final String startTime;
+  private Runnable terminationListener = () -> { };
+  private boolean terminated;
 
   public RemoteInterpreterProcess(int connectTimeout,
                                   int connectionPoolSize,
@@ -104,6 +105,20 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     return startTimeMs;
   }
 
+  public synchronized void setTerminationListener(Runnable terminationListener) {
+    this.terminationListener = terminationListener;
+    if (terminated) {
+      terminationListener.run();
+    }
+  }
+
+  protected synchronized void notifyTermination() {
+    if (!terminated) {
+      terminated = true;
+      terminationListener.run();
+    }
+  }
+
   @Override
   public void close() {
     if (remoteClient != null) {
@@ -141,37 +156,43 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     return resourceResponseClient.callRemoteFunctionOnce(func);
   }
 
-  public void init(ZeppelinConfiguration zConf) {
-    init(zConf, Collections.emptyMap());
-  }
-
-  /**
-   * Pushes the server configuration into the interpreter process.
-   *
-   * @param overrides entries to put on top of the global configuration, for settings that are
-   *                  resolved per interpreter setting rather than globally
-   */
-  public void init(ZeppelinConfiguration zConf, Map<String, String> overrides) {
-    Map<String, String> properties = new HashMap<>(zConf.getCompleteConfiguration());
-    properties.putAll(overrides);
+  public void init(ZeppelinConfiguration zConf, String interpreterGroupId,
+                   Map<String, String> overrides) {
     callRemoteFunction(client -> {
-      client.init(properties);
+      client.init(createInitConfiguration(zConf, interpreterGroupId, overrides));
       return null;
     });
+  }
+
+  static Map<String, String> createInitConfiguration(ZeppelinConfiguration zConf,
+      String interpreterGroupId, Map<String, String> overrides) {
+    Map<String, String> configuration = new HashMap<>(zConf.getCompleteConfiguration());
+    configuration.putAll(overrides);
+    // The callback credential is bootstrap material supplied by the launcher. Never copy it
+    // into the unencrypted interpreter RPC payload, including when an operator accidentally
+    // configures the reserved property in zeppelin-site.xml.
+    configuration.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY);
+    configuration.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY,
+        interpreterGroupId);
+    return configuration;
   }
 
   @Override
   public boolean recover() {
     try {
-      remoteClient.callRemoteFunction(client -> {
-        client.reconnect(intpEventServerHost, intpEventServerPort);
-        return null;
-      });
+      reconnectToEventServer();
       return true;
     } catch (Exception e) {
       LOGGER.error("Fail to recover remote interpreter process: {}" , e.getMessage());
       return false;
     }
+  }
+
+  protected void reconnectToEventServer() {
+    remoteClient.callRemoteFunction(client -> {
+      client.reconnect(intpEventServerHost, intpEventServerPort);
+      return null;
+    });
   }
 
 

@@ -20,15 +20,21 @@ package org.apache.zeppelin.interpreter;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.thrift.TException;
+import org.apache.thrift.server.ServerContext;
+import org.apache.thrift.server.TServerEventHandler;
 import org.apache.thrift.server.TThreadPoolServer;
+import org.apache.thrift.transport.TSaslServerTransport;
 import org.apache.thrift.transport.TServerSocket;
+import org.apache.thrift.transport.TTransport;
 import org.apache.thrift.transport.TTransportException;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.display.AngularObject;
 import org.apache.zeppelin.interpreter.remote.AppendOutputRunner;
 import org.apache.zeppelin.interpreter.remote.InvokeResourceMethodEventMessage;
 import org.apache.zeppelin.interpreter.remote.RemoteAngularObject;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
@@ -57,6 +63,14 @@ import org.apache.zeppelin.user.AuthenticationInfo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.security.auth.callback.Callback;
+import javax.security.auth.callback.CallbackHandler;
+import javax.security.auth.callback.NameCallback;
+import javax.security.auth.callback.PasswordCallback;
+import javax.security.auth.callback.UnsupportedCallbackException;
+import javax.security.sasl.AuthorizeCallback;
+import javax.security.sasl.RealmCallback;
+import javax.security.sasl.RealmChoiceCallback;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.DirectoryStream;
@@ -64,12 +78,15 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -79,12 +96,20 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterEventServer.class);
   private static final Gson GSON = new Gson();
+  private static final int CALLBACK_TOKEN_BYTES = 32;
+  private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  private static final ThreadLocal<String> AUTHENTICATED_INTERPRETER_GROUP = new ThreadLocal<>();
+  private static final ThreadLocal<CallbackCredential> AUTHENTICATED_CREDENTIAL =
+      new ThreadLocal<>();
 
   private int port;
   private String host;
   private ZeppelinConfiguration zConf;
   private TThreadPoolServer thriftServer;
   private InterpreterSettingManager interpreterSettingManager;
+  private final Map<String, CallbackCredential> callbackCredentials = new ConcurrentHashMap<>();
+  private final Map<String, CallbackCredential> callbackCredentialsByAuthenticationId =
+      new ConcurrentHashMap<>();
 
   private final ScheduledExecutorService appendService =
       Executors.newSingleThreadScheduledExecutor();
@@ -111,8 +136,17 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
           LOGGER.info("InterpreterEventServer is starting at {}:{}", host, port);
           RemoteInterpreterEventService.Processor<RemoteInterpreterEventServer> processor =
               new RemoteInterpreterEventService.Processor<>(RemoteInterpreterEventServer.this);
+          TSaslServerTransport.Factory transportFactory = new TSaslServerTransport.Factory(
+              RemoteInterpreterEventClient.SASL_MECHANISM,
+              RemoteInterpreterEventClient.SASL_PROTOCOL,
+              RemoteInterpreterEventClient.SASL_SERVER_NAME,
+              RemoteInterpreterEventClient.SASL_PROPERTIES,
+              createSaslCallbackHandler());
           thriftServer = new TThreadPoolServer(
-              new TThreadPoolServer.Args(tSocket).processor(processor));
+              new TThreadPoolServer.Args(tSocket)
+                  .processor(processor)
+                  .transportFactory(transportFactory));
+          thriftServer.setServerEventHandler(new AuthenticationContextCleaner());
           thriftServer.serve();
         } catch (IOException | TTransportException e ) {
           throw new RuntimeException("Fail to create TServerSocket", e);
@@ -163,46 +197,408 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     return host;
   }
 
+  public String issueCallbackToken(String interpreterGroupId) {
+    if (StringUtils.isBlank(interpreterGroupId)) {
+      throw new IllegalArgumentException("Interpreter group id is required");
+    }
+    byte[] tokenBytes = new byte[CALLBACK_TOKEN_BYTES];
+    SECURE_RANDOM.nextBytes(tokenBytes);
+    String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
+    installCallbackCredential(
+        interpreterGroupId, token, null, -1, CallbackCredentialState.BOOTSTRAP);
+    return token;
+  }
+
+  public void registerCallbackToken(String interpreterGroupId, String callbackToken) {
+    if (StringUtils.isAnyBlank(interpreterGroupId, callbackToken)) {
+      throw new IllegalArgumentException("Interpreter group id and callback token are required");
+    }
+    installCallbackCredential(
+        interpreterGroupId, callbackToken, null, -1, CallbackCredentialState.BOOTSTRAP);
+  }
+
+  public synchronized CallbackCredentialRegistration registerCallbackToken(
+      String interpreterGroupId,
+      String callbackToken,
+      String registeredHost,
+      int registeredPort) {
+    if (StringUtils.isAnyBlank(interpreterGroupId, callbackToken, registeredHost)
+        || registeredPort < 1 || registeredPort > 65535) {
+      throw new IllegalArgumentException(
+          "Interpreter group, callback token, and registered endpoint are required");
+    }
+    CallbackCredential current = callbackCredentials.get(interpreterGroupId);
+    if (current != null) {
+      boolean sameCredential = StringUtils.equals(current.token, callbackToken)
+          && StringUtils.equals(current.registeredHost, registeredHost)
+          && current.registeredPort == registeredPort
+          && (current.state == CallbackCredentialState.PENDING_RECOVERY
+              || current.state == CallbackCredentialState.ACTIVE);
+      if (sameCredential) {
+        return new CallbackCredentialRegistration(current);
+      }
+      throw new IllegalStateException(
+          "Recovery cannot replace an existing interpreter callback credential");
+    }
+    return new CallbackCredentialRegistration(installCallbackCredential(
+        interpreterGroupId, callbackToken, registeredHost, registeredPort,
+        CallbackCredentialState.PENDING_RECOVERY));
+  }
+
+  public String getCallbackToken(String interpreterGroupId) {
+    CallbackCredential credential = callbackCredentials.get(interpreterGroupId);
+    return credential == null ? null : credential.token;
+  }
+
+  public synchronized CallbackRecoveryCredential getCallbackRecoveryCredential(
+      String interpreterGroupId) {
+    CallbackCredential credential = callbackCredentials.get(interpreterGroupId);
+    if (credential == null
+        || credential.state != CallbackCredentialState.ACTIVE
+        || StringUtils.isBlank(credential.registeredHost)
+        || credential.registeredPort < 1
+        || credential.registeredPort > 65535) {
+      return null;
+    }
+    return new CallbackRecoveryCredential(
+        credential.token, credential.registeredHost, credential.registeredPort);
+  }
+
+  public void revokeCallbackToken(String interpreterGroupId, String callbackToken) {
+    CallbackCredential credential = callbackCredentials.get(interpreterGroupId);
+    if (credential != null && credential.token.equals(callbackToken)) {
+      removeCallbackCredential(interpreterGroupId, credential);
+    }
+  }
+
+  public boolean isCallbackTokenActive(CallbackCredentialRegistration registration) {
+    if (registration == null) {
+      return false;
+    }
+    CallbackCredential credential = registration.credential;
+    return callbackCredentials.get(credential.interpreterGroupId) == credential
+        && credential.state == CallbackCredentialState.ACTIVE;
+  }
+
+  public void revokeCallbackToken(CallbackCredentialRegistration registration) {
+    if (registration != null) {
+      CallbackCredential credential = registration.credential;
+      removeCallbackCredential(credential.interpreterGroupId, credential);
+    }
+  }
+
+  private synchronized CallbackCredential installCallbackCredential(
+      String interpreterGroupId,
+      String callbackToken,
+      String registeredHost,
+      int registeredPort,
+      CallbackCredentialState state) {
+    CallbackCredential replacement = new CallbackCredential(
+        interpreterGroupId, callbackToken, registeredHost, registeredPort, state);
+    CallbackCredential previous = callbackCredentials.put(interpreterGroupId, replacement);
+    callbackCredentialsByAuthenticationId.put(replacement.authenticationId, replacement);
+    if (previous != null) {
+      previous.state = CallbackCredentialState.REVOKED;
+      callbackCredentialsByAuthenticationId.remove(previous.authenticationId, previous);
+    }
+    return replacement;
+  }
+
+  private synchronized void removeCallbackCredential(String interpreterGroupId,
+                                                     CallbackCredential credential) {
+    if (callbackCredentials.remove(interpreterGroupId, credential)) {
+      credential.state = CallbackCredentialState.REVOKED;
+      callbackCredentialsByAuthenticationId.remove(credential.authenticationId, credential);
+    }
+  }
+
+  private CallbackHandler createSaslCallbackHandler() {
+    return callbacks -> {
+      String authenticationId = null;
+      for (Callback callback : callbacks) {
+        if (callback instanceof NameCallback) {
+          authenticationId = ((NameCallback) callback).getDefaultName();
+          break;
+        }
+      }
+
+      for (Callback callback : callbacks) {
+        if (callback instanceof NameCallback) {
+          // The DIGEST-MD5 provider supplies the requested authentication id as the default name.
+        } else if (callback instanceof PasswordCallback) {
+          CallbackCredential credential =
+              authenticationId == null ? null : callbackCredentialsByAuthenticationId.get(authenticationId);
+          if (credential != null) {
+            ((PasswordCallback) callback).setPassword(credential.token.toCharArray());
+          }
+        } else if (callback instanceof AuthorizeCallback) {
+          AuthorizeCallback authorizeCallback = (AuthorizeCallback) callback;
+          CallbackCredential credential = callbackCredentialsByAuthenticationId.get(
+              authorizeCallback.getAuthenticationID());
+          boolean authorized = authorizeCallback.getAuthenticationID().equals(
+              authorizeCallback.getAuthorizationID())
+              && credential != null
+              && callbackCredentials.get(credential.interpreterGroupId) == credential;
+          authorizeCallback.setAuthorized(authorized);
+          if (authorized) {
+            authorizeCallback.setAuthorizedID(authorizeCallback.getAuthorizationID());
+          }
+        } else if (callback instanceof RealmCallback) {
+          RealmCallback realmCallback = (RealmCallback) callback;
+          realmCallback.setText(realmCallback.getDefaultText());
+        } else if (callback instanceof RealmChoiceCallback) {
+          ((RealmChoiceCallback) callback).setSelectedIndex(0);
+        } else {
+          throw new UnsupportedCallbackException(callback);
+        }
+      }
+    };
+  }
+
+  void requireAuthenticatedGroup(String interpreterGroupId)
+      throws InterpreterRPCException {
+    String authenticatedGroup = AUTHENTICATED_INTERPRETER_GROUP.get();
+    if (!StringUtils.equals(authenticatedGroup, interpreterGroupId)) {
+      throw new InterpreterRPCException(
+          "Authenticated interpreter group does not match the requested interpreter group");
+    }
+  }
+
+  void requireActiveCredential() throws InterpreterRPCException {
+    CallbackCredential credential = AUTHENTICATED_CREDENTIAL.get();
+    if (credential == null
+        || callbackCredentials.get(credential.interpreterGroupId) != credential
+        || credential.state != CallbackCredentialState.ACTIVE) {
+      throw new InterpreterRPCException(
+          "Interpreter callback credential is not active");
+    }
+  }
+
+  void requireLibraryCredential() throws InterpreterRPCException {
+    CallbackCredential credential = AUTHENTICATED_CREDENTIAL.get();
+    if (credential == null
+        || callbackCredentials.get(credential.interpreterGroupId) != credential
+        || (credential.state != CallbackCredentialState.BOOTSTRAP
+            && credential.state != CallbackCredentialState.ACTIVE)) {
+      throw new InterpreterRPCException(
+          "Interpreter callback credential cannot access interpreter libraries");
+    }
+  }
+
+  private final class AuthenticationContextCleaner implements TServerEventHandler {
+    @Override
+    public void preServe() {
+    }
+
+    @Override
+    public ServerContext createContext(org.apache.thrift.protocol.TProtocol input,
+                                       org.apache.thrift.protocol.TProtocol output) {
+      TTransport transport = input.getTransport();
+      if (!(transport instanceof TSaslServerTransport)
+          || ((TSaslServerTransport) transport).getSaslServer() == null
+          || !((TSaslServerTransport) transport).getSaslServer().isComplete()) {
+        throw new SecurityException(
+            "Interpreter callback connection is not authenticated");
+      }
+      String authenticationId = ((TSaslServerTransport) transport)
+          .getSaslServer().getAuthorizationID();
+      CallbackCredential credential =
+          callbackCredentialsByAuthenticationId.get(authenticationId);
+      if (credential == null
+          || callbackCredentials.get(credential.interpreterGroupId) != credential) {
+        throw new SecurityException("Interpreter callback credential is no longer valid");
+      }
+      return new AuthenticatedConnectionContext(credential.interpreterGroupId, credential);
+    }
+
+    @Override
+    public void deleteContext(ServerContext serverContext,
+                              org.apache.thrift.protocol.TProtocol input,
+                              org.apache.thrift.protocol.TProtocol output) {
+      AUTHENTICATED_INTERPRETER_GROUP.remove();
+      AUTHENTICATED_CREDENTIAL.remove();
+    }
+
+    @Override
+    public void processContext(ServerContext serverContext, TTransport input, TTransport output) {
+      if (!(serverContext instanceof AuthenticatedConnectionContext)) {
+        throw new SecurityException(
+            "Interpreter callback connection has no authentication context");
+      }
+      AuthenticatedConnectionContext context = (AuthenticatedConnectionContext) serverContext;
+      if (callbackCredentials.get(context.interpreterGroupId) != context.credential) {
+        throw new SecurityException("Interpreter callback credential is no longer valid");
+      }
+      AUTHENTICATED_INTERPRETER_GROUP.set(context.interpreterGroupId);
+      AUTHENTICATED_CREDENTIAL.set(context.credential);
+    }
+  }
+
+  private enum CallbackCredentialState {
+    BOOTSTRAP,
+    PENDING_RECOVERY,
+    ACTIVE,
+    REVOKED
+  }
+
+  public static final class CallbackRecoveryCredential {
+    private final String token;
+    private final String registeredHost;
+    private final int registeredPort;
+
+    private CallbackRecoveryCredential(String token, String registeredHost, int registeredPort) {
+      this.token = token;
+      this.registeredHost = registeredHost;
+      this.registeredPort = registeredPort;
+    }
+
+    public String getToken() {
+      return token;
+    }
+
+    public String getRegisteredHost() {
+      return registeredHost;
+    }
+
+    public int getRegisteredPort() {
+      return registeredPort;
+    }
+  }
+
+  public static final class CallbackCredentialRegistration {
+    private final CallbackCredential credential;
+
+    private CallbackCredentialRegistration(CallbackCredential credential) {
+      this.credential = credential;
+    }
+  }
+
+  private static final class CallbackCredential {
+    private final String interpreterGroupId;
+    private final String token;
+    private final String authenticationId;
+    private String registeredHost;
+    private int registeredPort = -1;
+    private volatile CallbackCredentialState state;
+
+    private CallbackCredential(String interpreterGroupId,
+                               String token,
+                               String registeredHost,
+                               int registeredPort,
+                               CallbackCredentialState state) {
+      this.interpreterGroupId = interpreterGroupId;
+      this.token = token;
+      this.authenticationId = RemoteInterpreterEventClient.callbackAuthenticationId(
+          interpreterGroupId, token);
+      this.registeredHost = registeredHost;
+      this.registeredPort = registeredPort;
+      this.state = state;
+    }
+  }
+
+  private static final class AuthenticatedConnectionContext implements ServerContext {
+    private final String interpreterGroupId;
+    private final CallbackCredential credential;
+
+    private AuthenticatedConnectionContext(String interpreterGroupId,
+                                           CallbackCredential credential) {
+      this.interpreterGroupId = interpreterGroupId;
+      this.credential = credential;
+    }
+  }
+
   @Override
   public void registerInterpreterProcess(RegisterInfo registerInfo) throws InterpreterRPCException, TException {
-    InterpreterGroup interpreterGroup =
-        interpreterSettingManager.getInterpreterGroupById(registerInfo.getInterpreterGroupId());
-    if (interpreterGroup == null) {
-      LOGGER.warn("Unable to register interpreter process, because no such interpreterGroup: {}",
-              registerInfo.getInterpreterGroupId());
-      return;
+    requireAuthenticatedGroup(registerInfo.getInterpreterGroupId());
+    if (StringUtils.isBlank(registerInfo.getHost())
+        || registerInfo.getPort() < 1 || registerInfo.getPort() > 65535) {
+      throw new InterpreterRPCException("Interpreter process endpoint is invalid");
     }
-    RemoteInterpreterProcess interpreterProcess =
-        ((ManagedInterpreterGroup) interpreterGroup).getInterpreterProcess();
-    if (interpreterProcess == null) {
-      LOGGER.warn("Unable to register interpreter process, because no interpreter process associated with " +
-              "interpreterGroup: {}", registerInfo.getInterpreterGroupId());
-      return;
+    CallbackCredential authenticatedCredential = AUTHENTICATED_CREDENTIAL.get();
+    if (authenticatedCredential == null) {
+      throw new InterpreterRPCException("Interpreter callback credential is unavailable");
     }
-    LOGGER.info("Register interpreter process: {}:{}, interpreterGroup: {}",
+    synchronized (this) {
+      if (callbackCredentials.get(registerInfo.getInterpreterGroupId())
+          != authenticatedCredential
+          || authenticatedCredential.state == CallbackCredentialState.REVOKED) {
+        throw new InterpreterRPCException(
+            "Interpreter callback credential is no longer valid");
+      }
+      boolean endpointMatches = authenticatedCredential.registeredPort == registerInfo.getPort()
+          && StringUtils.equals(
+              authenticatedCredential.registeredHost, registerInfo.getHost());
+      if (authenticatedCredential.state == CallbackCredentialState.PENDING_RECOVERY) {
+        if (!endpointMatches) {
+          throw new InterpreterRPCException(
+              "Recovered interpreter endpoint does not match its persisted credential");
+        }
+        authenticatedCredential.state = CallbackCredentialState.ACTIVE;
+        LOGGER.info("Authenticated recovered interpreter process at {}:{} for group {}",
             registerInfo.getHost(), registerInfo.getPort(), registerInfo.getInterpreterGroupId());
-    interpreterProcess.processStarted(registerInfo.port, registerInfo.host);
+        return;
+      }
+      if (authenticatedCredential.state == CallbackCredentialState.ACTIVE) {
+        if (endpointMatches) {
+          LOGGER.debug("Interpreter process is already registered at {}:{} for group {}",
+              registerInfo.getHost(), registerInfo.getPort(), registerInfo.getInterpreterGroupId());
+          return;
+        }
+        throw new InterpreterRPCException(
+            "Interpreter process endpoint is already registered for this launch credential");
+      }
+      if (authenticatedCredential.state != CallbackCredentialState.BOOTSTRAP) {
+        throw new InterpreterRPCException("Interpreter callback credential cannot register");
+      }
+      InterpreterGroup interpreterGroup =
+          interpreterSettingManager.getInterpreterGroupById(registerInfo.getInterpreterGroupId());
+      if (interpreterGroup == null) {
+        throw new InterpreterRPCException(
+            "No interpreter group exists for callback registration");
+      }
+      RemoteInterpreterProcess interpreterProcess =
+          ((ManagedInterpreterGroup) interpreterGroup).getInterpreterProcess();
+      if (interpreterProcess == null) {
+        throw new InterpreterRPCException(
+            "No interpreter process exists for callback registration");
+      }
+      LOGGER.info("Register interpreter process: {}:{}, interpreterGroup: {}",
+          registerInfo.getHost(), registerInfo.getPort(), registerInfo.getInterpreterGroupId());
+      authenticatedCredential.registeredHost = registerInfo.getHost();
+      authenticatedCredential.registeredPort = registerInfo.getPort();
+      authenticatedCredential.state = CallbackCredentialState.ACTIVE;
+      try {
+        interpreterProcess.processStarted(registerInfo.port, registerInfo.host);
+      } catch (RuntimeException e) {
+        removeCallbackCredential(registerInfo.getInterpreterGroupId(), authenticatedCredential);
+        throw e;
+      }
+    }
   }
 
   @Override
   public void unRegisterInterpreterProcess(String intpGroupId) throws InterpreterRPCException, TException {
-    LOGGER.info("Unregister interpreter process: {}", intpGroupId);
-    InterpreterGroup interpreterGroup =
-            interpreterSettingManager.getInterpreterGroupById(intpGroupId);
-    if (interpreterGroup == null) {
-      LOGGER.warn("Unable to unregister interpreter process because no such interpreterGroup: {}",
-              intpGroupId);
-      return;
+    ManagedInterpreterGroup group;
+    synchronized (this) {
+      requireActiveCredential();
+      requireAuthenticatedGroup(intpGroupId);
+      group = interpreterSettingManager.getInterpreterGroupById(intpGroupId);
+      removeCallbackCredential(intpGroupId, AUTHENTICATED_CREDENTIAL.get());
     }
-    // Close RemoteInterpreter when RemoteInterpreterServer already timeout.
-    // Otherwise the ProgressBar will be missing when rerun after the RemoteInterpreterServer timeout
-    // and old RemoteInterpreterGroups will always alive after GC.
-    interpreterGroup.close();
-    interpreterSettingManager.removeInterpreterGroup(intpGroupId);
+    if (group != null) {
+      LOGGER.info("Unregister interpreter process: {}", intpGroupId);
+      try {
+        group.close();
+      } finally {
+        group.getInterpreterSetting().removeInterpreterGroup(intpGroupId, group);
+      }
+    }
   }
 
   @Override
   public void sendWebUrl(WebUrlInfo weburlInfo) throws InterpreterRPCException, TException {
+    requireActiveCredential();
+    requireAuthenticatedGroup(weburlInfo.getInterpreterGroupId());
     InterpreterGroup interpreterGroup =
             interpreterSettingManager.getInterpreterGroupById(weburlInfo.getInterpreterGroupId());
     if (interpreterGroup == null) {
@@ -215,12 +611,14 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public void appendOutput(OutputAppendEvent event) throws InterpreterRPCException, TException {
+    requireActiveCredential();
     runner.appendBuffer(event.getNoteId(), event.getParagraphId(), event.getIndex(),
         event.getExecutionOwner(), event.getData());
   }
 
   @Override
   public void updateOutput(OutputUpdateEvent event) throws InterpreterRPCException, TException {
+    requireActiveCredential();
     runner.updateBuffer(event.getNoteId(), event.getParagraphId(), event.getIndex(),
         event.getExecutionOwner(), InterpreterResult.Type.valueOf(event.getType()), event.getData());
     // Complete replacements before the interpreter can publish its terminal result.
@@ -229,6 +627,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public void updateAllOutput(OutputUpdateAllEvent event) throws InterpreterRPCException, TException {
+    requireActiveCredential();
     synchronized (runner) {
       // Finish earlier output before the clear; keep replacements ahead of the next drain.
       runner.run();
@@ -245,6 +644,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public void checkpointOutput(String noteId, String paragraphId) throws InterpreterRPCException, TException {
+    requireActiveCredential();
     // Drain replacements before checkpointing.
     // Keep storage callbacks outside the runner lock to avoid blocking output delivery.
     runner.run();
@@ -253,6 +653,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public void runParagraphs(RunParagraphsEvent event) throws InterpreterRPCException, TException {
+    requireActiveCredential();
     try {
       listener.runParagraphs(event.getNoteId(), event.getParagraphIndices(),
           event.getParagraphIds(), event.getCurParagraphId());
@@ -268,6 +669,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public void addAngularObject(String intpGroupId, String json) throws InterpreterRPCException, TException {
+    requireActiveCredential();
+    requireAuthenticatedGroup(intpGroupId);
     LOGGER.debug("Add AngularObject, interpreterGroupId: {}, json: {}", intpGroupId, json);
     AngularObject<?> angularObject = AngularObject.fromJson(json);
     InterpreterGroup interpreterGroup =
@@ -297,6 +700,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public void updateAngularObject(String intpGroupId, String json) throws InterpreterRPCException, TException {
+    requireActiveCredential();
+    requireAuthenticatedGroup(intpGroupId);
     AngularObject<?> angularObject = AngularObject.fromJson(json);
     InterpreterGroup interpreterGroup =
         interpreterSettingManager.getInterpreterGroupById(intpGroupId);
@@ -334,6 +739,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
                                   String noteId,
                                   String paragraphId,
                                   String name) throws InterpreterRPCException, TException {
+    requireActiveCredential();
+    requireAuthenticatedGroup(intpGroupId);
     InterpreterGroup interpreterGroup =
         interpreterSettingManager.getInterpreterGroupById(intpGroupId);
     if (interpreterGroup == null) {
@@ -359,6 +766,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public void sendParagraphInfo(String intpGroupId, String json) throws InterpreterRPCException, TException {
+    requireActiveCredential();
+    requireAuthenticatedGroup(intpGroupId);
     InterpreterGroup interpreterGroup =
         interpreterSettingManager.getInterpreterGroupById(intpGroupId);
     if (interpreterGroup == null) {
@@ -378,6 +787,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public List<String> getAllResources(String intpGroupId) throws InterpreterRPCException, TException {
+    requireActiveCredential();
+    requireAuthenticatedGroup(intpGroupId);
     ResourceSet resourceSet = getAllResourcePoolExcept(intpGroupId);
     List<String> resourceList = new LinkedList<>();
     for (Resource r : resourceSet) {
@@ -388,6 +799,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public ByteBuffer getResource(String resourceIdJson) throws InterpreterRPCException, TException {
+    requireActiveCredential();
     ResourceId resourceId = ResourceId.fromJson(resourceIdJson);
     Object o = getResource(resourceId);
     return serializeResourceResponse(o);
@@ -403,6 +815,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   @Override
   public ByteBuffer invokeMethod(String intpGroupId, String invokeMethodJson)
           throws InterpreterRPCException, TException {
+    requireActiveCredential();
+    requireAuthenticatedGroup(intpGroupId);
     InvokeResourceMethodEventMessage invokeMethodMessage =
         InvokeResourceMethodEventMessage.fromJson(invokeMethodJson);
     Object ret = invokeResourceMethod(intpGroupId, invokeMethodMessage);
@@ -412,20 +826,18 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   @Override
   public List<ParagraphInfo> getParagraphList(String user, String noteId)
           throws InterpreterRPCException, TException {
-    LOGGER.info("get paragraph list from remote interpreter noteId: {}, user = {}",noteId, user);
+    requireActiveCredential();
+    LOGGER.info("get paragraph list from remote interpreter noteId: {}, user = {}", noteId, user);
 
     if (user != null && noteId != null) {
-      List<ParagraphInfo> paragraphInfos = null;
       try {
-        paragraphInfos = listener.getParagraphList(user, noteId);
+        return listener.getParagraphList(user, noteId);
       } catch (IOException e) {
-       throw new InterpreterRPCException(e.toString());
+        throw new InterpreterRPCException(e.toString());
       }
-      return paragraphInfos;
-    } else {
-      LOGGER.error("user or noteId is null!");
-      return Collections.emptyList();
     }
+    LOGGER.error("user or noteId is null!");
+    return Collections.emptyList();
   }
 
   private Object invokeResourceMethod(String intpGroupId,
@@ -566,6 +978,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
                                     String paragraphId,
                                     Map<String, String> config)
           throws InterpreterRPCException, TException {
+    requireActiveCredential();
     try {
       LOGGER.info("Update paragraph config");
       interpreterSettingManager.getNotebook().processNote(noteId,
@@ -582,6 +995,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public List<LibraryMetadata> getAllLibraryMetadatas(String interpreter) throws TException {
+    requireLibraryCredential();
     Optional<Path> interpreterLocalRepo = resolveInterpreterRepository(interpreter);
     if (interpreterLocalRepo.isEmpty()) {
       LOGGER.warn("Unable to resolve local repository for requested interpreter");
@@ -616,6 +1030,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public ByteBuffer getLibrary(String interpreter, String libraryName) throws TException {
+    requireLibraryCredential();
     Optional<Path> library = resolveInterpreterRepository(interpreter)
         .flatMap(repository -> resolveLibrary(repository, libraryName));
     if (library.isEmpty()) {
@@ -643,6 +1058,14 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         return Optional.empty();
       }
 
+      CallbackCredential credential = AUTHENTICATED_CREDENTIAL.get();
+      if (credential != null) {
+        ManagedInterpreterGroup group =
+            interpreterSettingManager.getInterpreterGroupById(credential.interpreterGroupId);
+        if (group == null || group.getInterpreterSetting() != interpreterSetting) {
+          return Optional.empty();
+        }
+      }
       Path repositoryName = Path.of(interpreterSetting.getId());
       if (repositoryName.isAbsolute() || repositoryName.getNameCount() != 1) {
         return Optional.empty();

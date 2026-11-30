@@ -81,6 +81,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -94,6 +95,9 @@ public class RemoteInterpreterServer extends Thread
     implements RemoteInterpreterService.Iface {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterServer.class);
+  private static final String TEST_CALLBACK_CREDENTIAL =
+      "remote-interpreter-server-test-callback-credential";
+  private static final long CALLBACK_REGISTRATION_TIMEOUT_SECONDS = 30;
 
   public static final int DEFAULT_SHUTDOWN_TIMEOUT = 2000;
 
@@ -107,9 +111,14 @@ public class RemoteInterpreterServer extends Thread
 
   private String intpEventServerHost;
   private int intpEventServerPort;
+  private final String intpEventCallbackToken;
+  private final boolean callbackRegistrationRequired;
+  private final CountDownLatch callbackRegistrationReady;
+  private final CountDownLatch callbackRegistrationComplete;
   private String host;
   private int port;
   private TThreadPoolServer server;
+  private final Object intpEventClientLock = new Object();
   RemoteInterpreterEventClient intpEventClient;
   private LifecycleManager lifecycleManager;
 
@@ -147,7 +156,34 @@ public class RemoteInterpreterServer extends Thread
                                  String portRange,
                                  String interpreterGroupId,
                                  boolean isTest) throws Exception {
+    this(intpEventServerHost, intpEventServerPort, portRange, interpreterGroupId, isTest,
+        isTest ? TEST_CALLBACK_CREDENTIAL
+            : System.getenv(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV),
+        intpEventServerHost != null && !isTest);
+  }
+
+  RemoteInterpreterServer(String intpEventServerHost,
+                          int intpEventServerPort,
+                          String portRange,
+                          String interpreterGroupId,
+                          boolean isTest,
+                          String callbackCredential) throws Exception {
+    this(intpEventServerHost, intpEventServerPort, portRange, interpreterGroupId, isTest,
+        callbackCredential, intpEventServerHost != null && !isTest);
+  }
+
+  RemoteInterpreterServer(String intpEventServerHost,
+                          int intpEventServerPort,
+                          String portRange,
+                          String interpreterGroupId,
+                          boolean isTest,
+                          String callbackCredential,
+                          boolean callbackRegistrationRequired) throws Exception {
     super("RemoteInterpreterServer-Thread");
+    if (intpEventServerHost != null && StringUtils.isBlank(callbackCredential)) {
+      throw new IllegalArgumentException(
+          "Interpreter callback credential is required before startup");
+    }
     if (null != intpEventServerHost) {
       this.intpEventServerHost = intpEventServerHost;
       this.intpEventServerPort = intpEventServerPort;
@@ -159,6 +195,13 @@ public class RemoteInterpreterServer extends Thread
     }
     this.isTest = isTest;
     this.interpreterGroupId = interpreterGroupId;
+    this.intpEventCallbackToken = callbackCredential;
+    this.callbackRegistrationRequired = callbackRegistrationRequired;
+    this.callbackRegistrationReady = new CountDownLatch(
+        interpreterGroupId != null
+            && interpreterGroupId.endsWith("-" + Constants.EXISTING_PROCESS) ? 1 : 0);
+    this.callbackRegistrationComplete = new CountDownLatch(
+        callbackRegistrationRequired ? 1 : 0);
   }
 
   @Override
@@ -172,7 +215,7 @@ public class RemoteInterpreterServer extends Thread
         .stopTimeoutUnit(TimeUnit.MILLISECONDS)
         .processor(processor));
 
-      if (null != intpEventServerHost && !isTest) {
+      if (callbackRegistrationRequired) {
         Thread registerThread = new Thread(new RegisterRunnable());
         registerThread.setName("RegisterThread");
         registerThread.start();
@@ -189,7 +232,12 @@ public class RemoteInterpreterServer extends Thread
   public void init(Map<String, String> properties) throws InterpreterRPCException, TException {
     this.zProperties = new Properties();
     this.zProperties.putAll(properties);
-
+    this.zProperties.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY);
+    String configuredGroupId = zProperties.getProperty(
+        RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY);
+    if (configuredGroupId != null && !configuredGroupId.equals(interpreterGroupId)) {
+      throw new InterpreterRPCException("Interpreter callback group id does not match");
+    }
     try {
       lifecycleManager = createLifecycleManager();
       lifecycleManager.onInterpreterProcessStarted(interpreterGroupId);
@@ -197,13 +245,37 @@ public class RemoteInterpreterServer extends Thread
       throw new InterpreterRPCException("Fail to create LifecycleManager, cause: " + e.toString());
     }
 
-    if (!isTest) {
+    if (intpEventServerHost != null && (!isTest || callbackRegistrationRequired)) {
+      if (StringUtils.isBlank(intpEventCallbackToken)) {
+        throw new InterpreterRPCException("Interpreter callback credential is required");
+      }
       int connectionPoolSize = Integer.parseInt(
               zProperties.getProperty("zeppelin.interpreter.connection.poolsize", "100"));
       LOGGER.info("Creating RemoteInterpreterEventClient with connection pool size: {}",
               connectionPoolSize);
-      intpEventClient = new RemoteInterpreterEventClient(intpEventServerHost, intpEventServerPort,
-              connectionPoolSize);
+      synchronized (intpEventClientLock) {
+        // reconnect() has already installed and propagated the runtime client when this is a
+        // recovered process. Replacing it here would leave existing interpreter contexts with a
+        // closed client.
+        if (intpEventClient == null) {
+          intpEventClient = createInterpreterEventClient(
+              intpEventServerHost, intpEventServerPort, connectionPoolSize);
+        }
+      }
+      // An externally managed process can start before Zeppelin has installed its pre-shared
+      // credential. init() carries only this readiness signal, never the credential itself.
+      callbackRegistrationReady.countDown();
+      try {
+        if (!callbackRegistrationComplete.await(
+            getCallbackRegistrationTimeoutSeconds(), TimeUnit.SECONDS)) {
+          throw new InterpreterRPCException(
+              "Timed out authenticating the interpreter callback registration");
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new InterpreterRPCException(
+            "Interrupted while authenticating the interpreter callback registration");
+      }
     }
   }
 
@@ -264,6 +336,10 @@ public class RemoteInterpreterServer extends Thread
             .newInstance(zProperties, this);
   }
 
+  long getCallbackRegistrationTimeoutSeconds() {
+    return CALLBACK_REGISTRATION_TIMEOUT_SECONDS;
+  }
+
   public static void main(String[] args) throws Exception {
     String zeppelinServerHost = null;
     int port = Constants.ZEPPELIN_INTERPRETER_DEFAUlT_PORT;
@@ -277,8 +353,11 @@ public class RemoteInterpreterServer extends Thread
         portRange = args[3];
       }
     }
-    RemoteInterpreterServer remoteInterpreterServer =
-        new RemoteInterpreterServer(zeppelinServerHost, port, interpreterGroupId, portRange);
+    String callbackCredential = args.length > 4
+        ? args[4] : System.getenv(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+    RemoteInterpreterServer remoteInterpreterServer = new RemoteInterpreterServer(
+        zeppelinServerHost, port, portRange, interpreterGroupId, false,
+        callbackCredential, zeppelinServerHost != null);
     remoteInterpreterServer.start();
 
     /*
@@ -314,7 +393,6 @@ public class RemoteInterpreterServer extends Thread
         interpreterGroup.setInterpreterHookRegistry(hookRegistry);
         interpreterGroup.setAngularObjectRegistry(angularObjectRegistry);
         interpreterGroup.setResourcePool(resourcePool);
-        intpEventClient.setIntpGroupId(interpreterGroupId);
 
         if (properties.containsKey("zeppelin.interpreter.output.limit")) {
           InterpreterOutput.LIMIT = Integer.parseInt(
@@ -444,26 +522,54 @@ public class RemoteInterpreterServer extends Thread
 
   @Override
   public void reconnect(String host, int port) throws InterpreterRPCException, TException {
+    RemoteInterpreterEventClient replacement = null;
     try {
       LOGGER.info("Reconnect to this interpreter process from {}:{}", host, port);
-      this.intpEventServerHost = host;
-      this.intpEventServerPort = port;
-      intpEventClient = new RemoteInterpreterEventClient(intpEventServerHost, intpEventServerPort,
-              Integer.parseInt(zProperties.getProperty("zeppelin.interpreter.connection.poolsize", "100")));
-      intpEventClient.setIntpGroupId(interpreterGroupId);
+      replacement = createInterpreterEventClient(host, port,
+          Integer.parseInt(zProperties.getProperty(
+              "zeppelin.interpreter.connection.poolsize", "100")));
+      replacement.registerInterpreterProcess(
+          new RegisterInfo(this.host, this.port, interpreterGroupId));
 
-      this.angularObjectRegistry = new AngularObjectRegistry(interpreterGroup.getId(), intpEventClient);
-      this.resourcePool = new DistributedResourcePool(interpreterGroup.getId(), intpEventClient);
+      RemoteInterpreterEventClient previous;
+      synchronized (intpEventClientLock) {
+        previous = intpEventClient;
+        this.intpEventServerHost = host;
+        this.intpEventServerPort = port;
+        intpEventClient = replacement;
 
-      // reset all the available InterpreterContext's components that use intpEventClient.
-      for (InterpreterContext context : InterpreterContext.getAllContexts().values()) {
-        context.setIntpEventClient(intpEventClient);
-        context.setAngularObjectRegistry(angularObjectRegistry);
-        context.setResourcePool(resourcePool);
+        if (interpreterGroup != null) {
+          this.angularObjectRegistry =
+              new AngularObjectRegistry(interpreterGroup.getId(), intpEventClient);
+          this.resourcePool =
+              new DistributedResourcePool(interpreterGroup.getId(), intpEventClient);
+          interpreterGroup.setAngularObjectRegistry(angularObjectRegistry);
+          interpreterGroup.setResourcePool(resourcePool);
+
+          // Reset every context in this interpreter process that retained the previous client.
+          for (InterpreterContext context : InterpreterContext.getAllContexts().values()) {
+            context.setIntpEventClient(intpEventClient);
+            context.setAngularObjectRegistry(angularObjectRegistry);
+            context.setResourcePool(resourcePool);
+          }
+        }
+      }
+      if (previous != null) {
+        previous.close();
       }
     } catch (Exception e) {
+      if (replacement != null && replacement != intpEventClient) {
+        replacement.close();
+      }
       throw new InterpreterRPCException(e.toString());
     }
+  }
+
+  RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
+                                                             int eventServerPort,
+                                                             int connectionPoolSize) {
+    return new RemoteInterpreterEventClient(eventServerHost, eventServerPort,
+        connectionPoolSize, interpreterGroupId, intpEventCallbackToken);
   }
 
   @Override
@@ -558,21 +664,53 @@ public class RemoteInterpreterServer extends Thread
       if (!Thread.currentThread().isInterrupted()) {
         RegisterInfo registerInfo = new RegisterInfo(host, port, interpreterGroupId);
         try {
-          intpEventClient = new RemoteInterpreterEventClient(intpEventServerHost, intpEventServerPort, 10);
-          LOGGER.info("Registering interpreter process");
-          intpEventClient.registerInterpreterProcess(registerInfo);
-          LOGGER.info("Registered interpreter process");
-        } catch (Exception e) {
-          LOGGER.error("Error while registering interpreter: {}, cause: {}", registerInfo, e);
-          try {
-            shutdown();
-          } catch (Exception e1) {
-            LOGGER.warn("Exception occurs while shutting down", e1);
+          callbackRegistrationReady.await();
+          long registrationDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(
+              getCallbackRegistrationTimeoutSeconds());
+          while (!Thread.currentThread().isInterrupted()
+              && server != null && server.isServing()
+              && callbackRegistrationComplete.getCount() != 0
+              && System.nanoTime() < registrationDeadline) {
+            RemoteInterpreterEventClient registrationClient = null;
+            try {
+              // Registration has its own short-lived transport. The server can call init() as
+              // soon as processStarted() is handled, before the registration reply is written;
+              // sharing the runtime client would let init() close that in-flight transport.
+              registrationClient = createInterpreterEventClient(
+                  intpEventServerHost, intpEventServerPort, 1);
+              LOGGER.info("Registering interpreter process");
+              registrationClient.registerInterpreterProcess(registerInfo);
+              callbackRegistrationComplete.countDown();
+              LOGGER.info("Registered interpreter process");
+            } catch (Exception e) {
+              LOGGER.warn("Interpreter callback registration failed; retrying: {}", e.getMessage());
+              long remainingMillis = TimeUnit.NANOSECONDS.toMillis(
+                  registrationDeadline - System.nanoTime());
+              if (remainingMillis > 0) {
+                Thread.sleep(Math.min(1000, remainingMillis));
+              }
+            } finally {
+              if (registrationClient != null) {
+                registrationClient.close();
+              }
+            }
           }
+          if (!Thread.currentThread().isInterrupted()
+              && server != null && server.isServing()
+              && callbackRegistrationComplete.getCount() != 0) {
+            LOGGER.error("Interpreter callback registration timed out; shutting down");
+            shutdown();
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          LOGGER.info("Interrupted while waiting to register the interpreter process");
+        } catch (Exception e) {
+          LOGGER.error("Failed to shut down after callback registration failure", e);
         }
       }
 
-      if (launcherEnv != null && "yarn".endsWith(launcherEnv)) {
+      if (callbackRegistrationComplete.getCount() == 0
+          && launcherEnv != null && "yarn".endsWith(launcherEnv)) {
         try {
           YarnUtils.register(host, port);
           ScheduledExecutorService yarnHeartbeat = ExecutorFactory.singleton()

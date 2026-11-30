@@ -69,21 +69,31 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
     synchronized (interpreterProcessCreationLock) {
       try {
         if (remoteInterpreterProcess == null) {
-          LOGGER.info("Create InterpreterProcess for InterpreterGroup: {}", getId());
           launchingInterpreterProcess = true;
-          remoteInterpreterProcess = interpreterSetting.createInterpreterProcess(id, userName,
-                  properties);
-          remoteInterpreterProcess.start(userName);
-          remoteInterpreterProcess.init(zConf,
-                  IdleInterpreterReclaimer.processConfigurationOverrides(zConf,
-                          interpreterSetting));
-          getInterpreterSetting().getRecoveryStorage()
-                  .onInterpreterClientStart(remoteInterpreterProcess);
+          LOGGER.info("Create InterpreterProcess for InterpreterGroup: {}", getId());
+          RemoteInterpreterEventServer eventServer = interpreterSetting.getInterpreterSettingManager()
+              .getInterpreterEventServer();
+          try {
+            remoteInterpreterProcess = interpreterSetting.createInterpreterProcess(id, userName,
+                    properties);
+            remoteInterpreterProcess.start(userName);
+            remoteInterpreterProcess.init(zConf, id,
+                IdleInterpreterReclaimer.processConfigurationOverrides(zConf,
+                    interpreterSetting));
+            getInterpreterSetting().getRecoveryStorage()
+                    .onInterpreterClientStart(remoteInterpreterProcess);
+          } catch (IOException | RuntimeException e) {
+            String callbackToken = eventServer.getCallbackToken(id);
+            eventServer.revokeCallbackToken(id, callbackToken);
+            if (remoteInterpreterProcess != null) {
+              remoteInterpreterProcess.stop();
+              remoteInterpreterProcess = null;
+            }
+            throw e;
+          }
         }
         return remoteInterpreterProcess;
       } finally {
-        // Reset the idle clock before dropping the flag, so that this group is never momentarily
-        // visible as idle with a timestamp from before the launch.
         onInterpreterUse();
         launchingInterpreterProcess = false;
       }
@@ -150,10 +160,17 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
     synchronized (this) {
       if (sessions.isEmpty() && interpreterSetting != null) {
         LOGGER.info("Remove this InterpreterGroup: {} as all the sessions are closed", id);
-        interpreterSetting.removeInterpreterGroup(id);
+        interpreterSetting.removeInterpreterGroup(id, this);
         if (remoteInterpreterProcess != null) {
           LOGGER.info("Kill RemoteInterpreterProcess");
-          remoteInterpreterProcess.stop();
+          RemoteInterpreterEventServer eventServer = interpreterSetting
+              .getInterpreterSettingManager().getInterpreterEventServer();
+          String callbackToken = eventServer.getCallbackToken(id);
+          try {
+            remoteInterpreterProcess.stop();
+          } finally {
+            eventServer.revokeCallbackToken(id, callbackToken);
+          }
           try {
             interpreterSetting.getRecoveryStorage()
                 .onInterpreterClientStop(remoteInterpreterProcess);

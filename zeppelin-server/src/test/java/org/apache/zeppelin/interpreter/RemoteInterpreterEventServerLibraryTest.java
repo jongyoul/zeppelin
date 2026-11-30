@@ -35,6 +35,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.when;
 
 class RemoteInterpreterEventServerLibraryTest {
@@ -49,7 +51,7 @@ class RemoteInterpreterEventServerLibraryTest {
   private RemoteInterpreterEventServer server;
 
   @BeforeEach
-  void setUp() throws IOException {
+  void setUp() throws Exception {
     dependencyRepository = Files.createDirectory(temporaryDirectory.resolve("dependencies"));
     Files.createDirectory(dependencyRepository.resolve(INTERPRETER));
 
@@ -62,7 +64,8 @@ class RemoteInterpreterEventServerLibraryTest {
     when(interpreterSetting.getId()).thenReturn(INTERPRETER);
     when(interpreterSettingManager.getInterpreterSettingByName(INTERPRETER))
         .thenReturn(interpreterSetting);
-    server = new RemoteInterpreterEventServer(zConf, interpreterSettingManager);
+    server = spy(new RemoteInterpreterEventServer(zConf, interpreterSettingManager));
+    doNothing().when(server).requireLibraryCredential();
   }
 
   @Test

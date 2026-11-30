@@ -19,7 +19,9 @@ package org.apache.zeppelin.interpreter.remote;
 import com.google.gson.Gson;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.protocol.TProtocol;
+import org.apache.thrift.transport.TSaslClientTransport;
 import org.apache.thrift.transport.TSocket;
+import org.apache.thrift.transport.TTransport;
 import org.apache.thrift.transport.TTransportException;
 import org.apache.zeppelin.display.AngularObject;
 import org.apache.zeppelin.display.AngularObjectRegistryListener;
@@ -46,9 +48,22 @@ import org.apache.zeppelin.resource.ResourceSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.security.auth.callback.Callback;
+import javax.security.auth.callback.CallbackHandler;
+import javax.security.auth.callback.NameCallback;
+import javax.security.auth.callback.PasswordCallback;
+import javax.security.auth.callback.UnsupportedCallbackException;
+import javax.security.sasl.RealmCallback;
+import javax.security.sasl.RealmChoiceCallback;
+import javax.security.sasl.Sasl;
+import javax.security.sasl.SaslException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -61,31 +76,76 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterEventClient.class);
   private static final Gson GSON = new Gson();
 
+  public static final String CALLBACK_TOKEN_ENV = "ZEPPELIN_INTERPRETER_EVENT_TOKEN";
+  public static final String GROUP_TOKEN_ENV_PREFIX = CALLBACK_TOKEN_ENV + "_GROUP_";
+  public static final String CALLBACK_TOKEN_PROPERTY = "zeppelin.interpreter.event.token";
+  public static final String INTERPRETER_GROUP_PROPERTY = "zeppelin.interpreter.group.id";
+
+  public static final String SASL_MECHANISM = "DIGEST-MD5";
+  public static final String SASL_PROTOCOL = "zeppelin";
+  public static final String SASL_SERVER_NAME = "interpreter-event";
+  public static final Map<String, String> SASL_PROPERTIES = Map.of(
+      Sasl.QOP, "auth-int",
+      Sasl.SERVER_AUTH, "true");
+
   private PooledRemoteClient<RemoteInterpreterEventService.Client> remoteClient;
   private PooledRemoteClient<RemoteInterpreterEventService.Client> resourceResponseClient;
   private String intpGroupId;
 
-  public RemoteInterpreterEventClient(String intpEventHost, int intpEventPort, int connectionPoolSize) {
+  public RemoteInterpreterEventClient(String intpEventHost,
+                                      int intpEventPort,
+                                      int connectionPoolSize,
+                                      String intpGroupId,
+                                      String callbackToken) {
+    if (intpGroupId == null || intpGroupId.isEmpty()) {
+      throw new IllegalArgumentException("Interpreter group id must not be empty");
+    }
+    if (callbackToken == null || callbackToken.isEmpty()) {
+      throw new IllegalArgumentException("Interpreter event callback token must not be empty");
+    }
+    this.intpGroupId = intpGroupId;
+    String authenticationId = callbackAuthenticationId(intpGroupId, callbackToken);
     this.remoteClient = new PooledRemoteClient<>(
-        () -> createClient(intpEventHost, intpEventPort, false), connectionPoolSize);
+        () -> createClient(
+            intpEventHost, intpEventPort, false, authenticationId, callbackToken),
+        connectionPoolSize);
     this.resourceResponseClient = new PooledRemoteClient<>(
-        () -> createClient(intpEventHost, intpEventPort, true),
+        () -> createClient(
+            intpEventHost, intpEventPort, true, authenticationId, callbackToken),
         Math.max(1, Math.min(connectionPoolSize,
             ResourceResponseLimits.MAX_CONCURRENT_RESPONSES)));
   }
 
   private static RemoteInterpreterEventService.Client createClient(
-      String host, int port, boolean boundedResourceResponse) throws IOException {
-    TSocket transport = new TSocket(host, port);
+      String host,
+      int port,
+      boolean boundedResourceResponse,
+      String authenticationId,
+      String callbackToken) throws IOException {
+    TSocket socket = new TSocket(host, port);
     if (boundedResourceResponse) {
-      ResourceResponseLimits.configureSocket(transport);
-      ResourceResponseLimits.openSocket(transport);
+      ResourceResponseLimits.configureSocket(socket);
     } else {
-      try {
-        transport.open();
-      } catch (TTransportException e) {
-        throw new IOException(e);
+      socket.setConnectTimeout(10_000);
+      socket.setSocketTimeout(10_000);
+    }
+    TTransport transport;
+    try {
+      transport = new TSaslClientTransport(
+          SASL_MECHANISM,
+          authenticationId,
+          SASL_PROTOCOL,
+          SASL_SERVER_NAME,
+          SASL_PROPERTIES,
+          clientCallbackHandler(authenticationId, callbackToken),
+          socket);
+      transport.open();
+      if (!boundedResourceResponse) {
+        socket.setSocketTimeout(0);
       }
+    } catch (SaslException | TTransportException e) {
+      socket.close();
+      throw new IOException(e);
     }
     TProtocol protocol = boundedResourceResponse
         ? ResourceResponseLimits.newBoundedProtocol(transport)
@@ -93,8 +153,14 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
     return new RemoteInterpreterEventService.Client(protocol);
   }
 
-  public <R> R callRemoteFunction(PooledRemoteClient.RemoteFunction<R, RemoteInterpreterEventService.Client> func) {
-    return remoteClient.callRemoteFunction(func);
+
+  public static String existingProcessTokenEnvironmentVariable(String groupId) {
+    StringBuilder variable = new StringBuilder(GROUP_TOKEN_ENV_PREFIX);
+    for (byte value : groupId.getBytes(StandardCharsets.UTF_8)) {
+      variable.append(Character.forDigit((value >>> 4) & 15, 16));
+      variable.append(Character.forDigit(value & 15, 16));
+    }
+    return variable.toString();
   }
 
   private <R> R callResourceResponseFunction(
@@ -102,8 +168,46 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
     return resourceResponseClient.callRemoteFunctionOnce(func);
   }
 
-  public void setIntpGroupId(String intpGroupId) {
-    this.intpGroupId = intpGroupId;
+  public static void removeServerCallbackCredentials(Map<String, String> environment) {
+    environment.keySet().removeIf(key -> key.startsWith(GROUP_TOKEN_ENV_PREFIX)
+        || key.equals(CALLBACK_TOKEN_ENV));
+  }
+
+  public static String callbackAuthenticationId(String intpGroupId, String callbackToken) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      digest.update(intpGroupId.getBytes(StandardCharsets.UTF_8));
+      digest.update((byte) 0);
+      byte[] authenticationId = digest.digest(callbackToken.getBytes(StandardCharsets.UTF_8));
+      return Base64.getUrlEncoder().withoutPadding().encodeToString(authenticationId);
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 is unavailable", e);
+    }
+  }
+
+  private static CallbackHandler clientCallbackHandler(String authenticationId,
+                                                       String callbackToken) {
+    return callbacks -> {
+      for (Callback callback : callbacks) {
+        if (callback instanceof NameCallback) {
+          ((NameCallback) callback).setName(authenticationId);
+        } else if (callback instanceof PasswordCallback) {
+          ((PasswordCallback) callback).setPassword(callbackToken.toCharArray());
+        } else if (callback instanceof RealmCallback) {
+          RealmCallback realmCallback = (RealmCallback) callback;
+          realmCallback.setText(realmCallback.getDefaultText());
+        } else if (callback instanceof RealmChoiceCallback) {
+          ((RealmChoiceCallback) callback).setSelectedIndex(0);
+        } else {
+          throw new UnsupportedCallbackException(callback);
+        }
+      }
+    };
+  }
+
+  public <R> R callRemoteFunction(
+      PooledRemoteClient.RemoteFunction<R, RemoteInterpreterEventService.Client> func) {
+    return remoteClient.callRemoteFunction(func);
   }
 
   public void registerInterpreterProcess(RegisterInfo registerInfo) {

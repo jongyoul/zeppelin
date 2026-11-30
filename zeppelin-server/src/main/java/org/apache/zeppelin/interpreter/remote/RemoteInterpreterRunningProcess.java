@@ -16,6 +16,7 @@
  */
 package org.apache.zeppelin.interpreter.remote;
 
+import org.apache.zeppelin.interpreter.RemoteInterpreterEventServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,6 +31,9 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
   private final String interpreterSettingName;
   private final String interpreterGroupId;
   private final boolean isRecovery;
+  private final RemoteInterpreterEventServer interpreterEventServer;
+  private final RemoteInterpreterEventServer.CallbackCredentialRegistration
+      callbackCredentialRegistration;
 
   public RemoteInterpreterRunningProcess(
       String interpreterSettingName,
@@ -41,12 +45,31 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
       String host,
       int port,
       boolean isRecovery) {
+    this(interpreterSettingName, interpreterGroupId, connectTimeout, connectionPoolSize,
+        intpEventServerHost, intpEventServerPort, host, port, isRecovery, null, null);
+  }
+
+  public RemoteInterpreterRunningProcess(
+      String interpreterSettingName,
+      String interpreterGroupId,
+      int connectTimeout,
+      int connectionPoolSize,
+      String intpEventServerHost,
+      int intpEventServerPort,
+      String host,
+      int port,
+      boolean isRecovery,
+      RemoteInterpreterEventServer interpreterEventServer,
+      RemoteInterpreterEventServer.CallbackCredentialRegistration
+          callbackCredentialRegistration) {
     super(connectTimeout, connectionPoolSize, intpEventServerHost, intpEventServerPort);
     this.interpreterSettingName = interpreterSettingName;
     this.interpreterGroupId = interpreterGroupId;
     this.host = host;
     this.port = port;
     this.isRecovery = isRecovery;
+    this.interpreterEventServer = interpreterEventServer;
+    this.callbackCredentialRegistration = callbackCredentialRegistration;
   }
 
   @Override
@@ -72,6 +95,19 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
   @Override
   public void start(String userName) {
     // assume process is externally managed. nothing to do
+  }
+
+  @Override
+  public boolean recover() {
+    boolean recovered = super.recover();
+    if (recovered && interpreterEventServer != null) {
+      recovered = interpreterEventServer.isCallbackTokenActive(
+          callbackCredentialRegistration);
+    }
+    if (!recovered && interpreterEventServer != null) {
+      interpreterEventServer.revokeCallbackToken(callbackCredentialRegistration);
+    }
+    return recovered;
   }
 
   @Override

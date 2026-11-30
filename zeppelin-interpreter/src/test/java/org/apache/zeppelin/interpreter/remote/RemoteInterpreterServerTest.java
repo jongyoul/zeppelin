@@ -42,14 +42,22 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 class RemoteInterpreterServerTest {
 
@@ -132,6 +140,170 @@ class RemoteInterpreterServerTest {
         () -> server.resourceInvokeMethod(
             "note", "paragraph", "reflectionFailure", invocation.toJson()));
     assertEquals(ResourceResponseErrors.UNAVAILABLE_MESSAGE, reflectionFailure.getErrorMessage());
+  }
+
+  @Test
+  void testInitDoesNotAcceptCallbackCredential() throws Exception {
+    RemoteInterpreterServer server = new RemoteInterpreterServer("localhost",
+        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":", "groupId",
+        true, "launch-token");
+    Map<String, String> properties = new HashMap<>();
+    properties.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY, "groupId");
+    properties.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY, "untrusted-token");
+    server.init(properties);
+
+    assertFalse(server.getProperties().containsKey(
+        RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY));
+  }
+
+  @Test
+  void testExistingProcessRegistersOnlyAfterInitReadiness() throws Exception {
+    RemoteInterpreterEventClient runtimeClient = mock(RemoteInterpreterEventClient.class);
+    RemoteInterpreterEventClient registrationClient = mock(RemoteInterpreterEventClient.class);
+    AtomicInteger createdClients = new AtomicInteger();
+    RemoteInterpreterServer server = new RemoteInterpreterServer("localhost",
+        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":",
+        "setting-existing_process", true, "callback-token", true) {
+      @Override
+      RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
+                                                                 int eventServerPort,
+                                                                 int connectionPoolSize) {
+        return createdClients.getAndIncrement() == 0 ? runtimeClient : registrationClient;
+      }
+    };
+    server.start();
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (!server.isRunning() && System.currentTimeMillis() < deadline) {
+      Thread.sleep(50);
+    }
+    assertTrue(server.isRunning());
+    assertEquals(0, createdClients.get());
+
+    Map<String, String> properties = new HashMap<>();
+    properties.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY,
+        "setting-existing_process");
+    properties.put("zeppelin.interpreter.connection.poolsize", "1");
+    server.init(properties);
+
+    assertEquals(2, createdClients.get());
+    assertSame(runtimeClient, server.intpEventClient);
+    verify(registrationClient).registerInterpreterProcess(argThat(info ->
+        info.getInterpreterGroupId().equals("setting-existing_process")));
+    stopRemoteInterpreterServer(server, 10_000);
+  }
+
+  @Test
+  void testRegistrationFailureStopsInterpreterServer() throws Exception {
+    RemoteInterpreterEventClient runtimeClient = mock(RemoteInterpreterEventClient.class);
+    RemoteInterpreterEventClient registrationClient = mock(RemoteInterpreterEventClient.class);
+    doThrow(new RuntimeException("callback registration failed"))
+        .when(registrationClient).registerInterpreterProcess(
+            org.mockito.ArgumentMatchers.any());
+    AtomicInteger createdClients = new AtomicInteger();
+    RemoteInterpreterServer server = new RemoteInterpreterServer("localhost",
+        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":",
+        "setting-existing_process", true, "callback-token", true) {
+      @Override
+      RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
+                                                                 int eventServerPort,
+                                                                 int connectionPoolSize) {
+        return createdClients.getAndIncrement() == 0 ? runtimeClient : registrationClient;
+      }
+
+      @Override
+      long getCallbackRegistrationTimeoutSeconds() {
+        return 1;
+      }
+    };
+    server.start();
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (!server.isRunning() && System.currentTimeMillis() < deadline) {
+      Thread.sleep(50);
+    }
+    assertTrue(server.isRunning());
+
+    Map<String, String> properties = new HashMap<>();
+    properties.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY,
+        "setting-existing_process");
+    properties.put("zeppelin.interpreter.connection.poolsize", "1");
+    assertThrows(InterpreterRPCException.class, () -> server.init(properties));
+
+    deadline = System.currentTimeMillis() + 10_000;
+    while (server.isRunning() && System.currentTimeMillis() < deadline) {
+      Thread.sleep(50);
+    }
+    assertFalse(server.isRunning());
+    verify(registrationClient, atLeastOnce()).registerInterpreterProcess(
+        org.mockito.ArgumentMatchers.any());
+  }
+
+  @Test
+  void testInitKeepsReconnectedEventClient() throws Exception {
+    RemoteInterpreterEventClient initialClient = mock(RemoteInterpreterEventClient.class);
+    RemoteInterpreterEventClient reconnectedClient = mock(RemoteInterpreterEventClient.class);
+    AtomicInteger createdClients = new AtomicInteger();
+    RemoteInterpreterServer server = new RemoteInterpreterServer("localhost",
+        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":", "groupId",
+        false, "callback-token", false) {
+      @Override
+      RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
+                                                                 int eventServerPort,
+                                                                 int connectionPoolSize) {
+        return createdClients.getAndIncrement() == 0 ? initialClient : reconnectedClient;
+      }
+    };
+    Map<String, String> properties = new HashMap<>();
+    properties.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY, "groupId");
+    properties.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY, "untrusted-token");
+    properties.put("zeppelin.interpreter.connection.poolsize", "1");
+    server.init(properties);
+    assertSame(initialClient, server.intpEventClient);
+
+    server.reconnect("localhost",
+        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces());
+    assertNotSame(initialClient, reconnectedClient);
+    assertSame(reconnectedClient, server.intpEventClient);
+    verify(reconnectedClient).registerInterpreterProcess(argThat(info ->
+        info.getInterpreterGroupId().equals("groupId")
+            && info.getHost() != null
+            && !info.getHost().isEmpty()
+            && info.getPort() == server.getPort()));
+
+    server.init(properties);
+    assertSame(reconnectedClient, server.intpEventClient);
+    reconnectedClient.close();
+  }
+
+  @Test
+  void testFailedReconnectKeepsPreviousEventClient() throws Exception {
+    RemoteInterpreterEventClient initialClient = mock(RemoteInterpreterEventClient.class);
+    RemoteInterpreterEventClient failedReplacement = mock(RemoteInterpreterEventClient.class);
+    doThrow(new RuntimeException("callback proof failed"))
+        .when(failedReplacement).registerInterpreterProcess(
+            org.mockito.ArgumentMatchers.any());
+    AtomicInteger createdClients = new AtomicInteger();
+    RemoteInterpreterServer server = new RemoteInterpreterServer("localhost",
+        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":", "groupId",
+        false, "callback-token", false) {
+      @Override
+      RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
+                                                                 int eventServerPort,
+                                                                 int connectionPoolSize) {
+        return createdClients.getAndIncrement() == 0 ? initialClient : failedReplacement;
+      }
+    };
+    Map<String, String> properties = new HashMap<>();
+    properties.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY, "groupId");
+    properties.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY, "untrusted-token");
+    properties.put("zeppelin.interpreter.connection.poolsize", "1");
+    server.init(properties);
+
+    assertThrows(InterpreterRPCException.class, () -> server.reconnect("localhost",
+        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces()));
+
+    assertSame(initialClient, server.intpEventClient);
+    verify(failedReplacement).close();
+    verify(initialClient, never()).close();
   }
 
   private void startRemoteInterpreterServer(RemoteInterpreterServer server, int timeout)

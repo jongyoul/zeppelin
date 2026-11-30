@@ -38,6 +38,7 @@ import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -85,6 +86,11 @@ public class SparkInterpreterLauncher extends StandardInterpreterLauncher {
         sparkProperties.setProperty(key, propValue);
       }
     }
+    RemoteInterpreterEventClient.removeServerCallbackCredentials(env);
+    if (StringUtils.isNotBlank(context.getIntpEventCallbackToken())) {
+      env.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV,
+          context.getIntpEventCallbackToken());
+    }
 
     // set spark.app.name if it is not set or empty
     if (!sparkProperties.containsKey("spark.app.name") ||
@@ -93,6 +99,13 @@ public class SparkInterpreterLauncher extends StandardInterpreterLauncher {
     }
 
     setupPropertiesForPySpark(sparkProperties, context);
+
+    if ("cluster".equals(getDeployMode(context))) {
+      // The submit client keeps the launch environment, but a cluster-mode driver does not.
+      // interpreter.sh therefore supplies the per-launch callback credential as an application
+      // argument only for this mode and redacts it from the local diagnostic command log.
+      env.put("ZEPPELIN_SPARK_CLUSTER", "true");
+    }
 
     String condaEnvName = context.getProperties().getProperty("zeppelin.interpreter.conda.env.name");
     if (StringUtils.isNotBlank(condaEnvName)) {
@@ -261,7 +274,7 @@ public class SparkInterpreterLauncher extends StandardInterpreterLauncher {
         env.put("HADOOP_USER_NAME", userName);
       }
     }
-    LOGGER.info("buildEnvFromProperties: {}", env);
+    LOGGER.info("buildEnvFromProperties keys: {}", env.keySet());
     return env;
   }
 

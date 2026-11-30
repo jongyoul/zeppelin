@@ -28,15 +28,32 @@ if /I "%~1"=="-d" (
 )
 if /I "%~1"=="-p" set PORT=%~2
 if /I "%~1"=="-c" set CALLBACK_HOST=%~2
+if /I "%~1"=="-r" set INTP_PORT=%~2
+if /I "%~1"=="-i" set INTP_GROUP_ID=%~2
 if /I "%~1"=="-l" set LOCAL_INTERPRETER_REPO=%~2
+if /I "%~1"=="-g" set INTERPRETER_SETTING_NAME=%~2
 shift
 goto loop
 :cont
 
 if "%PORT%"=="" goto usage
 if "%INTERPRETER_DIR%"=="" goto usage
+if "%INTP_GROUP_ID%"=="" goto usage
 
+setlocal DisableDelayedExpansion
+set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN_WAS_SET="
+if defined ZEPPELIN_INTERPRETER_EVENT_TOKEN set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN_WAS_SET=1"
+set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN=%ZEPPELIN_INTERPRETER_EVENT_TOKEN%"
 call "%bin%\common.cmd"
+for /F "delims==" %%v in ('set ZEPPELIN_INTERPRETER_EVENT_TOKEN_GROUP_ 2^>nul') do set "%%v="
+if defined ZEPPELIN_LAUNCH_CALLBACK_TOKEN_WAS_SET (
+    set "ZEPPELIN_INTERPRETER_EVENT_TOKEN=%ZEPPELIN_LAUNCH_CALLBACK_TOKEN%"
+) else (
+    set "ZEPPELIN_INTERPRETER_EVENT_TOKEN="
+)
+set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN="
+set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN_WAS_SET="
+setlocal EnableDelayedExpansion
 
 if exist "%ZEPPELIN_HOME%\zeppelin-interpreter\target\classes" (
     set ZEPPELIN_CLASSPATH=%ZEPPELIN_CLASSPATH%;"%ZEPPELIN_HOME%\zeppelin-interpreter\target\classes"
@@ -128,14 +145,14 @@ if not defined ZEPPELIN_CLASSPATH_OVERRIDES (
 if defined SPARK_SUBMIT (
     set JAVA_INTP_OPTS=%JAVA_INTP_OPTS% -Dzeppelin.log.file='%ZEPPELIN_LOGFILE%'
 
-    "%SPARK_SUBMIT%" --class %ZEPPELIN_SERVER% --jars %CLASSPATH% --driver-java-options "!JAVA_INTP_OPTS!" %SPARK_SUBMIT_OPTIONS% "%SPARK_APP_JAR%" "%CALLBACK_HOST%" %PORT%
+    "%SPARK_SUBMIT%" --class %ZEPPELIN_SERVER% --jars %CLASSPATH% --driver-java-options "!JAVA_INTP_OPTS!" %SPARK_SUBMIT_OPTIONS% "%SPARK_APP_JAR%" "%CALLBACK_HOST%" %PORT% "%INTP_GROUP_ID%" "%INTP_PORT%" "%ZEPPELIN_INTERPRETER_EVENT_TOKEN%"
 ) else (
     set JAVA_INTP_OPTS=%JAVA_INTP_OPTS% -Dzeppelin.log.file="%ZEPPELIN_LOGFILE%"
 
-    "%ZEPPELIN_RUNNER%" !JAVA_INTP_OPTS! %ZEPPELIN_INTP_MEM% -cp '%ZEPPELIN_CLASSPATH_OVERRIDES%;%CLASSPATH%' %ZEPPELIN_SERVER% "%CALLBACK_HOST%" %PORT%
+    "%ZEPPELIN_RUNNER%" !JAVA_INTP_OPTS! %ZEPPELIN_INTP_MEM% -cp '%ZEPPELIN_CLASSPATH_OVERRIDES%;%CLASSPATH%' %ZEPPELIN_SERVER% "%CALLBACK_HOST%" %PORT% "%INTP_GROUP_ID%" "%INTP_PORT%" "%ZEPPELIN_INTERPRETER_EVENT_TOKEN%"
 )
 
 exit /b
 
 :usage
-echo Usage: %~n0 -p ^<port^> -d ^<interpreter dir to load^> -l ^<local interpreter repo dir to load^>
+echo Usage: %~n0 -c ^<callback host^> -p ^<callback port^> -i ^<interpreter group id^> -r ^<interpreter port range^> -d ^<interpreter dir to load^> -l ^<local interpreter repo dir to load^> -g ^<interpreter group name^>

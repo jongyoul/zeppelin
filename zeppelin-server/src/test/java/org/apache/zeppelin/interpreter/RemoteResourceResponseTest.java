@@ -53,9 +53,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 class RemoteResourceResponseTest {
@@ -207,7 +209,11 @@ class RemoteResourceResponseTest {
     when(group.getRemoteInterpreterProcess()).thenReturn(process);
     when(process.isRunning()).thenReturn(true);
     doReturn(response).when(process).callResourceResponseFunction(any());
-    return new RemoteInterpreterEventServer(mock(ZeppelinConfiguration.class), manager);
+    RemoteInterpreterEventServer server = spy(
+        new RemoteInterpreterEventServer(mock(ZeppelinConfiguration.class), manager));
+    doNothing().when(server).requireActiveCredential();
+    doNothing().when(server).requireAuthenticatedGroup(any());
+    return server;
   }
 
   private RemoteInterpreterEventServer createServer(RemoteInterpreterProcess process) {
@@ -215,7 +221,11 @@ class RemoteResourceResponseTest {
     ManagedInterpreterGroup group = mock(ManagedInterpreterGroup.class);
     when(manager.getInterpreterGroupById(RESOURCE_ID.getResourcePoolId())).thenReturn(group);
     when(group.getRemoteInterpreterProcess()).thenReturn(process);
-    return new RemoteInterpreterEventServer(mock(ZeppelinConfiguration.class), manager);
+    RemoteInterpreterEventServer server = spy(
+        new RemoteInterpreterEventServer(mock(ZeppelinConfiguration.class), manager));
+    doNothing().when(server).requireActiveCredential();
+    doNothing().when(server).requireAuthenticatedGroup(any());
+    return server;
   }
 
   private RemoteInterpreterEventServer createFailingServer(RuntimeException failure) {
@@ -226,7 +236,11 @@ class RemoteResourceResponseTest {
     when(group.getRemoteInterpreterProcess()).thenReturn(process);
     when(process.isRunning()).thenReturn(true);
     doThrow(failure).when(process).callResourceResponseFunction(any());
-    return new RemoteInterpreterEventServer(mock(ZeppelinConfiguration.class), manager);
+    RemoteInterpreterEventServer server = spy(
+        new RemoteInterpreterEventServer(mock(ZeppelinConfiguration.class), manager));
+    doNothing().when(server).requireActiveCredential();
+    doNothing().when(server).requireAuthenticatedGroup(any());
+    return server;
   }
 
   private InvokeResourceMethodEventMessage invocation() {

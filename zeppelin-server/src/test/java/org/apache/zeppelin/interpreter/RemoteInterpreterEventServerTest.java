@@ -18,6 +18,8 @@ package org.apache.zeppelin.interpreter;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.doAnswer;
@@ -148,8 +150,9 @@ public class RemoteInterpreterEventServerTest {
       RemoteInterpreterProcessListener listener, AppendOutputRunner runner) throws Exception {
     InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
     when(manager.getRemoteInterpreterProcessListener()).thenReturn(listener);
-    RemoteInterpreterEventServer server = new RemoteInterpreterEventServer(
-        mock(ZeppelinConfiguration.class), manager);
+    RemoteInterpreterEventServer server = spy(new RemoteInterpreterEventServer(
+        mock(ZeppelinConfiguration.class), manager));
+    doNothing().when(server).requireActiveCredential();
     Field field = RemoteInterpreterEventServer.class.getDeclaredField("runner");
     field.setAccessible(true);
     field.set(server, runner);

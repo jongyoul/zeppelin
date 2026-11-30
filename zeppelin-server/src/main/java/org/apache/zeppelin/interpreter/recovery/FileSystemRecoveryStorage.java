@@ -27,6 +27,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,8 +39,9 @@ import java.util.Map;
  * All the running interpreter process info will be save into files on hdfs.
  * Each interpreter setting will have one file.
  *
- * Save InterpreterProcess in the format of:
- * InterpreterGroupId host:port
+   * Recovery records include the interpreter command endpoint and the callback credential and
+   * endpoint needed to prove process identity after a server restart. Files are owner-readable
+   * and owner-writable because the callback credential is secret.
  */
 public class FileSystemRecoveryStorage extends RecoveryStorage {
 
@@ -76,9 +79,11 @@ public class FileSystemRecoveryStorage extends RecoveryStorage {
     InterpreterSetting interpreterSetting =
         interpreterSettingManager.getInterpreterSettingByName(interpreterSettingName);
     String recoveryData = RecoveryUtils.getRecoveryData(interpreterSetting);
-    LOGGER.debug("Updating recovery data of {}: {}", interpreterSettingName, recoveryData);
+    LOGGER.debug("Updating recovery data of {} with {} bytes",
+        interpreterSettingName, recoveryData.length());
     Path recoveryFile = new Path(recoveryDir, interpreterSettingName + ".recovery");
-    fs.writeFile(recoveryData, recoveryFile, true);
+    fs.writeFile(recoveryData, recoveryFile, true,
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
   }
 
   @Override
