@@ -16,7 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Stop Zeppelin Interpreter Processes
+# Reconcile durable interpreter provider records to terminal state.
 #
 
 bin=$(dirname "${BASH_SOURCE-$0}")

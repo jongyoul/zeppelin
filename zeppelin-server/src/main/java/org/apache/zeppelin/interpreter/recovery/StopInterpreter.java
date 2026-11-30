@@ -32,9 +32,11 @@ import java.util.Map;
 
 
 /**
- * Utility class for stopping interpreter in the case that you want to stop all the
- * interpreter process even when you enable recovery, or you want to kill interpreter process
- * to avoid orphan process.
+ * Operator utility that reconciles durable provider records to terminal state.
+ *
+ * <p>Current authenticated IPC storage implementations retire exact provider incarnations from
+ * {@link RecoveryStorage#restore()} and return no reconnectable clients. The legacy loop remains
+ * for source-compatible third-party storage implementations.
  */
 public class StopInterpreter {
 

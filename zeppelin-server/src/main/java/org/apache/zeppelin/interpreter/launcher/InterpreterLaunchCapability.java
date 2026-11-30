@@ -18,24 +18,49 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import java.io.IOException;
 
-/** Side-effect-free result used before an explicit-session process factory is invoked. */
+/** Side-effect-free result used before an interpreter process factory is invoked. */
 public final class InterpreterLaunchCapability {
+  public enum Decision {
+    SUPPORTED,
+    PROVIDER_ADAPTER_REQUIRED,
+    COORDINATED_UPGRADE_INCOMPATIBLE
+  }
+
   private final boolean supported;
   private final String provider;
   private final String reason;
+  private final Decision decision;
+  private final String compatibilityFeature;
 
-  private InterpreterLaunchCapability(boolean supported, String provider, String reason) {
+  private InterpreterLaunchCapability(boolean supported,
+                                      String provider,
+                                      String reason,
+                                      Decision decision,
+                                      String compatibilityFeature) {
     this.supported = supported;
     this.provider = provider;
     this.reason = reason;
+    this.decision = decision;
+    this.compatibilityFeature = compatibilityFeature;
   }
 
   public static InterpreterLaunchCapability supported(String provider) {
-    return new InterpreterLaunchCapability(true, provider, null);
+    return new InterpreterLaunchCapability(
+        true, provider, null, Decision.SUPPORTED, null);
   }
 
   public static InterpreterLaunchCapability unsupported(String reason) {
-    return new InterpreterLaunchCapability(false, null, reason);
+    return new InterpreterLaunchCapability(
+        false, null, reason, Decision.PROVIDER_ADAPTER_REQUIRED, null);
+  }
+
+  /** Records a deliberate, operator-visible topology compatibility break for this protocol. */
+  public static InterpreterLaunchCapability incompatible(String feature, String reason) {
+    if (feature == null || feature.isBlank()) {
+      throw new IllegalArgumentException("Compatibility feature identifier is required");
+    }
+    return new InterpreterLaunchCapability(
+        false, null, reason, Decision.COORDINATED_UPGRADE_INCOMPATIBLE, feature);
   }
 
   public boolean isSupported() {
@@ -50,10 +75,23 @@ public final class InterpreterLaunchCapability {
     return reason;
   }
 
+  public Decision getDecision() {
+    return decision;
+  }
+
+  public String getCompatibilityFeature() {
+    return compatibilityFeature;
+  }
+
   public void requireSupported() throws IOException {
     if (!supported) {
-      throw new IOException(reason == null
-          ? "Interpreter launcher does not support reserved secure launch" : reason);
+      String message = reason == null
+          ? "Interpreter launcher does not support reserved secure launch" : reason;
+      if (decision == Decision.COORDINATED_UPGRADE_INCOMPATIBLE) {
+        message = "Coordinated-upgrade compatibility break for "
+            + compatibilityFeature + ": " + message;
+      }
+      throw new IOException(message);
     }
   }
 }

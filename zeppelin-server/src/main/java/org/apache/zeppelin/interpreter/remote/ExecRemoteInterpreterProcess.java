@@ -18,6 +18,7 @@
 package org.apache.zeppelin.interpreter.remote;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -366,32 +367,43 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   @Override
   public void processStopped(String errorMessage) {
-    markProviderIdentityTerminal();
+    // The launcher reports only the root exit. Keep durable retirement pending because a child
+    // may still be alive; stop() clears it only after exact root-and-descendant terminal proof.
     super.processStopped(errorMessage);
   }
 
   @Override
   public void stop() {
     boolean terminal = false;
+    InterpreterProcessLauncher launcher = interpreterProcessLauncher;
+    long retirementDeadline = deadlineAfterMillis(Math.max(
+        getConnectTimeout(), RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500L));
     try {
-      if (isRunning()) {
-        super.stop();
-        // wait for a clean shutdown
-        this.interpreterProcessLauncher.waitForShutdown(
-            RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500);
-        // kill process
-        this.interpreterProcessLauncher.stop();
-        this.interpreterProcessLauncher = null;
+      super.close();
+      if (launcher == null) {
         terminal = true;
-        LOGGER.info("Remote exec process of interpreter group: {} is terminated",
-            getInterpreterGroupId());
-      } else {
-        // Shutdown connection
-        super.close();
-        LOGGER.warn("Try to stop a not running interpreter process of interpreter group: {}",
-            getInterpreterGroupId());
-        terminal = interpreterProcessLauncher == null || !interpreterProcessLauncher.isAlive();
+        return;
       }
+      InterpreterProcessLaunchIdentity identity = reservedLaunchIdentity;
+      if (identity == null
+          || !InterpreterProcessLaunchIdentity.LOCAL_PROCESS.equals(identity.getProvider())) {
+        throw new IOException(
+            "Exact local interpreter process identity is unavailable for retirement");
+      }
+      InterpreterProcessRetirementService.PreparedRetirement retirement =
+          new InterpreterProcessRetirementService().prepare(identity, retirementDeadline);
+      if (!retirement.hasObservedRoot()) {
+        throw new IOException(
+            "Interpreter root exited before its descendant tree could be pinned");
+      }
+      retirement.retire(retirementDeadline);
+      interpreterProcessLauncher = null;
+      terminal = true;
+      LOGGER.info("Remote exec process tree of interpreter group: {} is terminated",
+          getInterpreterGroupId());
+    } catch (IOException e) {
+      throw new UncheckedIOException(
+          "Interpreter process tree retirement remains pending", e);
     } finally {
       if (terminal) {
         markProviderIdentityTerminal();
@@ -478,26 +490,6 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
     public InterpreterProcessLauncher(CommandLine commandLine, Map<String, String> envs) {
       super(commandLine, envs);
-    }
-
-    public void waitForShutdown(int timeout) {
-      synchronized (this) {
-        long startTime = System.currentTimeMillis();
-        long timeoutTime = startTime + timeout;
-        while (state == State.RUNNING && !Thread.currentThread().isInterrupted()) {
-          long timetoTimeout = timeoutTime - System.currentTimeMillis();
-          if (timetoTimeout <= 0) {
-            LOGGER.warn("Shutdown timeout reached");
-            break;
-          }
-          try {
-            wait(timetoTimeout);
-          } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            LOGGER.error("waitForShutdown interrupted", e);
-          }
-        }
-      }
     }
 
     @Override

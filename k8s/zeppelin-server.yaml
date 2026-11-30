@@ -209,6 +209,9 @@ rules:
 - apiGroups: [""]
   resources: ["pods", "services", "configmaps"]
   verbs: ["create", "get", "update", "patch", "list", "delete", "watch"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create", "get", "delete"]
 - apiGroups: ["rbac.authorization.k8s.io"]
   resources: ["roles", "rolebindings"]
   verbs: ["bind", "create", "get", "update", "patch", "list", "delete", "watch"]
@@ -224,4 +227,28 @@ subjects:
 roleRef:
   kind: ClusterRole
   name: zeppelin-server-role
+  apiGroup: rbac.authorization.k8s.io
+---
+# Namespace identity is cluster-scoped. Keep this separate from the broad, namespaced launcher
+# role so the server cannot use pod or Secret permissions outside explicitly bound namespaces.
+kind: ClusterRole
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: zeppelin-server-namespace-reader
+rules:
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get"]
+---
+kind: ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: zeppelin-server-namespace-reader-binding
+subjects:
+- kind: ServiceAccount
+  name: zeppelin-server
+  namespace: default
+roleRef:
+  kind: ClusterRole
+  name: zeppelin-server-namespace-reader
   apiGroup: rbac.authorization.k8s.io

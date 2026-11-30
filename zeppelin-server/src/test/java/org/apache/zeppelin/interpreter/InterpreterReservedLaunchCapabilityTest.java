@@ -25,6 +25,7 @@ import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
 import org.apache.zeppelin.plugin.PluginManager;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -48,6 +49,25 @@ class InterpreterReservedLaunchCapabilityTest {
   }
 
   @Test
+  void classifiesImpersonationAsAnExplicitCompatibilityDecisionBeforeSideEffects() {
+    PluginManager pluginManager = mock(PluginManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    InterpreterOption option = new InterpreterOption();
+    option.setUserImpersonate(true);
+    InterpreterSetting setting = setting("test", option, pluginManager, eventServer);
+    InterpreterLaunchCapability capability =
+        setting.getSecureLaunchCapability(new Properties());
+
+    assertEquals(InterpreterLaunchCapability.Decision.COORDINATED_UPGRADE_INCOMPATIBLE,
+        capability.getDecision());
+    assertEquals("interpreter-user-impersonation", capability.getCompatibilityFeature());
+    IOException failure = assertThrows(IOException.class,
+        () -> setting.createInterpreterProcess("group", "user", new Properties()));
+    assertTrue(failure.getMessage().contains("interpreter-user-impersonation"));
+    verifyNoInteractions(pluginManager, eventServer);
+  }
+
+  @Test
   void rejectsDistributedModesButKeepsOrdinaryLocalModeEligible() {
     PluginManager pluginManager = mock(PluginManager.class);
     RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
@@ -59,6 +79,12 @@ class InterpreterReservedLaunchCapabilityTest {
 
     InterpreterLaunchCapability yarnCapability = spark.getReservedLaunchCapability(yarn);
     assertFalse(yarnCapability.isSupported());
+    assertEquals(InterpreterLaunchCapability.Decision.COORDINATED_UPGRADE_INCOMPATIBLE,
+        yarnCapability.getDecision());
+    assertEquals("spark-cluster-deploy-mode", yarnCapability.getCompatibilityFeature());
+    IOException sparkFailure = assertThrows(IOException.class,
+        () -> spark.createInterpreterProcess("group", "user", yarn));
+    assertTrue(sparkFailure.getMessage().contains("spark-cluster-deploy-mode"));
 
     Properties local = new Properties();
     local.setProperty("spark.master", "local[*]");
@@ -75,7 +101,14 @@ class InterpreterReservedLaunchCapabilityTest {
     Properties properties = new Properties();
     properties.setProperty("flink.execution.mode", "kubernetes-application");
 
-    assertFalse(flink.getReservedLaunchCapability(properties).isSupported());
+    InterpreterLaunchCapability capability = flink.getReservedLaunchCapability(properties);
+    assertFalse(capability.isSupported());
+    assertEquals(InterpreterLaunchCapability.Decision.COORDINATED_UPGRADE_INCOMPATIBLE,
+        capability.getDecision());
+    assertEquals("flink-application-mode", capability.getCompatibilityFeature());
+    IOException flinkFailure = assertThrows(IOException.class,
+        () -> flink.createInterpreterProcess("group", "user", properties));
+    assertTrue(flinkFailure.getMessage().contains("flink-application-mode"));
     verifyNoInteractions(pluginManager, eventServer);
   }
 

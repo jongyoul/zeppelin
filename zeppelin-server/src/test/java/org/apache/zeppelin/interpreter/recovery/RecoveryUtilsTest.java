@@ -68,7 +68,7 @@ class RecoveryUtilsTest {
   }
 
   @Test
-  void validRecordRetiresExactLocalIncarnationWithoutRestoringAClient() {
+  void coordinatedRestartRetiresExactIncarnationAndNeverReconnectsAClient() {
     Fixture fixture = new Fixture();
     List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
 

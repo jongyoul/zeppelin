@@ -39,9 +39,10 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Versioned, fail-closed interpreter restart metadata. Interpreter credentials and user execution
- * identities are deliberately memory-only. After a server restart an exact surviving local JVM is
- * retired instead of being rebound to a new server incarnation.
+ * Versioned, fail-closed interpreter restart-retirement metadata. Interpreter credentials and user
+ * execution identities are deliberately memory-only. After a server restart every exact surviving
+ * provider process is retired instead of being rebound to a new server incarnation. This is an
+ * explicit coordinated-restart contract, not mixed-version reconnect support.
  */
 public final class RecoveryUtils {
   private static final Logger LOGGER = LoggerFactory.getLogger(RecoveryUtils.class);

@@ -158,6 +158,16 @@ value**, so the model is ambiguous until the PMC rules on each (see §14 wave 1)
 | URL ACLs (`[urls]` in shiro.ini) gating `/interpreter`, `/credential`, `/configurations` | **not restricted unless operator adds them** *(documented)* | Sensitive admin endpoints open to any authenticated role absent explicit `[urls]` rules | **maintainer — §14.5**: no built-in admin gate; protection relies entirely on `shiro.ini [urls]` |
 | HTTPS / security headers (`http_security_headers`) | **off/plain unless configured** *(documented)* | Credentials + session over plaintext; missing CSP/XFO | operator responsibility (§10); no CSP and Origin-based CSRF only — `VALID-HARDENING` *(maintainer — §14.10)* |
 
+**Authenticated IPC topology compatibility.** The authenticated interpreter IPC protocol requires
+an exact, provider-observed process incarnation and credential isolation before launch. In this
+protocol version, interpreter user impersonation, Spark cluster deploy mode, and Flink application
+mode do not yet have adapters that can prove those properties. Their launch preflight therefore
+returns a named `COORDINATED_UPGRADE_INCOMPATIBLE` decision before plugin construction, credential
+issuance, filesystem writes, or provider submission. This is a deliberate compatibility break,
+not a reclassification of these first-class features as out of the threat model. A release must
+either ship the corresponding secure provider adapter or retain the explicit fail-closed decision;
+operators must not mix server and interpreter versions to bypass it.
+
 **Insecure-default ruling (recorded).** The PMC has ruled that every insecure
 §5a default above is a *dev-convenience / by-design* choice, not the supported
 production posture: Zeppelin's stance is "open by default, secure by

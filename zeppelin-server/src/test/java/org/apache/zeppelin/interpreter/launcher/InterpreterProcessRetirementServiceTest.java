@@ -18,6 +18,8 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -31,7 +33,7 @@ class InterpreterProcessRetirementServiceTest {
 
   @Test
   void rejectsExpiredDeadlineBeforeSignallingProcess() {
-    FakeProcess process = new FakeProcess(Instant.ofEpochSecond(10, 20), "group");
+    FakeProcess process = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
     InterpreterProcessRetirementService service =
         new InterpreterProcessRetirementService(pid -> Optional.of(process));
 
@@ -44,7 +46,7 @@ class InterpreterProcessRetirementServiceTest {
 
   @Test
   void rejectsPidReuseWithoutSignallingReplacement() {
-    FakeProcess replacement = new FakeProcess(Instant.ofEpochSecond(11, 20), "group");
+    FakeProcess replacement = new FakeProcess(123, Instant.ofEpochSecond(11, 20));
     InterpreterProcessRetirementService service =
         new InterpreterProcessRetirementService(pid -> Optional.of(replacement));
 
@@ -57,7 +59,7 @@ class InterpreterProcessRetirementServiceTest {
 
   @Test
   void gracefulAndForcedRetirementUseOneCallerDeadline() throws Exception {
-    FakeProcess process = new FakeProcess(Instant.ofEpochSecond(10, 20), "group");
+    FakeProcess process = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
     process.exitOnForce = true;
     InterpreterProcessRetirementService service =
         new InterpreterProcessRetirementService(pid -> Optional.of(process));
@@ -66,8 +68,56 @@ class InterpreterProcessRetirementServiceTest {
 
     assertTrue(process.destroyed);
     assertTrue(process.destroyedForcibly);
-    assertTrue(process.descendantsDestroyedForcibly);
     assertFalse(process.alive);
+  }
+
+  @Test
+  void termResistantDescendantMustExitBeforeRetirementSucceeds() throws Exception {
+    FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
+    FakeProcess child = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
+    root.descendants.add(child);
+    root.exitOnGraceful = true;
+    child.exitOnForce = true;
+    InterpreterProcessRetirementService service =
+        new InterpreterProcessRetirementService(pid -> Optional.of(root));
+
+    service.retire(identity(root.startInstant().orElseThrow()), deadline());
+
+    assertTrue(child.destroyed);
+    assertTrue(child.destroyedForcibly);
+    assertFalse(child.alive);
+  }
+
+  @Test
+  void descendantAppearingDuringGracefulShutdownIsCapturedAndRetired() throws Exception {
+    FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
+    FakeProcess delayedChild = new FakeProcess(125, Instant.ofEpochSecond(10, 22));
+    delayedChild.exitOnForce = true;
+    root.descendantAppearingAfterDestroy = delayedChild;
+    root.exitOnForce = true;
+    InterpreterProcessRetirementService service =
+        new InterpreterProcessRetirementService(pid -> Optional.of(root));
+
+    service.retire(identity(root.startInstant().orElseThrow()), deadline());
+
+    assertTrue(delayedChild.destroyedForcibly);
+    assertFalse(delayedChild.alive);
+  }
+
+  @Test
+  void liveDescendantAtDeadlineKeepsRetirementPending() {
+    FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
+    FakeProcess child = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
+    root.descendants.add(child);
+    root.exitOnGraceful = true;
+    InterpreterProcessRetirementService service =
+        new InterpreterProcessRetirementService(pid -> Optional.of(root));
+
+    assertThrows(IOException.class, () -> service.retire(
+        identity(root.startInstant().orElseThrow()),
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)));
+
+    assertTrue(child.alive);
   }
 
   private static InterpreterProcessLaunchIdentity identity(Instant start) {
@@ -82,17 +132,25 @@ class InterpreterProcessRetirementServiceTest {
 
   private static final class FakeProcess
       implements InterpreterProcessRetirementService.ProcessReference {
+    private final long processId;
     private final Instant start;
-    private final String group;
+    private final List<InterpreterProcessRetirementService.ProcessReference> descendants =
+        new ArrayList<>();
     private boolean alive = true;
     private boolean destroyed;
     private boolean destroyedForcibly;
-    private boolean descendantsDestroyedForcibly;
+    private boolean exitOnGraceful;
     private boolean exitOnForce;
+    private FakeProcess descendantAppearingAfterDestroy;
 
-    private FakeProcess(Instant start, String group) {
+    private FakeProcess(long processId, Instant start) {
+      this.processId = processId;
       this.start = start;
-      this.group = group;
+    }
+
+    @Override
+    public long processId() {
+      return processId;
     }
 
     @Override
@@ -108,6 +166,13 @@ class InterpreterProcessRetirementServiceTest {
     @Override
     public boolean destroy() {
       destroyed = true;
+      if (descendantAppearingAfterDestroy != null
+          && !descendants.contains(descendantAppearingAfterDestroy)) {
+        descendants.add(descendantAppearingAfterDestroy);
+      }
+      if (exitOnGraceful) {
+        alive = false;
+      }
       return true;
     }
 
@@ -121,8 +186,8 @@ class InterpreterProcessRetirementServiceTest {
     }
 
     @Override
-    public void destroyDescendantsForcibly() {
-      descendantsDestroyedForcibly = true;
+    public List<InterpreterProcessRetirementService.ProcessReference> descendants() {
+      return new ArrayList<>(descendants);
     }
   }
 }

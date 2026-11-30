@@ -375,6 +375,13 @@ In this mode, Zeppelin would launch a Flink yarn session cluster for you and des
 In the above yarn mode, there will be a separated Flink interpreter process on the Zeppelin server host. However, this may run out of resources when there are too many interpreter processes.
 So in practise, we would recommend you to use yarn application mode if you are using Flink 1.11 or afterwards (yarn application mode is only supported after Flink 1.11). 
 In this mode Flink interpreter runs in the JobManager which is in yarn container.
+
+> **Authenticated IPC compatibility:** application mode is rejected by the secure launch preflight
+> in the current protocol version because the JobManager interpreter incarnation cannot yet be
+> durably attested before credentials are released. This is an explicit coordinated-upgrade
+> compatibility break. Local and remote modes remain eligible; application mode requires a secure
+> Flink provider adapter and matching server/interpreter versions.
+
 In order to run Flink in yarn application mode, you need to make the following settings:
 
 * Set `flink.execution.mode` to be `yarn-application`

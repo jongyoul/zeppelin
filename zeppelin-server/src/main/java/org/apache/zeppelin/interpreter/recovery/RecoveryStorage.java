@@ -26,9 +26,13 @@ import java.util.Map;
 
 
 /**
- * Interface for storing interpreter process recovery metadata.
- * Just store mapping between interpreterGroupId to interpreter process host:ip
+ * Durable interpreter process retirement metadata.
  *
+ * <p>The authenticated IPC protocol deliberately does not persist credentials or reconnect a
+ * process across a Zeppelin server restart. Implementations record provider-observed incarnations
+ * so startup can retire them authoritatively before admitting replacements. {@link #restore()}
+ * therefore returns an empty map after successful reconciliation in the current protocol version;
+ * the map-shaped API remains only for source compatibility with existing storage plugins.
  */
 public abstract class RecoveryStorage {
 
@@ -58,11 +62,10 @@ public abstract class RecoveryStorage {
   public abstract void onInterpreterClientStop(InterpreterClient client) throws IOException;
 
   /**
+   * Reconciles every durable provider record when Zeppelin Server starts.
    *
-   * It is only called when Zeppelin Server is started.
-   *
-   * @return Map between interpreterGroupId to InterpreterClient
-   * @throws IOException
+   * @return no reconnectable clients for the current authenticated IPC protocol
+   * @throws IOException if any provider cannot be proved terminal; its record must be preserved
    */
   public abstract Map<String, InterpreterClient> restore() throws IOException;
 

@@ -30,12 +30,17 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * RecoveryStorage implementation based on an immutable local-file ledger.
@@ -107,19 +112,64 @@ public class LocalRecoveryStorage extends RecoveryStorage {
     ledger.commit(interpreterSettingName, recoveryData);
   }
 
-  private final class LocalLedgerStore implements VersionedRecoveryLedger.Store {
+  final class LocalLedgerStore implements VersionedRecoveryLedger.Store {
     @Override
     public java.util.List<String> list() throws IOException {
-      File[] files = recoveryDir.listFiles(file -> file.getName().contains(".recovery"));
+      File[] files = recoveryDir.listFiles();
       if (files == null) {
         throw new IOException("Unable to enumerate interpreter recovery metadata");
       }
-      java.util.List<String> names = new ArrayList<>();
+      java.util.Arrays.sort(files, java.util.Comparator.comparing(File::getName));
+      Set<String> names = new LinkedHashSet<>();
       for (File file : files) {
-        verify(file);
-        names.add(file.getName());
+        String name = file.getName();
+        if (VersionedRecoveryLedger.isCommittedEntryName(name)) {
+          verify(file);
+          names.add(name);
+          continue;
+        }
+        Optional<String> destination =
+            VersionedRecoveryLedger.atomicTempDestinationName(name);
+        if (destination.isPresent()) {
+          names.add(reconcileAtomicTemp(file, destination.get()));
+          continue;
+        }
+        if (name.contains(".recovery")) {
+          throw new IOException("Unrecognized recovery metadata file: " + name);
+        }
       }
-      return names;
+      return new ArrayList<>(names);
+    }
+
+    private String reconcileAtomicTemp(File temporary, String destinationName)
+        throws IOException {
+      verify(temporary);
+      File destination = new File(recoveryDir, destinationName);
+      if (!destination.exists()) {
+        try {
+          // A same-filesystem hard link publishes the already-written inode atomically without
+          // replacing an object committed by another writer. A crash leaves either the temp name,
+          // both equivalent names, or the committed name; all three are reconciled on next list.
+          Files.createLink(destination.toPath(), temporary.toPath());
+          syncDirectory();
+        } catch (FileAlreadyExistsException e) {
+          // A concurrent writer committed the same immutable object. Compare below rather than
+          // replacing either copy.
+        }
+      }
+      verify(destination);
+      if (temporary.exists()) {
+        String temporaryContent = Files.readString(temporary.toPath(), StandardCharsets.UTF_8);
+        String destinationContent = Files.readString(destination.toPath(), StandardCharsets.UTF_8);
+        if (!temporaryContent.equals(destinationContent)) {
+          throw new IOException("Atomic recovery metadata orphan conflicts with committed data");
+        }
+        if (!temporary.delete() && temporary.exists()) {
+          throw new IOException("Unable to remove reconciled recovery metadata orphan");
+        }
+        syncDirectory();
+      }
+      return destinationName;
     }
 
     @Override

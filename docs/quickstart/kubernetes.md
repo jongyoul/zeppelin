@@ -287,7 +287,7 @@ The interpreter pod can also be customized through the interpreter settings. Her
 
 | Property Name | Default Value | Description |
 | ----- | ----- | ----- |
-| `zeppelin.k8s.interpreter.namespace` | `default` | Specify the namespace of the current interpreter. Users can set different namespaces for different interpreters. In order to minimize permissions, the interpreter pod can only be created in the `default` namespace by default. If users need to create an interpreter pod in other namespaces, they need to add the corresponding `rolebinding` in `k8s/zeppelin-server.yaml`.|
+| `zeppelin.k8s.interpreter.namespace` | `default` | Specify the namespace of the current interpreter. Users can set different namespaces for different interpreters. In order to minimize permissions, the interpreter pod can only be created in the `default` namespace by default. If users need to create an interpreter pod in other namespaces, they must add a namespaced `RoleBinding` to `zeppelin-server-role` in each such namespace. Do not replace it with a cluster-wide binding. The stock manifest separately grants only cluster-scoped `get` on namespaces so Zeppelin can bind provider authority to the namespace UID. |
 | `zeppelin.k8s.interpreter.serviceAccount` | `default` | The Kubernetes service account to use. |
 | `zeppelin.k8s.interpreter.container.image` | `apache/zeppelin:<ZEPPELIN_VERSION>` | The interpreter image to use. |
 | `zeppelin.k8s.interpreter.cores` | (optional)  | The number of cpu cores to use. |
@@ -300,6 +300,18 @@ The interpreter pod can also be customized through the interpreter settings. Her
 | `zeppelin.spark.uiWebUrl` | `//{{PORT}}-{{SERVICE_NAME}}.{{SERVICE_DOMAIN}}` | The URL for user to access Spark UI. The default value is a [jinjava](https://github.com/HubSpot/jinjava) template that contains three variables. |
 | `zeppelin.k8s.spark.useIngress` | (optional) | If true, the [Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/) will be created when creating the spark interpreter. So users can access the Spark UI through Ingress. |
 | `zeppelin.k8s.spark.ingress.host` | `{{PORT}}-{{SERVICE_NAME}}.{{SERVICE_DOMAIN}}` | If `zeppelin.k8s.spark.useIngress` is `true`, it configures the `host` value of the Ingress. The default value is a [jinjava](https://github.com/HubSpot/jinjava) template that contains three variables. Users can access the Spark UI through a customized `zeppelin.k8s.spark.ingress.host`. |
+
+The server creates a short-lived bootstrap Secret for each interpreter launch. Its service account
+therefore needs `create`, `get`, and `delete` on Secrets in every interpreter namespace, but does
+not need `list`, `watch`, or `update`. The stock `zeppelin-server-role` contains exactly those
+Secret verbs and is bound only in `default`. Copy only the namespaced RoleBinding when enabling an
+additional interpreter namespace. The separate `zeppelin-server-namespace-reader` ClusterRole is
+limited to `get` on namespaces because a namespaced RoleBinding cannot authorize that
+cluster-scoped request.
+
+Operators can verify an applied stock manifest against a disposable cluster with
+`k8s/tests/verify-server-rbac.sh`; the script performs authorization queries and does not create or
+delete cluster resources.
 
 ## Future work
 

@@ -822,7 +822,8 @@ public class InterpreterSetting {
           "Existing interpreter processes do not support reserved secure launch");
     }
     if (option.isUserImpersonate()) {
-      return InterpreterLaunchCapability.unsupported(
+      return InterpreterLaunchCapability.incompatible(
+          "interpreter-user-impersonation",
           "Interpreter impersonation does not support reserved secure launch");
     }
     if (interpreterRunner != null) {
@@ -849,17 +850,26 @@ public class InterpreterSetting {
     if ("spark".equals(group)) {
       String master = properties.getProperty("spark.master", "local[*]");
       String deployMode = properties.getProperty("spark.submit.deployMode", "client");
-      if (master.toLowerCase(java.util.Locale.ROOT).startsWith("yarn")
-          || "cluster".equalsIgnoreCase(deployMode)) {
+      if ("cluster".equalsIgnoreCase(deployMode)) {
+        return InterpreterLaunchCapability.incompatible(
+            "spark-cluster-deploy-mode",
+            "Spark cluster deploy mode does not support reserved secure launch");
+      }
+      if (master.toLowerCase(java.util.Locale.ROOT).startsWith("yarn")) {
         return InterpreterLaunchCapability.unsupported(
-            "Spark YARN and cluster deploy modes do not support reserved secure launch");
+            "Spark YARN client mode does not support reserved secure launch");
       }
     }
     if ("flink".equals(group)) {
       String mode = properties.getProperty("flink.execution.mode");
+      if (mode != null && mode.toLowerCase(java.util.Locale.ROOT).contains("application")) {
+        return InterpreterLaunchCapability.incompatible(
+            "flink-application-mode",
+            "Flink application mode does not support reserved secure launch");
+      }
       if (!"local".equalsIgnoreCase(mode) && !"remote".equalsIgnoreCase(mode)) {
         return InterpreterLaunchCapability.unsupported(
-            "Flink YARN and application modes do not support reserved secure launch");
+            "Flink YARN mode does not support reserved secure launch");
       }
     }
     return InterpreterLaunchCapability.supported(
@@ -879,7 +889,8 @@ public class InterpreterSetting {
           InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
     }
     if (option.isUserImpersonate()) {
-      return InterpreterLaunchCapability.unsupported(
+      return InterpreterLaunchCapability.incompatible(
+          "interpreter-user-impersonation",
           "Interpreter impersonation lacks an attested child-process identity adapter");
     }
     if (interpreterRunner != null) {
@@ -904,7 +915,8 @@ public class InterpreterSetting {
           .toLowerCase(java.util.Locale.ROOT);
       String deployMode = properties.getProperty("spark.submit.deployMode", "client");
       if ("cluster".equalsIgnoreCase(deployMode)) {
-        return InterpreterLaunchCapability.unsupported(
+        return InterpreterLaunchCapability.incompatible(
+            "spark-cluster-deploy-mode",
             "Spark cluster mode requires an explicit secure provider adapter");
       }
       if (!usesStandardUnixInterpreterRunner()) {
@@ -917,7 +929,8 @@ public class InterpreterSetting {
     if ("FlinkInterpreterLauncher".equals(launcherPlugin)) {
       String mode = properties.getProperty("flink.execution.mode", "local");
       if (!"local".equalsIgnoreCase(mode) && !"remote".equalsIgnoreCase(mode)) {
-        return InterpreterLaunchCapability.unsupported(
+        return InterpreterLaunchCapability.incompatible(
+            "flink-application-mode",
             "Flink application mode requires an explicit secure provider adapter");
       }
       if (!usesStandardUnixInterpreterRunner()) {

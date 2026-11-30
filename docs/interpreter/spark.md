@@ -335,6 +335,12 @@ only allow yarn-cluster mode via setting `zeppelin.spark.only_yarn_cluster` in `
 
 Specifying `yarn-client` & `yarn-cluster` in `spark.master` is not supported in Spark 3.x any more, instead you need to use `spark.master` and `spark.submit.deployMode` together.
 
+> **Authenticated IPC compatibility:** Spark cluster deploy mode is rejected by the secure launch
+> preflight in the current protocol version because the submitted driver incarnation cannot yet be
+> durably attested before credentials are released. This is an explicit coordinated-upgrade
+> compatibility break. Client/local modes remain eligible; cluster mode requires a secure Spark
+> provider adapter and matching server/interpreter versions.
+
 <table class="table-configuration">
   <tr>
     <th>Mode</th>

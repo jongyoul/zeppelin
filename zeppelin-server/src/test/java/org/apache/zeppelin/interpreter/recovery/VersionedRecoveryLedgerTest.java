@@ -27,8 +27,25 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VersionedRecoveryLedgerTest {
+
+  @Test
+  void committedAndAtomicTempFilenameGrammarsAreDistinct() {
+    String committed = "c3Bhcms.recovery.00000000000000000001."
+        + "11111111-1111-1111-1111-111111111111.data";
+
+    assertTrue(VersionedRecoveryLedger.isCommittedEntryName(committed));
+    assertEquals(committed,
+        VersionedRecoveryLedger.atomicTempDestinationName(committed + "123456.tmp")
+            .orElseThrow());
+    assertTrue(VersionedRecoveryLedger.atomicTempDestinationName(
+        "attacker.recovery.tmp").isEmpty());
+    assertTrue(VersionedRecoveryLedger.atomicTempDestinationName(
+        committed + ".tmp").isEmpty());
+    assertFalse(VersionedRecoveryLedger.isCommittedEntryName(committed + "123456.tmp"));
+  }
 
   @Test
   void markerWriteCrashLeavesTheSyncedProviderRecordRecoverable() throws Exception {

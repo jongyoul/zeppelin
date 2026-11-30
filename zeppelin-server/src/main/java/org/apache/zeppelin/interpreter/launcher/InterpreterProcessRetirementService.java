@@ -18,6 +18,10 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
@@ -33,6 +37,8 @@ public final class InterpreterProcessRetirementService {
   }
 
   interface ProcessReference {
+    long processId();
+
     Optional<Instant> startInstant();
 
     boolean isAlive();
@@ -41,7 +47,8 @@ public final class InterpreterProcessRetirementService {
 
     boolean destroyForcibly();
 
-    default void destroyDescendantsForcibly() {
+    default List<ProcessReference> descendants() {
+      return List.of();
     }
   }
 
@@ -61,36 +68,147 @@ public final class InterpreterProcessRetirementService {
    */
   public void retire(InterpreterProcessLaunchIdentity identity, long absoluteDeadlineNanos)
       throws IOException {
+    prepare(identity, absoluteDeadlineNanos).retire(absoluteDeadlineNanos);
+  }
+
+  /**
+   * Pins the exact root and every currently observable descendant before any shutdown signal is
+   * sent. The returned reservation keeps those native process handles even if the root exits and
+   * the descendants are subsequently re-parented by the operating system.
+   */
+  public PreparedRetirement prepare(InterpreterProcessLaunchIdentity identity,
+                                    long absoluteDeadlineNanos) throws IOException {
+    requireRemainingBudget(absoluteDeadlineNanos);
     LocalProcessLocator locator = validateLocalIdentity(identity);
-    if (System.nanoTime() >= absoluteDeadlineNanos) {
-      throw new IOException("Interpreter retirement deadline reached");
-    }
     Optional<ProcessReference> candidate = processAccess.find(locator.processId);
     if (candidate.isEmpty() || !candidate.get().isAlive()) {
-      return;
+      return new PreparedRetirement(null);
     }
     ProcessReference process = candidate.get();
     Optional<Instant> observedStart = process.startInstant();
     if (observedStart.isEmpty() || !locator.startInstant.equals(observedStart.get())) {
       throw new IOException("Interpreter process identity no longer matches");
     }
-    // An exec keeps the admitted PID and birth time while replacing the gated shell with the
-    // interpreter JVM (and may briefly pass through spark-submit). The exact birth identity is the
-    // authority; command-line reconstruction would create an unretirable crash window.
-    process.destroyDescendantsForcibly();
-    process.destroy();
-    long gracefulDeadline = Math.min(
-        absoluteDeadlineNanos, saturatingAdd(System.nanoTime(), MAX_GRACEFUL_NANOS));
-    if (waitForExit(process, gracefulDeadline)) {
-      return;
+    PreparedRetirement retirement = new PreparedRetirement(process);
+    retirement.captureDescendants(absoluteDeadlineNanos);
+    return retirement;
+  }
+
+  /** One exact local process tree pinned before shutdown and retired within one deadline. */
+  public static final class PreparedRetirement {
+    private final ProcessReference root;
+    private final Map<ProcessIdentity, ProcessReference> processes = new LinkedHashMap<>();
+
+    private PreparedRetirement(ProcessReference root) throws IOException {
+      this.root = root;
+      if (root != null) {
+        remember(root);
+      }
     }
-    if (System.nanoTime() >= absoluteDeadlineNanos) {
-      throw new IOException("Interpreter retirement deadline reached");
+
+    /** Whether the exact root was still live and could be pinned before shutdown. */
+    public boolean hasObservedRoot() {
+      return root != null;
     }
-    process.destroyDescendantsForcibly();
-    process.destroyForcibly();
-    if (!waitForExit(process, absoluteDeadlineNanos)) {
-      throw new IOException("Interpreter process did not stop before deadline");
+
+    /**
+     * Sends graceful and forceful termination inside the caller's single absolute deadline, then
+     * returns only after the root and every captured or newly observed descendant are dead.
+     */
+    public void retire(long absoluteDeadlineNanos) throws IOException {
+      requireRemainingBudget(absoluteDeadlineNanos);
+      if (root == null) {
+        return;
+      }
+      // An exec keeps the admitted PID and birth time while replacing the gated shell with the
+      // interpreter JVM (and may briefly pass through spark-submit). The exact birth identity is
+      // the authority; command-line reconstruction would create an unretirable crash window.
+      captureDescendants(absoluteDeadlineNanos);
+      signal(false, absoluteDeadlineNanos);
+      long gracefulDeadline = Math.min(
+          absoluteDeadlineNanos, saturatingAdd(System.nanoTime(), MAX_GRACEFUL_NANOS));
+      if (waitForTreeExit(gracefulDeadline)) {
+        return;
+      }
+      if (System.nanoTime() >= absoluteDeadlineNanos) {
+        throw new IOException("Interpreter retirement deadline reached");
+      }
+      captureDescendants(absoluteDeadlineNanos);
+      signal(true, absoluteDeadlineNanos);
+      if (!waitForTreeExit(absoluteDeadlineNanos)) {
+        throw new IOException("Interpreter process tree did not stop before deadline");
+      }
+    }
+
+    private void signal(boolean force, long absoluteDeadlineNanos) throws IOException {
+      captureDescendants(absoluteDeadlineNanos);
+      List<ProcessReference> snapshot = new ArrayList<>(processes.values());
+      // Children first prevents a cooperative root from exiting and re-parenting live descendants
+      // before they have been pinned and signalled.
+      for (int index = snapshot.size() - 1; index >= 0; index--) {
+        ProcessReference process = snapshot.get(index);
+        if (process.isAlive()) {
+          if (force) {
+            process.destroyForcibly();
+          } else {
+            process.destroy();
+          }
+          captureDescendants(absoluteDeadlineNanos);
+        }
+      }
+    }
+
+    private boolean waitForTreeExit(long deadlineNanos) throws IOException {
+      while (true) {
+        captureDescendants(deadlineNanos);
+        boolean live = false;
+        for (ProcessReference process : processes.values()) {
+          live |= process.isAlive();
+        }
+        if (!live) {
+          return true;
+        }
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0) {
+          return false;
+        }
+        LockSupport.parkNanos(Math.min(POLL_NANOS, remaining));
+        if (Thread.currentThread().isInterrupted()) {
+          throw new IOException("Interrupted while retiring interpreter process tree");
+        }
+      }
+    }
+
+    private void captureDescendants(long absoluteDeadlineNanos) throws IOException {
+      if (root == null) {
+        return;
+      }
+      int previousSize;
+      do {
+        requireRemainingBudget(absoluteDeadlineNanos);
+        previousSize = processes.size();
+        for (ProcessReference process : new ArrayList<>(processes.values())) {
+          if (process.isAlive()) {
+            for (ProcessReference descendant : process.descendants()) {
+              remember(descendant);
+            }
+          }
+        }
+      } while (processes.size() > previousSize);
+    }
+
+    private void remember(ProcessReference process) throws IOException {
+      Optional<Instant> start = process.startInstant();
+      if (process.processId() < 1) {
+        throw new IOException("Interpreter descendant birth identity is unavailable");
+      }
+      if (start.isEmpty() && !process.isAlive()) {
+        return;
+      }
+      if (start.isEmpty()) {
+        throw new IOException("Interpreter descendant birth identity is unavailable");
+      }
+      processes.putIfAbsent(new ProcessIdentity(process.processId(), start.get()), process);
     }
   }
 
@@ -117,23 +235,15 @@ public final class InterpreterProcessRetirementService {
     }
   }
 
-  private static boolean waitForExit(ProcessReference process, long deadlineNanos) {
-    while (process.isAlive()) {
-      long remaining = deadlineNanos - System.nanoTime();
-      if (remaining <= 0) {
-        return false;
-      }
-      LockSupport.parkNanos(Math.min(POLL_NANOS, remaining));
-      if (Thread.currentThread().isInterrupted()) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   private static long saturatingAdd(long left, long right) {
     long result = left + right;
     return result < left ? Long.MAX_VALUE : result;
+  }
+
+  private static void requireRemainingBudget(long absoluteDeadlineNanos) throws IOException {
+    if (System.nanoTime() >= absoluteDeadlineNanos) {
+      throw new IOException("Interpreter retirement deadline reached");
+    }
   }
 
   private static final class LocalProcessLocator {
@@ -146,11 +256,40 @@ public final class InterpreterProcessRetirementService {
     }
   }
 
+  private static final class ProcessIdentity {
+    private final long processId;
+    private final Instant startInstant;
+
+    private ProcessIdentity(long processId, Instant startInstant) {
+      this.processId = processId;
+      this.startInstant = startInstant;
+    }
+
+    @Override
+    public boolean equals(Object value) {
+      if (!(value instanceof ProcessIdentity)) {
+        return false;
+      }
+      ProcessIdentity other = (ProcessIdentity) value;
+      return processId == other.processId && startInstant.equals(other.startInstant);
+    }
+
+    @Override
+    public int hashCode() {
+      return 31 * Long.hashCode(processId) + startInstant.hashCode();
+    }
+  }
+
   private static final class JvmProcessReference implements ProcessReference {
     private final ProcessHandle handle;
 
     private JvmProcessReference(ProcessHandle handle) {
       this.handle = handle;
+    }
+
+    @Override
+    public long processId() {
+      return handle.pid();
     }
 
     @Override
@@ -174,9 +313,11 @@ public final class InterpreterProcessRetirementService {
     }
 
     @Override
-    public void destroyDescendantsForcibly() {
+    public List<ProcessReference> descendants() {
       try (java.util.stream.Stream<ProcessHandle> descendants = handle.descendants()) {
-        descendants.forEach(ProcessHandle::destroyForcibly);
+        List<ProcessReference> references = new ArrayList<>();
+        descendants.map(JvmProcessReference::new).forEach(references::add);
+        return references;
       }
     }
   }

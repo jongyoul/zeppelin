@@ -39,6 +39,8 @@ final class VersionedRecoveryLedger {
       "^([A-Za-z0-9_-]+)\\.recovery\\.([0-9]{20})\\."
           + "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
           + "\\.(data|commit)$");
+  private static final Pattern ATOMIC_TEMP =
+      Pattern.compile("^(.+\\.(?:data|commit))[0-9]+\\.tmp$");
   private static final String MARKER_VERSION = "recovery-commit-v1";
 
   interface Store {
@@ -79,6 +81,22 @@ final class VersionedRecoveryLedger {
 
   VersionedRecoveryLedger(Store store) {
     this.store = store;
+  }
+
+  static boolean isCommittedEntryName(String name) {
+    return name != null && ENTRY.matcher(name).matches();
+  }
+
+  /** Returns the exact committed destination encoded by FileUtils.createTempFile, if any. */
+  static java.util.Optional<String> atomicTempDestinationName(String name) {
+    if (name == null) {
+      return java.util.Optional.empty();
+    }
+    Matcher matcher = ATOMIC_TEMP.matcher(name);
+    if (!matcher.matches() || !isCommittedEntryName(matcher.group(1))) {
+      return java.util.Optional.empty();
+    }
+    return java.util.Optional.of(matcher.group(1));
   }
 
   synchronized long commit(String settingName, String content) throws IOException {

@@ -176,27 +176,30 @@ val password = "{SOME_CREDENTIAL_ENTITY.password}"
 val username = "{SOME_CREDENTIAL_ENTITY.user}"
 ```
 
-## Interpreter Process Recovery (Experimental)
+## Interpreter Process Restart Retirement (Experimental)
 
-Before 0.8.0, shutting down Zeppelin also meant to shutdown all the running interpreter processes. Usually, an administrator will shutdown the Zeppelin server for maintenance or upgrades, but would not want to shut down the running interpreter processes.
-In such cases, interpreter process recovery is necessary. Starting from 0.8.0, users can enable interpreter process recovery via the setting `zeppelin.recovery.storage.class` as 
-`org.apache.zeppelin.interpreter.recovery.FileSystemRecoveryStorage` or other implementations if available in the future. By default it is `org.apache.zeppelin.interpreter.recovery.NullRecoveryStorage`,
- which means recovery is not enabled. `zeppelin.recovery.dir` is used for specify where to store the recovery metadata. 
-Enabling recovery means shutting down Zeppelin would not terminate interpreter processes, and when Zeppelin is restarted, it would try to reconnect to the existing running interpreter processes. If you want to kill all the interpreter processes after terminating Zeppelin even when recovery is enabled, you can run `bin/stop-interpreter.sh`.
+The authenticated interpreter IPC protocol does not persist callback or command credentials and
+does not reconnect an interpreter process to a new Zeppelin server incarnation. Configure
+`zeppelin.recovery.storage.class` as
+`org.apache.zeppelin.interpreter.recovery.FileSystemRecoveryStorage` (or another implementation)
+to persist non-secret, provider-observed process identities. On server startup Zeppelin uses those
+records to retire every exact surviving local process, container, pod, or application before it
+admits a replacement. `zeppelin.recovery.dir` selects the metadata location. The default
+`org.apache.zeppelin.interpreter.recovery.NullRecoveryStorage` does not provide durable retirement
+reconciliation.
 
-When upgrading a deployment that keeps interpreter processes running, upgrade the Zeppelin
-server before the interpreter shaded JARs, or upgrade both at the same time. An older interpreter
-can reconnect to an upgraded server, which applies the current remote-resource response contract.
-Do not run a newer interpreter shaded JAR against an older server: that order leaves remote
-resource responses on the older server path until the server is upgraded. Restart or reconnect
-the interpreter processes after the server upgrade completes.
- 
-In 0.8.x, Zeppelin server would reconnect to the running interpreter process only when you run paragraph again, but it won't recover the running paragraph. E.g. if you restart zeppelin server when some paragraph is still running,
-then when you restart Zeppelin, although the interpreter process is still running, you won't see the paragraph is running in frontend. In 0.9.x, we fix it by recovering the running paragraphs.
-Here's one screenshot of how one running paragraph of flink interpreter works.
+This is an explicit coordinated-restart and coordinated-upgrade contract. Stop all Zeppelin
+servers and interpreter processes, upgrade the server and interpreter shaded JARs together, then
+start the deployment. Rolling or mixed-version server/interpreter operation is unsupported and
+fails closed before execution; old recovery formats require the old processes to be stopped before
+the upgrade. Do not rely on `bin/stop-interpreter.sh` as a replacement for a clean coordinated
+shutdown: it is an operator cleanup tool that uses the same durable provider records and also
+fails closed when terminal state cannot be proved.
 
-
-<img src="{{BASE_PATH}}/assets/themes/zeppelin/img/docs-img/flink_recovery.gif" width="800px">
+If restart reconciliation cannot verify the original provider authority or cannot prove an exact
+process terminal, Zeppelin preserves the record and blocks a replacement launch. An operator must
+restore access to the original provider and retry reconciliation rather than deleting the record
+while the process may still be live.
 
 ## Choose Interpreters
 
