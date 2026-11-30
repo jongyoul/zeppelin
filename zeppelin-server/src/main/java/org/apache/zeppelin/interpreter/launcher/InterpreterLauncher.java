@@ -115,4 +115,13 @@ public abstract class InterpreterLauncher {
    */
   public abstract InterpreterClient launchDirectly(InterpreterLaunchContext context) throws IOException;
 
+  /**
+   * Reserves an exact provider incarnation without allowing registration or user-code dispatch.
+   * The default preserves source compatibility for external launchers while failing closed.
+   */
+  public InterpreterProcessLaunchReservation reserveLaunch(InterpreterLaunchContext context)
+      throws IOException {
+    throw new IOException("Interpreter launcher does not support reserved secure launch");
+  }
+
 }

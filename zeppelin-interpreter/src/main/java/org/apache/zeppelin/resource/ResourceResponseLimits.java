@@ -30,6 +30,7 @@ import java.util.concurrent.TimeUnit;
 /** Allocation limits shared by the two remote-resource response channels. */
 public final class ResourceResponseLimits {
   public static final int MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
+  public static final int MAX_CALLBACK_MESSAGE_BYTES = 64 * 1024 * 1024;
   public static final int MAX_CONTAINER_ELEMENTS = 50_000;
   public static final int MAX_CONCURRENT_RESPONSES = 4;
   public static final int PERMIT_WAIT_MILLIS = 5_000;

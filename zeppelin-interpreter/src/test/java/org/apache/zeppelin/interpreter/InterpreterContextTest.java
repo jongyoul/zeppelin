@@ -19,6 +19,10 @@ package org.apache.zeppelin.interpreter;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 
@@ -35,6 +39,33 @@ class InterpreterContextTest {
 
     InterpreterContext.remove();
     assertNull(InterpreterContext.get());
+  }
+
+  @Test
+  void sharedInterpreterDoesNotExposeAnotherThreadsContext() throws Exception {
+    CountDownLatch installed = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    Thread victim = new Thread(() -> {
+      InterpreterContext.set(InterpreterContext.builder()
+          .setNoteId("victim-note")
+          .build());
+      installed.countDown();
+      try {
+        release.await(10, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      } finally {
+        InterpreterContext.remove();
+      }
+    });
+    victim.start();
+    assertTrue(installed.await(10, TimeUnit.SECONDS));
+    try {
+      assertTrue(InterpreterContext.getAllContexts().isEmpty());
+    } finally {
+      release.countDown();
+      victim.join(TimeUnit.SECONDS.toMillis(10));
+    }
   }
 
 }

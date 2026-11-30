@@ -34,6 +34,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class InterpreterShellScriptTest {
 
+  private static final String CALLBACK_TOKEN = "c".repeat(43);
+  private static final String COMMAND_TOKEN = "m".repeat(43);
+
+  private static void installCredentialFile(Map<String, String> environment, Path directory)
+      throws Exception {
+    Path credentialFile = directory.resolve("bootstrap-credential");
+    Files.writeString(credentialFile, CALLBACK_TOKEN + "\n" + COMMAND_TOKEN + "\n",
+        StandardCharsets.UTF_8);
+    environment.put("ZEPPELIN_INTERPRETER_CREDENTIAL_FILE", credentialFile.toString());
+    environment.remove("ZEPPELIN_INTERPRETER_EVENT_TOKEN");
+    environment.remove("ZEPPELIN_INTERPRETER_COMMAND_TOKEN");
+  }
+
   @Test
   void doesNotEvaluateDownloaderArguments(
       @TempDir Path temporaryDirectory) throws Exception {
@@ -88,6 +101,7 @@ class InterpreterShellScriptTest {
     environment.put("ZEPPELIN_LOG_DIR", logDirectory.toString());
     environment.put("ZEPPELIN_PID_DIR", pidDirectory.toString());
     environment.put("INTERPRETER_GROUP_ID", "group-id");
+    installCredentialFile(environment, pidDirectory);
     environment.put("CAPTURE_FILE", captureFile.toString());
     environment.put("ZEPPELIN_INTP_CLASSPATH", maliciousClasspath);
     environment.put("ZEPPELIN_INTP_CLASSPATH_OVERRIDES", maliciousClasspathOverrides);
@@ -116,8 +130,9 @@ class InterpreterShellScriptTest {
         .count(), capturedArguments.toString());
     assertTrue(capturedArguments.contains("<-Xmx128m;touch>"), capturedArguments.toString());
   }
+
   @Test
-  void passesImpersonatedCallbackCredentialThroughStdinWithoutLoggingIt(
+  void storesImpersonatedCredentialsInOwnerOnlyFileWithoutLoggingThem(
       @TempDir Path temporaryDirectory) throws Exception {
     Path zeppelinHome = Paths.get("..").toAbsolutePath().normalize();
     Path fakeJavaHome = Files.createDirectories(temporaryDirectory.resolve("java-home/bin"))
@@ -133,7 +148,8 @@ class InterpreterShellScriptTest {
             + "if [[ \"$*\" == *RemoteInterpreterDownloader* ]]; then\n"
             + "  exit 0\n"
             + "fi\n"
-            + "printf '%s\\n' \"${ZEPPELIN_INTERPRETER_EVENT_TOKEN}\" > \"${CAPTURE_FILE}\"\n"
+            + "printf '%s\\n' \"${ZEPPELIN_INTERPRETER_EVENT_TOKEN-}\" > \"${CAPTURE_FILE}\"\n"
+            + "cat \"${ZEPPELIN_INTERPRETER_CREDENTIAL_FILE}\" >> \"${CAPTURE_FILE}\"\n"
             + "printf '%s\\n' \"$*\" >> \"${CAPTURE_FILE}\"\n",
         StandardCharsets.UTF_8);
     fakeJava.toFile().setExecutable(true);
@@ -163,7 +179,7 @@ class InterpreterShellScriptTest {
     environment.put("ZEPPELIN_LOG_DIR", logDirectory.toString());
     environment.put("ZEPPELIN_PID_DIR", pidDirectory.toString());
     environment.put("INTERPRETER_GROUP_ID", "group-id");
-    environment.put("ZEPPELIN_INTERPRETER_EVENT_TOKEN", "secret-callback-token");
+    installCredentialFile(environment, pidDirectory);
     environment.put("CAPTURE_FILE", captureFile.toString());
 
     Process process = processBuilder.start();
@@ -172,9 +188,98 @@ class InterpreterShellScriptTest {
 
     assertEquals(0, process.exitValue(), output);
     String capture = Files.readString(captureFile, StandardCharsets.UTF_8);
-    assertTrue(capture.startsWith("secret-callback-token\n"));
-    assertFalse(capture.substring(capture.indexOf('\n') + 1)
-        .contains("secret-callback-token"));
-    assertFalse(output.contains("secret-callback-token"));
+    assertTrue(capture.startsWith("\n" + CALLBACK_TOKEN + "\n" + COMMAND_TOKEN + "\n"));
+    String command = capture.substring(capture.indexOf(COMMAND_TOKEN + "\n")
+        + COMMAND_TOKEN.length() + 1);
+    assertFalse(command.contains(CALLBACK_TOKEN));
+    assertFalse(command.contains(COMMAND_TOKEN));
+    assertFalse(output.contains(CALLBACK_TOKEN));
+    assertFalse(output.contains(COMMAND_TOKEN));
+  }
+
+  @Test
+  void reservedLaunchUsesPrecreatedFileWithoutCredentialEnvironment(
+      @TempDir Path temporaryDirectory) throws Exception {
+    Path zeppelinHome = Paths.get("..").toAbsolutePath().normalize();
+    Path fakeJavaHome = Files.createDirectories(temporaryDirectory.resolve("java-home/bin"))
+        .getParent();
+    Path captureFile = temporaryDirectory.resolve("java-capture");
+    Path downloaderCapture = temporaryDirectory.resolve("downloader-capture");
+    Path fakeJava = fakeJavaHome.resolve("bin/java");
+    Files.writeString(fakeJava,
+        "#!/bin/bash\n"
+            + "if [[ \"$1\" == \"-version\" ]]; then\n"
+            + "  echo 'openjdk version \"11.0.0\"' >&2\n"
+            + "  exit 0\n"
+            + "fi\n"
+            + "if [[ \"$*\" == *RemoteInterpreterDownloader* ]]; then\n"
+            + "  printf '%s\\n' \"${ZEPPELIN_INTERPRETER_CREDENTIAL_FILE-}\""
+            + " \"${ZEPPELIN_INTERPRETER_EVENT_TOKEN-}\""
+            + " \"${ZEPPELIN_INTERPRETER_COMMAND_TOKEN-}\" > \"${DOWNLOAD_CAPTURE}\"\n"
+            + "  exit 0\n"
+            + "fi\n"
+            + "printf '%s\\n' \"${ZEPPELIN_INTERPRETER_EVENT_TOKEN-}\" > \"${CAPTURE_FILE}\"\n"
+            + "printf '%s\\n' \"${ZEPPELIN_INTERPRETER_COMMAND_TOKEN-}\" >> \"${CAPTURE_FILE}\"\n"
+            + "cat \"${ZEPPELIN_INTERPRETER_CREDENTIAL_FILE}\" >> \"${CAPTURE_FILE}\"\n",
+        StandardCharsets.UTF_8);
+    fakeJava.toFile().setExecutable(true);
+
+    Path confDirectory = Files.createDirectory(temporaryDirectory.resolve("conf"));
+    Path interpreterDirectory = Files.createDirectory(temporaryDirectory.resolve("interpreter"));
+    Path localRepo = Files.createDirectory(temporaryDirectory.resolve("local-repo"));
+    Path logDirectory = Files.createDirectory(temporaryDirectory.resolve("logs"));
+    Path pidDirectory = Files.createDirectory(temporaryDirectory.resolve("run"));
+    Path credentialFile = pidDirectory.resolve("reserved-credential");
+    Files.writeString(credentialFile, CALLBACK_TOKEN + "\n" + COMMAND_TOKEN + "\n",
+        StandardCharsets.UTF_8);
+
+    ProcessBuilder processBuilder = new ProcessBuilder(
+        zeppelinHome.resolve("bin/interpreter.sh").toString(),
+        "-p", "12345", "-r", ":", "-i", "group-id",
+        "-d", interpreterDirectory.toString(), "-l", localRepo.toString(),
+        "-g", "test");
+    processBuilder.redirectErrorStream(true);
+    Map<String, String> environment = processBuilder.environment();
+    environment.put("JAVA_HOME", fakeJavaHome.toString());
+    environment.put("ZEPPELIN_HOME", zeppelinHome.toString());
+    environment.put("ZEPPELIN_CONF_DIR", confDirectory.toString());
+    environment.put("ZEPPELIN_LOG_DIR", logDirectory.toString());
+    environment.put("ZEPPELIN_PID_DIR", pidDirectory.toString());
+    environment.put("INTERPRETER_GROUP_ID", "group-id");
+    environment.put("ZEPPELIN_INTERPRETER_CREDENTIAL_FILE", credentialFile.toString());
+    environment.remove("ZEPPELIN_INTERPRETER_EVENT_TOKEN");
+    environment.remove("ZEPPELIN_INTERPRETER_COMMAND_TOKEN");
+    environment.put("CAPTURE_FILE", captureFile.toString());
+    environment.put("DOWNLOAD_CAPTURE", downloaderCapture.toString());
+
+    Process process = processBuilder.start();
+    assertTrue(process.waitFor(30, TimeUnit.SECONDS));
+    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+
+    assertEquals(0, process.exitValue(), output);
+    assertEquals("\n\n" + CALLBACK_TOKEN + "\n" + COMMAND_TOKEN + "\n",
+        Files.readString(captureFile, StandardCharsets.UTF_8));
+    assertEquals("\n\n\n", Files.readString(downloaderCapture, StandardCharsets.UTF_8));
+    assertFalse(Files.exists(credentialFile));
+    assertFalse(output.contains(CALLBACK_TOKEN));
+    assertFalse(output.contains(COMMAND_TOKEN));
+  }
+
+  @Test
+  void windowsSparkClusterShipsCredentialFileWithoutTokensInArguments() throws Exception {
+    Path script = Paths.get("../bin/interpreter.cmd").toAbsolutePath().normalize();
+    String source = Files.readString(script, StandardCharsets.UTF_8);
+
+    assertTrue(source.contains(
+        "--files \"!ZEPPELIN_LOCAL_CREDENTIAL_FILE!#zeppelin-interpreter-credential\""));
+    assertTrue(source.contains(
+        "set \"ZEPPELIN_INTERPRETER_CREDENTIAL_FILE=zeppelin-interpreter-credential\""));
+    assertFalse(source.contains(
+        "Secure interpreter credential delivery is unavailable for Windows Spark cluster mode"));
+    assertTrue(source.lines()
+        .filter(line -> line.contains("\"%SPARK_SUBMIT%\"")
+            || line.contains("\"%ZEPPELIN_RUNNER%\""))
+        .noneMatch(line -> line.contains("ZEPPELIN_INTERPRETER_EVENT_TOKEN")
+            || line.contains("ZEPPELIN_INTERPRETER_COMMAND_TOKEN")));
   }
 }

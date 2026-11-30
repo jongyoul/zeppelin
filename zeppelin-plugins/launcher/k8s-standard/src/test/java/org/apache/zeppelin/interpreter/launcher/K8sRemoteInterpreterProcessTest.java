@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 import java.io.File;
 import java.io.IOException;
@@ -37,6 +39,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterManagedProcess;
 import org.junit.jupiter.api.Test;
 
@@ -48,7 +52,15 @@ import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
 @EnableKubernetesMockClient(https = false, crud = true)
 class K8sRemoteInterpreterProcessTest {
 
+  private static final String CALLBACK_TOKEN = "c".repeat(43);
+  private static final String COMMAND_TOKEN = "m".repeat(43);
+
   KubernetesClient client;
+
+  private static void addBootstrapCredentials(Map<String, String> envs) {
+    envs.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV, CALLBACK_TOKEN);
+    envs.put(InterpreterRpcSasl.COMMAND_TOKEN_ENV, COMMAND_TOKEN);
+  }
 
   @Test
   void testPredefinedPortNumbers() {
@@ -82,6 +94,32 @@ class K8sRemoteInterpreterProcessTest {
     assertEquals(22321, intp.getSparkDriverPort());
     assertEquals(22322, intp.getSparkBlockManagerPort());
     intp.close();
+  }
+
+  @Test
+  void registrationUsesProviderDnsBeforeProcessBecomesReady() throws Exception {
+    K8sRemoteInterpreterProcess intp = createProcessForLabelTest();
+
+    intp.prepareRegistrationEndpoint("attacker-selected.example", 12321);
+    intp.confirmBootstrapBindingForTesting();
+    intp.processStarted(12321, "attacker-selected.example");
+
+    assertEquals(intp.getPodName() + ".default.svc", intp.getHost());
+    assertEquals(12321, intp.getPort());
+    intp.close();
+  }
+
+  @Test
+  void providerIdentityRejectsSameNamePodReplacement() {
+    K8sRemoteInterpreterProcess intp = spy(createProcessForLabelTest());
+    String original = "k8s:original-uid:default:default";
+    intp.setBootstrapProviderIdentityForTesting(original);
+    doReturn("k8s:replacement-uid:default:default").when(intp).observeProviderIdentity();
+    doReturn(true).when(intp).isAlive();
+    doReturn(true).when(intp).isAuthenticatedCommandEndpointCurrent();
+
+    assertEquals(original, intp.getProviderIdentity());
+    assertFalse(intp.isProviderIdentityCurrent(original));
   }
 
   @Test
@@ -301,6 +339,7 @@ class K8sRemoteInterpreterProcessTest {
     Properties properties = new Properties();
     Map<String, String> envs = new HashMap<>();
     envs.put("SERVICE_DOMAIN", "mydomain");
+    addBootstrapCredentials(envs);
 
     K8sRemoteInterpreterProcess intp = new K8sRemoteInterpreterProcess(
       client,
@@ -419,6 +458,7 @@ class K8sRemoteInterpreterProcessTest {
     Properties properties = new Properties();
     Map<String, String> envs = new HashMap<>();
     envs.put("SERVICE_DOMAIN", "mydomain");
+    addBootstrapCredentials(envs);
     URL url = Thread.currentThread().getContextClassLoader()
         .getResource("k8s-specs/interpreter-spec.yaml");
     File file = new File(url.getPath());
@@ -447,6 +487,16 @@ class K8sRemoteInterpreterProcessTest {
     intp.start("TestUser");
     // then
     assertEquals("Running", intp.getPodPhase());
+    assertTrue(client.secrets().inNamespace(intp.getInterpreterNamespace()).list()
+        .getItems().isEmpty());
+    Pod pod = client.pods().inNamespace(intp.getInterpreterNamespace())
+        .withName(intp.getPodName()).get();
+    assertTrue(pod.getSpec().getContainers().stream()
+        .flatMap(container -> container.getEnv().stream())
+        .noneMatch(env -> RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV.equals(env.getName())
+            || InterpreterRpcSasl.COMMAND_TOKEN_ENV.equals(env.getName())));
+    assertTrue(pod.getSpec().getInitContainers().stream()
+        .anyMatch(container -> "zeppelin-bootstrap-init".equals(container.getName())));
   }
 
   @Test
@@ -455,6 +505,7 @@ class K8sRemoteInterpreterProcessTest {
     Properties properties = new Properties();
     Map<String, String> envs = new HashMap<>();
     envs.put("SERVICE_DOMAIN", "mydomain");
+    addBootstrapCredentials(envs);
     URL url = Thread.currentThread().getContextClassLoader()
         .getResource("k8s-specs/interpreter-spec.yaml");
     File file = new File(url.getPath());
@@ -500,6 +551,7 @@ class K8sRemoteInterpreterProcessTest {
     Properties properties = new Properties();
     Map<String, String> envs = new HashMap<>();
     envs.put("SERVICE_DOMAIN", "mydomain");
+    addBootstrapCredentials(envs);
     URL url = Thread.currentThread().getContextClassLoader()
         .getResource("k8s-specs/interpreter-spec.yaml");
     File file = new File(url.getPath());
@@ -595,7 +647,12 @@ class K8sRemoteInterpreterProcessTest {
       await().pollDelay(Duration.ofMillis(200)).until(() -> secondPhase.equals(
           client.pods().inNamespace(namespace).withName(podName).get().getStatus().getPhase()));
       if (successfulStart) {
-        process.processStarted(12320, "testing");
+        try {
+          process.prepareRegistrationEndpoint("testing", 12320);
+          process.processStarted(12320, "testing");
+        } catch (IOException e) {
+          throw new AssertionError(e);
+        }
       }
     }
   }

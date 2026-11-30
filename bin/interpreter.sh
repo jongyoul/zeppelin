@@ -84,10 +84,13 @@ while getopts "hc:p:r:i:d:l:v:u:g:" o; do
             ;;
         v)
             . "${bin}/common.sh"
-while IFS= read -r variable; do
-    unset "${variable}"
-done < <(compgen -A variable ZEPPELIN_INTERPRETER_EVENT_TOKEN_GROUP_)
-export INTERPRETER_GROUP_ID="${INTP_GROUP_ID}"
+            while IFS= read -r variable; do
+                unset "${variable}"
+            done < <(compgen -A variable ZEPPELIN_INTERPRETER_EVENT_TOKEN_GROUP_)
+            while IFS= read -r variable; do
+                unset "${variable}"
+            done < <(compgen -A variable ZEPPELIN_INTERPRETER_COMMAND_TOKEN_GROUP_)
+            export INTERPRETER_GROUP_ID="${INTP_GROUP_ID}"
             getZeppelinVersion
             ;;
         u)
@@ -105,10 +108,42 @@ if [ -z "${PORT}" ] || [ -z "${INTERPRETER_DIR}" ]; then
     exit 1
 fi
 
+BOOTSTRAP_CALLBACK_TOKEN=""
+BOOTSTRAP_COMMAND_TOKEN=""
+BOOTSTRAP_CREDENTIAL_INPUT="${ZEPPELIN_INTERPRETER_CREDENTIAL_FILE-}"
+if [[ -n "${ZEPPELIN_INTERPRETER_EVENT_TOKEN-}" \
+    || -n "${ZEPPELIN_INTERPRETER_COMMAND_TOKEN-}" \
+    || -z "${BOOTSTRAP_CREDENTIAL_INPUT}" \
+    || ! -f "${BOOTSTRAP_CREDENTIAL_INPUT}" \
+    || -L "${BOOTSTRAP_CREDENTIAL_INPUT}" ]]; then
+  echo "Interpreter bootstrap credential file is unavailable or invalid"
+  exit 1
+fi
+exec 3< "${BOOTSTRAP_CREDENTIAL_INPUT}"
+IFS= read -r BOOTSTRAP_CALLBACK_TOKEN <&3 || true
+IFS= read -r BOOTSTRAP_COMMAND_TOKEN <&3 || true
+exec 3<&-
+if ! rm -f -- "${BOOTSTRAP_CREDENTIAL_INPUT}"; then
+  echo "Unable to consume interpreter bootstrap credential file"
+  exit 1
+fi
+unset ZEPPELIN_INTERPRETER_CREDENTIAL_FILE
+unset ZEPPELIN_INTERPRETER_EVENT_TOKEN ZEPPELIN_INTERPRETER_COMMAND_TOKEN
+if [[ ! "${BOOTSTRAP_CALLBACK_TOKEN}" =~ ^[A-Za-z0-9_-]{43}$ \
+    || ! "${BOOTSTRAP_COMMAND_TOKEN}" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+  echo "Interpreter bootstrap credential file contents are invalid"
+  exit 1
+fi
+
 . "${bin}/common.sh"
 while IFS= read -r variable; do
     unset "${variable}"
 done < <(compgen -A variable ZEPPELIN_INTERPRETER_EVENT_TOKEN_GROUP_)
+while IFS= read -r variable; do
+    unset "${variable}"
+done < <(compgen -A variable ZEPPELIN_INTERPRETER_COMMAND_TOKEN_GROUP_)
+unset ZEPPELIN_INTERPRETER_EVENT_TOKEN ZEPPELIN_INTERPRETER_COMMAND_TOKEN
+unset ZEPPELIN_INTERPRETER_CREDENTIAL_FILE
 export INTERPRETER_GROUP_ID="${INTP_GROUP_ID}"
 
 check_java_version
@@ -252,6 +287,52 @@ fi
 downloadInterpreterLibraries
 addJarInDirForIntp "${LOCAL_INTERPRETER_REPO}"
 
+CREDENTIAL_WORK_DIR=""
+WAIT_FOR_LAUNCH_CLEANUP=false
+function prepareDistributedCredentials() {
+  if [[ -z "${BOOTSTRAP_CALLBACK_TOKEN}" \
+      || -z "${BOOTSTRAP_COMMAND_TOKEN}" ]]; then
+    echo "Interpreter bootstrap credentials are unavailable"
+    exit 1
+  fi
+  local previous_umask
+  previous_umask=$(umask)
+  umask 077
+  CREDENTIAL_WORK_DIR=$(mktemp -d \
+    "${ZEPPELIN_PID_DIR}/zeppelin-interpreter-credentials.XXXXXX")
+  DISTRIBUTED_CREDENTIAL_FILE="${CREDENTIAL_WORK_DIR}/zeppelin-interpreter-credential"
+  printf '%s\n%s\n' "${BOOTSTRAP_CALLBACK_TOKEN}" \
+    "${BOOTSTRAP_COMMAND_TOKEN}" > "${DISTRIBUTED_CREDENTIAL_FILE}"
+  chmod 600 "${DISTRIBUTED_CREDENTIAL_FILE}"
+  BOOTSTRAP_CALLBACK_TOKEN=""
+  BOOTSTRAP_COMMAND_TOKEN=""
+  WAIT_FOR_LAUNCH_CLEANUP=true
+  umask "${previous_umask}"
+  trap 'rm -f "${DISTRIBUTED_CREDENTIAL_FILE}"; rmdir "${CREDENTIAL_WORK_DIR}" 2>/dev/null || true' EXIT
+}
+
+LOCAL_CREDENTIAL_FILE=""
+function prepareLocalCredentials() {
+  if [[ -z "${BOOTSTRAP_CALLBACK_TOKEN}" \
+      || -z "${BOOTSTRAP_COMMAND_TOKEN}" ]]; then
+    echo "Interpreter bootstrap credentials are unavailable"
+    exit 1
+  fi
+  local previous_umask
+  previous_umask=$(umask)
+  umask 077
+  LOCAL_CREDENTIAL_FILE=$(mktemp \
+    "${ZEPPELIN_PID_DIR}/zeppelin-interpreter-credential.XXXXXX")
+  printf '%s\n%s\n' "${BOOTSTRAP_CALLBACK_TOKEN}" \
+    "${BOOTSTRAP_COMMAND_TOKEN}" > "${LOCAL_CREDENTIAL_FILE}"
+  chmod 600 "${LOCAL_CREDENTIAL_FILE}"
+  export ZEPPELIN_INTERPRETER_CREDENTIAL_FILE="${LOCAL_CREDENTIAL_FILE}"
+  BOOTSTRAP_CALLBACK_TOKEN=""
+  BOOTSTRAP_COMMAND_TOKEN=""
+  umask "${previous_umask}"
+  trap 'rm -f "${LOCAL_CREDENTIAL_FILE}"' EXIT
+}
+
 if [[ -n "$ZEPPELIN_IMPERSONATE_USER" ]]; then
   if [[ "${INTERPRETER_ID}" != "spark" || "$ZEPPELIN_IMPERSONATE_SPARK_PROXY_USER" == "false" ]]; then
     IFS=' ' read -r -a JAVA_INTP_OPTS_ARRAY <<< "${JAVA_INTP_OPTS}"
@@ -265,7 +346,7 @@ if [[ -n "$ZEPPELIN_IMPERSONATE_USER" ]]; then
       printf -v REMOTE_ENV_FILE '%q' "${ZEPPELIN_CONF_DIR}/zeppelin-env.sh"
       REMOTE_ENV_COMMAND="source ${REMOTE_ENV_FILE}; "
     fi
-    COMMAND_STRING="${REMOTE_ENV_COMMAND}"'IFS= read -r ZEPPELIN_INTERPRETER_EVENT_TOKEN && export ZEPPELIN_INTERPRETER_EVENT_TOKEN && exec '"${COMMAND_STRING}"
+    COMMAND_STRING="${REMOTE_ENV_COMMAND}"'umask 077 && IFS= read -r ZEPPELIN_INTERPRETER_EVENT_TOKEN && IFS= read -r ZEPPELIN_INTERPRETER_COMMAND_TOKEN && ZEPPELIN_INTERPRETER_CREDENTIAL_FILE=$(mktemp "${TMPDIR:-/tmp}/zeppelin-interpreter-credential.XXXXXX") && printf "%s\n%s\n" "$ZEPPELIN_INTERPRETER_EVENT_TOKEN" "$ZEPPELIN_INTERPRETER_COMMAND_TOKEN" > "$ZEPPELIN_INTERPRETER_CREDENTIAL_FILE" && chmod 600 "$ZEPPELIN_INTERPRETER_CREDENTIAL_FILE" && export ZEPPELIN_INTERPRETER_CREDENTIAL_FILE && unset ZEPPELIN_INTERPRETER_EVENT_TOKEN ZEPPELIN_INTERPRETER_COMMAND_TOKEN && exec '"${COMMAND_STRING}"'; status=$?; rm -f -- "$ZEPPELIN_INTERPRETER_CREDENTIAL_FILE"; exit "$status"'
     INTERPRETER_RUN_COMMAND=("${ZEPPELIN_IMPERSONATE_RUN_CMD[@]}" "${COMMAND_STRING}")
     USE_IMPERSONATION=true
   fi
@@ -277,16 +358,29 @@ elif [[ -n "${SPARK_SUBMIT}" ]]; then
   IFS=' ' read -r -a SPARK_SUBMIT_OPTIONS_ARRAY <<< "${SPARK_SUBMIT_OPTIONS}"
   IFS='|' read -r -a ZEPPELIN_SPARK_CONF_ARRAY <<< "${ZEPPELIN_SPARK_CONF}"
   if [[ "${ZEPPELIN_SPARK_YARN_CLUSTER}" == "true"  ]]; then
-    INTERPRETER_RUN_COMMAND+=("${SPARK_SUBMIT}" "--class" "${ZEPPELIN_SERVER}" "--driver-java-options" "${SPARK_DRIVER_EXTRAJAVAOPTIONS_CONF} ${JAVA_INTP_OPTS}" "${SPARK_SUBMIT_OPTIONS_ARRAY[@]}" "${ZEPPELIN_SPARK_CONF_ARRAY[@]}" "${SPARK_APP_JAR}" "${CALLBACK_HOST}" "${PORT}" "${INTP_GROUP_ID}" "${INTP_PORT}" "${ZEPPELIN_INTERPRETER_EVENT_TOKEN}")
+    prepareDistributedCredentials
+    INTERPRETER_RUN_COMMAND+=("${SPARK_SUBMIT}" "--class" "${ZEPPELIN_SERVER}" "--files" "${DISTRIBUTED_CREDENTIAL_FILE}#zeppelin-interpreter-credential" "--driver-java-options" "${SPARK_DRIVER_EXTRAJAVAOPTIONS_CONF} ${JAVA_INTP_OPTS}" "${SPARK_SUBMIT_OPTIONS_ARRAY[@]}" "${ZEPPELIN_SPARK_CONF_ARRAY[@]}" "${SPARK_APP_JAR}" "${CALLBACK_HOST}" "${PORT}" "${INTP_GROUP_ID}" "${INTP_PORT}")
   elif [[ "${ZEPPELIN_SPARK_CLUSTER}" == "true" ]]; then
-    INTERPRETER_RUN_COMMAND+=("${SPARK_SUBMIT}" "--class" "${ZEPPELIN_SERVER}" "--driver-class-path" "${ZEPPELIN_INTP_CLASSPATH_OVERRIDES}:${ZEPPELIN_INTP_CLASSPATH}" "--driver-java-options" "${SPARK_DRIVER_EXTRAJAVAOPTIONS_CONF} ${JAVA_INTP_OPTS}" "${SPARK_SUBMIT_OPTIONS_ARRAY[@]}" "${ZEPPELIN_SPARK_CONF_ARRAY[@]}" "${SPARK_APP_JAR}" "${CALLBACK_HOST}" "${PORT}" "${INTP_GROUP_ID}" "${INTP_PORT}" "${ZEPPELIN_INTERPRETER_EVENT_TOKEN}")
+    prepareDistributedCredentials
+    INTERPRETER_RUN_COMMAND+=("${SPARK_SUBMIT}" "--class" "${ZEPPELIN_SERVER}" "--files" "${DISTRIBUTED_CREDENTIAL_FILE}#zeppelin-interpreter-credential" "--driver-class-path" "${ZEPPELIN_INTP_CLASSPATH_OVERRIDES}:${ZEPPELIN_INTP_CLASSPATH}" "--driver-java-options" "${SPARK_DRIVER_EXTRAJAVAOPTIONS_CONF} ${JAVA_INTP_OPTS}" "${SPARK_SUBMIT_OPTIONS_ARRAY[@]}" "${ZEPPELIN_SPARK_CONF_ARRAY[@]}" "${SPARK_APP_JAR}" "${CALLBACK_HOST}" "${PORT}" "${INTP_GROUP_ID}" "${INTP_PORT}")
   else
+    prepareLocalCredentials
     INTERPRETER_RUN_COMMAND+=("${SPARK_SUBMIT}" "--class" "${ZEPPELIN_SERVER}" "--driver-class-path" "${ZEPPELIN_INTP_CLASSPATH_OVERRIDES}:${ZEPPELIN_INTP_CLASSPATH}" "--driver-java-options" "${SPARK_DRIVER_EXTRAJAVAOPTIONS_CONF} ${JAVA_INTP_OPTS}" "${SPARK_SUBMIT_OPTIONS_ARRAY[@]}" "${ZEPPELIN_SPARK_CONF_ARRAY[@]}" "${SPARK_APP_JAR}" "${CALLBACK_HOST}" "${PORT}" "${INTP_GROUP_ID}" "${INTP_PORT}")
   fi
 elif [[ -n "${ZEPPELIN_FLINK_APPLICATION_MODE}" ]]; then
   IFS='|' read -r -a ZEPPELIN_FLINK_APPLICATION_MODE_CONF_ARRAY <<< "${ZEPPELIN_FLINK_APPLICATION_MODE_CONF}"
-  INTERPRETER_RUN_COMMAND+=("${FLINK_HOME}/bin/flink" "run-application" "-c" "${ZEPPELIN_SERVER}" "-t" "${ZEPPELIN_FLINK_APPLICATION_MODE}" "${ZEPPELIN_FLINK_APPLICATION_MODE_CONF_ARRAY[@]}" "${FLINK_APP_JAR}" "${CALLBACK_HOST}" "${PORT}" "${INTP_GROUP_ID}" "${INTP_PORT}" "${ZEPPELIN_INTERPRETER_EVENT_TOKEN}")
+  prepareDistributedCredentials
+  if [[ "${ZEPPELIN_FLINK_APPLICATION_MODE}" == yarn-application* ]]; then
+    FLINK_CREDENTIAL_SHIP_OPTION="yarn.ship-files=${DISTRIBUTED_CREDENTIAL_FILE}"
+  elif [[ "${ZEPPELIN_FLINK_APPLICATION_MODE}" == kubernetes-application* ]]; then
+    FLINK_CREDENTIAL_SHIP_OPTION="kubernetes.ship-files=${DISTRIBUTED_CREDENTIAL_FILE}"
+  else
+    echo "Secure interpreter credential delivery is unavailable for ${ZEPPELIN_FLINK_APPLICATION_MODE}"
+    exit 1
+  fi
+  INTERPRETER_RUN_COMMAND+=("${FLINK_HOME}/bin/flink" "run-application" "-c" "${ZEPPELIN_SERVER}" "-t" "${ZEPPELIN_FLINK_APPLICATION_MODE}" "-D" "${FLINK_CREDENTIAL_SHIP_OPTION}" "${ZEPPELIN_FLINK_APPLICATION_MODE_CONF_ARRAY[@]}" "${FLINK_APP_JAR}" "${CALLBACK_HOST}" "${PORT}" "${INTP_GROUP_ID}" "${INTP_PORT}")
 else
+  prepareLocalCredentials
   IFS=' ' read -r -a JAVA_INTP_OPTS_ARRAY <<< "${JAVA_INTP_OPTS}"
   IFS=' ' read -r -a ZEPPELIN_INTP_MEM_ARRAY <<< "${ZEPPELIN_INTP_MEM}"
   INTERPRETER_RUN_COMMAND+=("${ZEPPELIN_RUNNER}" "${JAVA_INTP_OPTS_ARRAY[@]}" "${ZEPPELIN_INTP_MEM_ARRAY[@]}" "-cp" "${ZEPPELIN_INTP_CLASSPATH_OVERRIDES}:${ZEPPELIN_INTP_CLASSPATH}" "${ZEPPELIN_SERVER}" "${CALLBACK_HOST}" "${PORT}" "${INTP_GROUP_ID}" "${INTP_PORT}")
@@ -296,11 +390,17 @@ fi
 # Output that starts with `[INFO]` will be redirected to log4j INFO output. Other outputs from interpreter.sh
 # will be redirected to log4j DEBUG output.
 INTERPRETER_LOG_COMMAND="${INTERPRETER_RUN_COMMAND[*]}"
-if [[ -n "${ZEPPELIN_INTERPRETER_EVENT_TOKEN}" ]]; then
-  INTERPRETER_LOG_COMMAND="${INTERPRETER_LOG_COMMAND//${ZEPPELIN_INTERPRETER_EVENT_TOKEN}/[REDACTED]}"
-fi
 echo "[INFO] Interpreter launch command: ${INTERPRETER_LOG_COMMAND}"
 if [[ "${USE_IMPERSONATION}" == true ]]; then
-  exec "${INTERPRETER_RUN_COMMAND[@]}" <<< "${ZEPPELIN_INTERPRETER_EVENT_TOKEN}"
+  printf '%s\n%s\n' "${BOOTSTRAP_CALLBACK_TOKEN}" \
+    "${BOOTSTRAP_COMMAND_TOKEN}" | "${INTERPRETER_RUN_COMMAND[@]}"
+  status=$?
+  BOOTSTRAP_CALLBACK_TOKEN=""
+  BOOTSTRAP_COMMAND_TOKEN=""
+  exit ${status}
+fi
+if [[ "${WAIT_FOR_LAUNCH_CLEANUP}" == true ]]; then
+  "${INTERPRETER_RUN_COMMAND[@]}"
+  exit $?
 fi
 exec "${INTERPRETER_RUN_COMMAND[@]}"

@@ -66,6 +66,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * This class is used to communicate with ZeppelinServer via thrift.
@@ -75,11 +76,13 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
     AngularObjectRegistryListener, AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterEventClient.class);
   private static final Gson GSON = new Gson();
+  private static final int MAX_CONNECTION_POOL_SIZE = 32;
 
   public static final String CALLBACK_TOKEN_ENV = "ZEPPELIN_INTERPRETER_EVENT_TOKEN";
   public static final String GROUP_TOKEN_ENV_PREFIX = CALLBACK_TOKEN_ENV + "_GROUP_";
   public static final String CALLBACK_TOKEN_PROPERTY = "zeppelin.interpreter.event.token";
   public static final String INTERPRETER_GROUP_PROPERTY = "zeppelin.interpreter.group.id";
+  public static final String EXECUTION_TOKEN_PROPERTY = "zeppelin.interpreter.execution.token";
 
   public static final String SASL_MECHANISM = "DIGEST-MD5";
   public static final String SASL_PROTOCOL = "zeppelin";
@@ -90,7 +93,8 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
 
   private PooledRemoteClient<RemoteInterpreterEventService.Client> remoteClient;
   private PooledRemoteClient<RemoteInterpreterEventService.Client> resourceResponseClient;
-  private String intpGroupId;
+  private final String intpGroupId;
+  private final Supplier<RemoteInterpreterEventClient> executionClientSupplier;
 
   public RemoteInterpreterEventClient(String intpEventHost,
                                       int intpEventPort,
@@ -104,16 +108,44 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
       throw new IllegalArgumentException("Interpreter event callback token must not be empty");
     }
     this.intpGroupId = intpGroupId;
+    this.executionClientSupplier = null;
+    int boundedPoolSize = Math.max(1, Math.min(connectionPoolSize, MAX_CONNECTION_POOL_SIZE));
     String authenticationId = callbackAuthenticationId(intpGroupId, callbackToken);
     this.remoteClient = new PooledRemoteClient<>(
         () -> createClient(
             intpEventHost, intpEventPort, false, authenticationId, callbackToken),
-        connectionPoolSize);
+        boundedPoolSize);
     this.resourceResponseClient = new PooledRemoteClient<>(
         () -> createClient(
             intpEventHost, intpEventPort, true, authenticationId, callbackToken),
-        Math.max(1, Math.min(connectionPoolSize,
+        Math.max(1, Math.min(boundedPoolSize,
             ResourceResponseLimits.MAX_CONCURRENT_RESPONSES)));
+  }
+
+  /**
+   * Creates a non-authoritative facade for code running inside an interpreter. The facade owns no
+   * credential and resolves the authenticated client from the caller's current execution context
+   * for every call. This prevents a context object retained from another concurrent execution from
+   * becoming a transferable callback capability.
+   */
+  RemoteInterpreterEventClient(String intpGroupId,
+                               Supplier<RemoteInterpreterEventClient> executionClientSupplier) {
+    if (intpGroupId == null || intpGroupId.isEmpty() || executionClientSupplier == null) {
+      throw new IllegalArgumentException("Interpreter execution callback facade is incomplete");
+    }
+    this.intpGroupId = intpGroupId;
+    this.executionClientSupplier = executionClientSupplier;
+  }
+
+  private RemoteInterpreterEventClient currentExecutionClient() {
+    if (executionClientSupplier == null) {
+      return this;
+    }
+    RemoteInterpreterEventClient client = executionClientSupplier.get();
+    if (client == null || client == this || client.executionClientSupplier != null) {
+      throw new IllegalStateException("No authenticated callback execution is active");
+    }
+    return client;
   }
 
   private static RemoteInterpreterEventService.Client createClient(
@@ -140,16 +172,14 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
           clientCallbackHandler(authenticationId, callbackToken),
           socket);
       transport.open();
-      if (!boundedResourceResponse) {
-        socket.setSocketTimeout(0);
-      }
     } catch (SaslException | TTransportException e) {
       socket.close();
       throw new IOException(e);
     }
     TProtocol protocol = boundedResourceResponse
         ? ResourceResponseLimits.newBoundedProtocol(transport)
-        : new TBinaryProtocol(transport);
+        : new TBinaryProtocol(transport, ResourceResponseLimits.MAX_CALLBACK_MESSAGE_BYTES,
+            ResourceResponseLimits.MAX_CONTAINER_ELEMENTS, true, true);
     return new RemoteInterpreterEventService.Client(protocol);
   }
 
@@ -165,12 +195,17 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
 
   private <R> R callResourceResponseFunction(
       PooledRemoteClient.RemoteFunction<R, RemoteInterpreterEventService.Client> func) {
+    if (executionClientSupplier != null) {
+      return currentExecutionClient().callResourceResponseFunction(func);
+    }
     return resourceResponseClient.callRemoteFunctionOnce(func);
   }
 
   public static void removeServerCallbackCredentials(Map<String, String> environment) {
     environment.keySet().removeIf(key -> key.startsWith(GROUP_TOKEN_ENV_PREFIX)
-        || key.equals(CALLBACK_TOKEN_ENV));
+        || key.startsWith(InterpreterRpcSasl.GROUP_COMMAND_TOKEN_ENV_PREFIX)
+        || key.equals(CALLBACK_TOKEN_ENV)
+        || key.equals(InterpreterRpcSasl.COMMAND_TOKEN_ENV));
   }
 
   public static String callbackAuthenticationId(String intpGroupId, String callbackToken) {
@@ -207,6 +242,9 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
 
   public <R> R callRemoteFunction(
       PooledRemoteClient.RemoteFunction<R, RemoteInterpreterEventService.Client> func) {
+    if (executionClientSupplier != null) {
+      return currentExecutionClient().callRemoteFunction(func);
+    }
     return remoteClient.callRemoteFunction(func);
   }
 
@@ -508,7 +546,9 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
 
   @Override
   public void close() {
-    remoteClient.close();
-    resourceResponseClient.close();
+    if (executionClientSupplier == null) {
+      remoteClient.close();
+      resourceResponseClient.close();
+    }
   }
 }

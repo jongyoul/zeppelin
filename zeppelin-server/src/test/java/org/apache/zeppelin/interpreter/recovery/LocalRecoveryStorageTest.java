@@ -42,6 +42,10 @@ class LocalRecoveryStorageTest extends AbstractInterpreterTest {
   private File recoveryDir = null;
   private String note1Id;
   private String note2Id;
+  private String paragraph1Id;
+  private String paragraph2Id;
+  private final AuthenticationInfo user1 = new AuthenticationInfo("user1");
+  private final AuthenticationInfo user2 = new AuthenticationInfo("user2");
 
   @Override
   @BeforeEach
@@ -52,8 +56,12 @@ class LocalRecoveryStorageTest extends AbstractInterpreterTest {
     System.setProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_RECOVERY_DIR.getVarName(), recoveryDir.getAbsolutePath());
     super.setUp();
 
-    note1Id = notebook.createNote("/note_1", AuthenticationInfo.ANONYMOUS);
-    note2Id = notebook.createNote("/note_2", AuthenticationInfo.ANONYMOUS);
+    note1Id = notebook.createNote("/note_1", user1);
+    note2Id = notebook.createNote("/note_2", user2);
+    paragraph1Id = notebook.processNote(
+        note1Id, note -> note.addNewParagraph(user1).getId());
+    paragraph2Id = notebook.processNote(
+        note2Id, note -> note.addNewParagraph(user2).getId());
 
   }
 
@@ -73,15 +81,16 @@ class LocalRecoveryStorageTest extends AbstractInterpreterTest {
     Interpreter interpreter1 = interpreterSetting.getDefaultInterpreter("user1", note1Id);
     RemoteInterpreter remoteInterpreter1 = (RemoteInterpreter) interpreter1;
     InterpreterContext context1 = InterpreterContext.builder()
-            .setNoteId("noteId")
-            .setParagraphId("paragraphId")
+            .setNoteId(note1Id)
+            .setParagraphId(paragraph1Id)
+            .setAuthenticationInfo(user1)
             .build();
     remoteInterpreter1.interpret("hello", context1);
 
-    assertEquals(1, interpreterSettingManager.getRecoveryStorage().restore().size());
+    assertEquals(1, recoveryFileCount());
 
     interpreterSetting.close();
-    assertEquals(0, interpreterSettingManager.getRecoveryStorage().restore().size());
+    assertEquals(0, recoveryFileCount());
   }
 
   @Test
@@ -92,26 +101,33 @@ class LocalRecoveryStorageTest extends AbstractInterpreterTest {
     Interpreter interpreter1 = interpreterSetting.getDefaultInterpreter("user1", note1Id);
     RemoteInterpreter remoteInterpreter1 = (RemoteInterpreter) interpreter1;
     InterpreterContext context1 = InterpreterContext.builder()
-            .setNoteId("noteId")
-            .setParagraphId("paragraphId")
+            .setNoteId(note1Id)
+            .setParagraphId(paragraph1Id)
+            .setAuthenticationInfo(user1)
             .build();
     remoteInterpreter1.interpret("hello", context1);
-    assertEquals(1, interpreterSettingManager.getRecoveryStorage().restore().size());
+    assertEquals(1, recoveryFileCount());
 
     Interpreter interpreter2 = interpreterSetting.getDefaultInterpreter("user2", note2Id);
     RemoteInterpreter remoteInterpreter2 = (RemoteInterpreter) interpreter2;
     InterpreterContext context2 = InterpreterContext.builder()
-            .setNoteId("noteId")
-            .setParagraphId("paragraphId")
+            .setNoteId(note2Id)
+            .setParagraphId(paragraph2Id)
+            .setAuthenticationInfo(user2)
             .build();
     remoteInterpreter2.interpret("hello", context2);
 
-    assertEquals(2, interpreterSettingManager.getRecoveryStorage().restore().size());
+    assertEquals(1, recoveryFileCount());
 
     interpreterSettingManager.restart(interpreterSetting.getId(), "user1", note1Id);
-    assertEquals(1, interpreterSettingManager.getRecoveryStorage().restore().size());
+    assertEquals(1, recoveryFileCount());
 
     interpreterSetting.close();
-    assertEquals(0, interpreterSettingManager.getRecoveryStorage().restore().size());
+    assertEquals(0, recoveryFileCount());
+  }
+
+  private int recoveryFileCount() {
+    File[] files = recoveryDir.listFiles(file -> file.getName().endsWith(".recovery"));
+    return files == null ? 0 : files.length;
   }
 }

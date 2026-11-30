@@ -16,147 +16,120 @@
  */
 package org.apache.zeppelin.interpreter;
 
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.doNothing;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.inOrder;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import org.apache.zeppelin.interpreter.remote.AppendOutputRunner;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
+import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
-import java.lang.reflect.Field;
-import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-import org.apache.zeppelin.conf.ZeppelinConfiguration;
-import org.apache.zeppelin.interpreter.remote.AppendOutputRunner;
-import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
-import org.apache.zeppelin.interpreter.thrift.OutputAppendEvent;
-import org.apache.zeppelin.interpreter.thrift.OutputUpdateAllEvent;
-import org.apache.zeppelin.interpreter.thrift.OutputUpdateEvent;
-import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResultMessage;
-import org.junit.jupiter.api.Test;
-import org.mockito.InOrder;
-
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 public class RemoteInterpreterEventServerTest {
-  
+
   @Test
-  void updateOutputCompletesBeforeReturning() throws Exception {
-    RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
-    RemoteInterpreterEventServer server =
-        serverWithRunner(listener, new AppendOutputRunner(listener));
-    try {
-      server.updateOutput(new OutputUpdateEvent("note", "para", 0, "TEXT", "final", "owner"));
-      // A caller may publish terminal status as soon as the RPC returns.
-      verify(listener).onParagraphOutputUpdated(
-          "note", "para", 0, "owner", InterpreterResult.Type.TEXT, "final");
-    } finally {
-      server.stop();
-    }
+  void normalizesBracketedIpv6AndRejectsMalformedEndpointHosts() {
+    assertEquals("2001:db8::1",
+        RemoteInterpreterEventServer.normalizeEndpointHost("[2001:db8::1]"));
+    assertEquals("2001:db8::1",
+        RemoteInterpreterEventServer.normalizeEndpointHost("2001:db8::1"));
+    assertNull(RemoteInterpreterEventServer.normalizeEndpointHost("[]"));
+    assertNull(RemoteInterpreterEventServer.normalizeEndpointHost("[hostname]"));
+    assertNull(RemoteInterpreterEventServer.normalizeEndpointHost("[2001:db8::1"));
+    assertNull(RemoteInterpreterEventServer.normalizeEndpointHost("host\nforged"));
   }
 
   @Test
-  void checkpointDrainsPendingOutputBeforeSaving() throws Exception {
+  void appendAndReplacementShareOneOrderedExecutionQueue() {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
-    RemoteInterpreterEventServer server =
-        serverWithRunner(listener, new AppendOutputRunner(listener));
-    try {
-      server.appendOutput(new OutputAppendEvent("note", "para", 0, "pending", "owner"));
-      server.checkpointOutput("note", "para");
-      InOrder order = inOrder(listener);
-      order.verify(listener).onParagraphOutputAppend("note", "para", 0, "owner", "pending");
-      order.verify(listener).checkpointOutput("note", "para");
-    } finally {
-      server.stop();
-    }
+    AppendOutputRunner runner = new AppendOutputRunner(listener, executionId -> true);
+
+    runner.appendBuffer("execution", "note", "para", 0, "owner", "first");
+    runner.updateBuffer("execution", "note", "para", 0, "owner",
+        InterpreterResult.Type.HTML, "replacement");
+    runner.appendBuffer("execution", "note", "para", 0, "owner", "last");
+    runner.run();
+
+    InOrder order = inOrder(listener);
+    order.verify(listener).onParagraphOutputAppend(
+        "note", "para", 0, "owner", "first");
+    order.verify(listener).onParagraphOutputUpdated(
+        "note", "para", 0, "owner", InterpreterResult.Type.HTML, "replacement");
+    order.verify(listener).onParagraphOutputAppend(
+        "note", "para", 0, "owner", "last");
   }
 
   @Test
-  void updateAllIsAnOrderedClearAndReplacement() throws Exception {
+  void revocationBetweenEnqueueAndDrainDropsTheQueuedCallback() {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
-    AppendOutputRunner runner = new AppendOutputRunner(listener);
-    RemoteInterpreterEventServer server = serverWithRunner(listener, runner);
-    try {
-      runner.appendBuffer("note", "para", 0, null, "old");
-      server.updateAllOutput(new OutputUpdateAllEvent("note", "para", Collections.singletonList(
-          new RemoteInterpreterResultMessage("HTML", "replacement")), null));
-      verify(listener).onParagraphOutputUpdated(
-          "note", "para", 0, null, InterpreterResult.Type.HTML, "replacement");
-      runner.appendBuffer("note", "para", 0, null, "new");
-      runner.run();
-      InOrder order = inOrder(listener);
-      order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "old");
-      order.verify(listener).onParagraphOutputClear("note", "para", null);
-      order.verify(listener).onParagraphOutputUpdated(
-          "note", "para", 0, null, InterpreterResult.Type.HTML, "replacement");
-      order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "new");
-    } finally {
-      server.stop();
-    }
+    AtomicBoolean active = new AtomicBoolean(true);
+    AppendOutputRunner runner = new AppendOutputRunner(
+        listener, executionId -> active.get());
+
+    runner.appendBuffer("execution", "note", "para", 0, "owner", "stale");
+    active.set(false);
+    runner.run();
+
+    verify(listener, never()).onParagraphOutputAppend(
+        "note", "para", 0, "owner", "stale");
   }
 
   @Test
-  void updateAllWaitsForInFlightAppendAndCompletesBeforeReturning() throws Exception {
+  void queueRejectsAnUnboundedSingleExecution() {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
-    AppendOutputRunner runner = new AppendOutputRunner(listener);
-    RemoteInterpreterEventServer server = serverWithRunner(listener, runner);
+    AppendOutputRunner runner = new AppendOutputRunner(listener, executionId -> true);
+    String large = "x".repeat(8 * 1024 * 1024 + 1);
+
+    assertThrows(IllegalStateException.class, () -> runner.appendBuffer(
+        "execution", "note", "para", 0, "owner", large));
+  }
+
+  @Test
+  void concurrentDrainsCannotOvertakeAnInFlightCallback() throws Exception {
+    RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
+    AppendOutputRunner runner = new AppendOutputRunner(listener, executionId -> true);
     CountDownLatch entered = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
-    CountDownLatch updateStarted = new CountDownLatch(1);
     doAnswer(invocation -> {
       entered.countDown();
       assertTrue(release.await(5, TimeUnit.SECONDS));
       return null;
-    }).when(listener).onParagraphOutputAppend("note", "para", 0, null, "old");
+    }).when(listener).onParagraphOutputAppend("note", "para", 0, "owner", "first");
+
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
-      runner.appendBuffer("note", "para", 0, null, "old");
+      runner.appendBuffer("execution", "note", "para", 0, "owner", "first");
       Future<?> first = executor.submit(runner);
       assertTrue(entered.await(5, TimeUnit.SECONDS));
-      Future<?> update = executor.submit(() -> {
-        updateStarted.countDown();
-        server.updateAllOutput(new OutputUpdateAllEvent("note", "para", Collections.singletonList(
-            new RemoteInterpreterResultMessage("HTML", "replacement")), null));
-        verify(listener).onParagraphOutputUpdated(
-          "note", "para", 0, null, InterpreterResult.Type.HTML, "replacement");
-        return null;
-      });
-      assertTrue(updateStarted.await(5, TimeUnit.SECONDS));
-      assertThrows(TimeoutException.class, () -> update.get(100, TimeUnit.MILLISECONDS));
+      runner.appendBuffer("execution", "note", "para", 0, "owner", "second");
+      Future<?> second = executor.submit(runner);
+      assertThrows(TimeoutException.class, () -> second.get(100, TimeUnit.MILLISECONDS));
       release.countDown();
       first.get(5, TimeUnit.SECONDS);
-      update.get(5, TimeUnit.SECONDS);
+      second.get(5, TimeUnit.SECONDS);
+
       InOrder order = inOrder(listener);
-      order.verify(listener).onParagraphOutputAppend("note", "para", 0, null, "old");
-      order.verify(listener).onParagraphOutputClear("note", "para", null);
-      order.verify(listener).onParagraphOutputUpdated(
-          "note", "para", 0, null, InterpreterResult.Type.HTML, "replacement");
+      order.verify(listener).onParagraphOutputAppend(
+          "note", "para", 0, "owner", "first");
+      order.verify(listener).onParagraphOutputAppend(
+          "note", "para", 0, "owner", "second");
     } finally {
       release.countDown();
       executor.shutdownNow();
-      server.stop();
     }
   }
-
-  private RemoteInterpreterEventServer serverWithRunner(
-      RemoteInterpreterProcessListener listener, AppendOutputRunner runner) throws Exception {
-    InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
-    when(manager.getRemoteInterpreterProcessListener()).thenReturn(listener);
-    RemoteInterpreterEventServer server = spy(new RemoteInterpreterEventServer(
-        mock(ZeppelinConfiguration.class), manager));
-    doNothing().when(server).requireActiveCredential();
-    Field field = RemoteInterpreterEventServer.class.getDeclaredField("runner");
-    field.setAccessible(true);
-    field.set(server, runner);
-    return server;
-  }
-
 }

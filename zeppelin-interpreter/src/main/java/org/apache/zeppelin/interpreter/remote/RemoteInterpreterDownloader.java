@@ -20,11 +20,14 @@ package org.apache.zeppelin.interpreter.remote;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
-
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -57,7 +60,14 @@ public class RemoteInterpreterDownloader {
       String interpreter = args[2];
       String localRepoPath = args[3];
       String interpreterGroupId = System.getenv("INTERPRETER_GROUP_ID");
-      String callbackToken = System.getenv(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+      String callbackToken = null;
+      try {
+        callbackToken = loadCallbackCredential(System.getenv());
+      } catch (IOException e) {
+        LOGGER.warn("Skip remote interpreter library synchronization because bootstrap "
+            + "credentials are invalid");
+        return;
+      }
       if (StringUtils.isAnyBlank(interpreterGroupId, callbackToken)) {
         // Externally managed interpreters may be started before Zeppelin can provision their
         // callback credential through init(). They must use a pre-populated local repository.
@@ -77,6 +87,29 @@ public class RemoteInterpreterDownloader {
       // based on sysexits.h, 64 indicated a command line usage error
       System.exit(64);
     }
+  }
+
+  static String loadCallbackCredential(Map<String, String> environment) throws IOException {
+    String token = environment.get(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+    if (StringUtils.isNotBlank(token)) {
+      return token;
+    }
+    String credentialPath = environment.get(InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV);
+    if (StringUtils.isBlank(credentialPath)) {
+      return null;
+    }
+    Path credentialFile = Path.of(credentialPath).toAbsolutePath().normalize();
+    if (!Files.isRegularFile(credentialFile, LinkOption.NOFOLLOW_LINKS)
+        || Files.size(credentialFile) > 256) {
+      throw new IOException("Interpreter credential file is unavailable or invalid");
+    }
+    RemoteInterpreterServer.verifyOwnerOnlyCredentialFile(credentialFile);
+    List<String> lines = Files.readAllLines(credentialFile, StandardCharsets.UTF_8);
+    if (lines.size() != 2 || !lines.get(0).matches("[A-Za-z0-9_-]{43}")
+        || !lines.get(1).matches("[A-Za-z0-9_-]{43}")) {
+      throw new IOException("Interpreter credential file contents are invalid");
+    }
+    return lines.get(0);
   }
 
   private void syncAllLibraries() {

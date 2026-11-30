@@ -19,6 +19,7 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.InterpreterOption;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -40,11 +41,14 @@ class FlinkInterpreterLauncherTest {
         properties, new InterpreterOption(), null, "user", "group-id",
         "setting-id", "flink", "flink", 0, "host");
     context.setIntpEventCallbackToken("callback-token");
+    context.setIntpCommandToken("command-token");
     FlinkInterpreterLauncher launcher = new FlinkInterpreterLauncher(
         ZeppelinConfiguration.load(), null);
 
     Map<String, String> env = launcher.buildEnvFromProperties(context);
     assertEquals("kubernetes-application", env.get("ZEPPELIN_FLINK_APPLICATION_MODE"));
     assertEquals("callback-token", env.get("ZEPPELIN_INTERPRETER_EVENT_TOKEN"));
+    assertEquals("command-token",
+        env.get(InterpreterRpcSasl.COMMAND_TOKEN_ENV));
   }
 }

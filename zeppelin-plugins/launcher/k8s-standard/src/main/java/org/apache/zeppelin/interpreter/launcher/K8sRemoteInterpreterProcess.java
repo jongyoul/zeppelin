@@ -21,8 +21,11 @@ package org.apache.zeppelin.interpreter.launcher;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.StringJoiner;
@@ -32,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterManagedProcess;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterServer;
@@ -44,9 +48,18 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.hubspot.jinjava.Jinjava;
 
+import io.fabric8.kubernetes.api.model.Container;
+import io.fabric8.kubernetes.api.model.ContainerBuilder;
+import io.fabric8.kubernetes.api.model.EnvVarBuilder;
 import io.fabric8.kubernetes.api.model.HasMetadata;
+import io.fabric8.kubernetes.api.model.OwnerReference;
+import io.fabric8.kubernetes.api.model.OwnerReferenceBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodStatus;
+import io.fabric8.kubernetes.api.model.Secret;
+import io.fabric8.kubernetes.api.model.SecretBuilder;
+import io.fabric8.kubernetes.api.model.VolumeBuilder;
+import io.fabric8.kubernetes.api.model.VolumeMountBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.LocalPortForward;
 import io.fabric8.kubernetes.client.Watch;
@@ -81,6 +94,21 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
   private static final String ENV_ZEPPELIN_HOME = "ZEPPELIN_HOME";
   private static final String SPARK_DRIVER_DEFAULTJAVAOPTS = "spark.driver.defaultJavaOptions";
   private static final String SPARK_DRIVER_EXTRAJAVAOPTS = "spark.driver.extraJavaOptions";
+  private static final String BOOTSTRAP_SECRET_SUFFIX = "-bootstrap";
+  private static final String BOOTSTRAP_SECRET_VOLUME = "zeppelin-bootstrap-secret";
+  private static final String BOOTSTRAP_WORK_VOLUME = "zeppelin-bootstrap-work";
+  private static final String BOOTSTRAP_INIT_CONTAINER = "zeppelin-bootstrap-init";
+  private static final String BOOTSTRAP_SOURCE_PATH = "/var/run/zeppelin/bootstrap-source";
+  private static final String BOOTSTRAP_WORK_PATH = "/var/run/zeppelin/bootstrap";
+  private static final String BOOTSTRAP_FILE_NAME = "credential";
+
+  private volatile String callbackToken;
+  private volatile String commandToken;
+  private volatile boolean bootstrapPodConfigured;
+  private volatile boolean bootstrapSecretBound;
+  private volatile String bootstrapPodUid;
+  private volatile String bootstrapProviderIdentity;
+  private volatile long bootstrapBindingDeadlineNanos;
 
   public K8sRemoteInterpreterProcess(
           KubernetesClient client,
@@ -106,7 +134,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
           String.format("%d:%d", K8S_INTERPRETER_SERVICE_PORT, K8S_INTERPRETER_SERVICE_PORT),
           "${ZEPPELIN_HOME}/interpreter/" + interpreterGroupName,
           "/tmp/local-repo",
-          envs,
+          withoutBootstrapCredentials(envs),
           connectTimeout,
           connectionPoolSize,
           interpreterSettingName,
@@ -122,6 +150,16 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     this.sparkImage = sparkImage;
     this.podName = K8sUtils.generateK8sName(interpreterGroupId, true);
     this.timeoutDuringPending = timeoutDuringPending;
+    this.callbackToken = envs.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+    this.commandToken = envs.remove(InterpreterRpcSasl.COMMAND_TOKEN_ENV);
+  }
+
+  private static Map<String, String> withoutBootstrapCredentials(Map<String, String> envs) {
+    Map<String, String> sanitized = new HashMap<>(envs);
+    sanitized.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+    sanitized.remove(InterpreterRpcSasl.COMMAND_TOKEN_ENV);
+    sanitized.remove(InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV);
+    return sanitized;
   }
 
   /**
@@ -153,10 +191,38 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
 
   @Override
   public void start(String userName) throws IOException {
-
     Properties templateProperties = getTemplateBindings(userName);
-    // create new pod
-    apply(specTemplates, false, templateProperties);
+    bootstrapPodConfigured = false;
+    bootstrapSecretBound = false;
+    bootstrapPodUid = null;
+    bootstrapProviderIdentity = null;
+    long nowNanos = System.nanoTime();
+    long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1, getConnectTimeout()));
+    bootstrapBindingDeadlineNanos = nowNanos + timeoutNanos;
+    if (bootstrapBindingDeadlineNanos < nowNanos) {
+      bootstrapBindingDeadlineNanos = Long.MAX_VALUE;
+    }
+    try {
+      // The Pod references a deliberately absent Secret and therefore cannot run its bootstrap
+      // init container until the Secret is created for this exact provider-assigned Pod UID.
+      apply(specTemplates, false, templateProperties);
+      if (!bootstrapPodConfigured) {
+        throw new IOException(
+            "Kubernetes interpreter template did not define the expected interpreter pod");
+      }
+      createBootstrapSecretForPod();
+    } catch (IOException | RuntimeException e) {
+      try {
+        apply(specTemplates, true, templateProperties);
+      } catch (IOException | RuntimeException cleanupFailure) {
+        e.addSuppressed(cleanupFailure);
+      }
+      deleteBootstrapSecret();
+      callbackToken = null;
+      commandToken = null;
+      processStopped("Kubernetes interpreter startup failed: " + e.getMessage());
+      throw e;
+    }
 
     // special handling if we doesn't want timeout the process during lifecycle phase pending
     if (!timeoutDuringPending) {
@@ -218,6 +284,10 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       apply(specTemplates, true, templateProperties);
     } catch (IOException e) {
       LOGGER.info("Error on removing interpreter pod", e);
+    } finally {
+      deleteBootstrapSecret();
+      callbackToken = null;
+      commandToken = null;
     }
     if (portForward && localPortForward != null) {
       LOGGER.info("Stopping Port Forwarding");
@@ -232,12 +302,49 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
   @Override
   public boolean isAlive() {
     final String podPhase = getPodPhase();
-    return "Pending".equalsIgnoreCase(podPhase) || "Running".equalsIgnoreCase(podPhase);
+    boolean alive = "Pending".equalsIgnoreCase(podPhase) || "Running".equalsIgnoreCase(podPhase);
+    if (!alive && started.get()) {
+      processStopped("Interpreter pod exited with phase " + podPhase);
+    }
+    return alive;
   }
 
   @Override
   public boolean isRunning() {
     return "Running".equalsIgnoreCase(getPodPhase()) && started.get();
+  }
+
+  @Override
+  public String getProviderIdentity() {
+    return bootstrapProviderIdentity;
+  }
+
+  @VisibleForTesting
+  String observeProviderIdentity() {
+    try {
+      Pod pod = client.pods().inNamespace(interpreterNamespace).withName(podName).get();
+      return providerIdentity(pod);
+    } catch (Exception e) {
+      LOGGER.warn("Unable to establish interpreter pod identity", e);
+      return null;
+    }
+  }
+
+  @Override
+  public boolean isProviderIdentityCurrent(String expectedIdentity) {
+    return expectedIdentity != null && expectedIdentity.equals(bootstrapProviderIdentity)
+        && expectedIdentity.equals(observeProviderIdentity()) && isAlive()
+        && isAuthenticatedCommandEndpointCurrent();
+  }
+
+  private static String providerIdentity(Pod pod) {
+    if (pod == null || pod.getMetadata() == null || pod.getSpec() == null
+        || StringUtils.isAnyBlank(pod.getMetadata().getUid(), pod.getMetadata().getNamespace(),
+            pod.getSpec().getServiceAccountName())) {
+      return null;
+    }
+    return "k8s:" + pod.getMetadata().getUid() + ":"
+        + pod.getMetadata().getNamespace() + ":" + pod.getSpec().getServiceAccountName();
   }
 
   public String getPodPhase() {
@@ -282,11 +389,18 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       String template = specTemplate.render(path);
       NamespaceListVisitFromServerGetDeleteRecreateWaitApplicable<HasMetadata> k8sObjects =
           client.load(IOUtils.toInputStream(template, StandardCharsets.UTF_8));
-      LOGGER.info("Apply {} with {} K8s Objects", path.getAbsolutePath(), k8sObjects.get().size());
-      String callbackToken = getEnv().get(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
-      LOGGER.debug(StringUtils.isBlank(callbackToken)
-          ? template
-          : template.replace(callbackToken, "[REDACTED]"));
+      List<HasMetadata> objects = k8sObjects.get();
+      if (!delete) {
+        for (HasMetadata object : objects) {
+          if (object instanceof Pod
+              && podName.equals(object.getMetadata().getName())) {
+            configureBootstrap((Pod) object);
+            bootstrapPodConfigured = true;
+          }
+        }
+      }
+      LOGGER.info("Apply {} with {} K8s Objects", path.getAbsolutePath(), objects.size());
+      LOGGER.debug(template);
       if (delete) {
         k8sObjects.inNamespace(interpreterNamespace).delete();
       } else {
@@ -294,6 +408,196 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       }
     } else {
       LOGGER.error("Can't apply {}", path.getAbsolutePath());
+    }
+  }
+
+  private void createBootstrapSecretForPod() throws IOException {
+    if (callbackToken == null || !callbackToken.matches("[A-Za-z0-9_-]{43}")
+        || commandToken == null || !commandToken.matches("[A-Za-z0-9_-]{43}")) {
+      throw new IOException("Kubernetes interpreter bootstrap credentials are unavailable");
+    }
+    Pod pod;
+    try {
+      pod = client.pods().inNamespace(interpreterNamespace).withName(podName).get();
+    } catch (RuntimeException e) {
+      throw new IOException("Unable to observe the Kubernetes interpreter pod identity", e);
+    }
+    if (pod == null || pod.getMetadata() == null
+        || StringUtils.isBlank(pod.getMetadata().getUid())) {
+      throw new IOException(
+          "Kubernetes bootstrap secret cannot be bound to the interpreter pod identity");
+    }
+    String podUid = pod.getMetadata().getUid();
+    String providerIdentity = providerIdentity(pod);
+    if (providerIdentity == null) {
+      throw new IOException(
+          "Kubernetes bootstrap identity lacks namespace or service account");
+    }
+    OwnerReference owner = new OwnerReferenceBuilder()
+        .withApiVersion("v1")
+        .withKind("Pod")
+        .withName(podName)
+        .withUid(podUid)
+        .withController(false)
+        .withBlockOwnerDeletion(false)
+        .build();
+    String content = callbackToken + "\n" + commandToken + "\n";
+    Secret secret = new SecretBuilder()
+        .withNewMetadata()
+          .withName(getBootstrapSecretName())
+          .withNamespace(interpreterNamespace)
+        .endMetadata()
+        .withType("Opaque")
+        .withImmutable(true)
+        .addToData(BOOTSTRAP_FILE_NAME, Base64.getEncoder().encodeToString(
+            content.getBytes(StandardCharsets.UTF_8)))
+        .build();
+    secret.getMetadata().setOwnerReferences(java.util.Collections.singletonList(owner));
+    bootstrapPodUid = podUid;
+    bootstrapProviderIdentity = providerIdentity;
+    try {
+      Secret created = client.secrets().inNamespace(interpreterNamespace)
+          .resource(secret).create();
+      if (created == null || created.getMetadata() == null
+          || created.getMetadata().getOwnerReferences() == null
+          || created.getMetadata().getOwnerReferences().stream()
+              .noneMatch(reference -> podUid.equals(reference.getUid()))) {
+        throw new IOException(
+            "Kubernetes bootstrap secret owner identity was not preserved");
+      }
+      callbackToken = null;
+      commandToken = null;
+      synchronized (started) {
+        bootstrapSecretBound = true;
+        started.notifyAll();
+      }
+    } catch (IOException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      throw new IOException(
+          "Unable to create the pod-bound one-time Kubernetes bootstrap secret", e);
+    }
+  }
+
+  private void configureBootstrap(Pod pod) throws IOException {
+    if (pod.getSpec() == null || pod.getSpec().getContainers() == null) {
+      throw new IOException("Kubernetes interpreter pod has no containers");
+    }
+    Container interpreter = pod.getSpec().getContainers().stream()
+        .filter(container -> interpreterGroupName.equalsIgnoreCase(container.getName()))
+        .findFirst()
+        .orElseThrow(() -> new IOException(
+            "Kubernetes interpreter container is missing from the pod template"));
+    if (interpreter.getEnv() == null) {
+      interpreter.setEnv(new ArrayList<>());
+    }
+    if (interpreter.getEnv().stream().anyMatch(env ->
+        InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV.equals(env.getName())
+            || RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV.equals(env.getName())
+            || InterpreterRpcSasl.COMMAND_TOKEN_ENV.equals(env.getName()))) {
+      throw new IOException("Kubernetes template overrides secure bootstrap credentials");
+    }
+    interpreter.getEnv().add(new EnvVarBuilder()
+        .withName(InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV)
+        .withValue(BOOTSTRAP_WORK_PATH + "/" + BOOTSTRAP_FILE_NAME)
+        .build());
+    if (interpreter.getVolumeMounts() == null) {
+      interpreter.setVolumeMounts(new ArrayList<>());
+    }
+    interpreter.getVolumeMounts().add(new VolumeMountBuilder()
+        .withName(BOOTSTRAP_WORK_VOLUME)
+        .withMountPath(BOOTSTRAP_WORK_PATH)
+        .build());
+
+    if (pod.getSpec().getInitContainers() == null) {
+      pod.getSpec().setInitContainers(new ArrayList<>());
+    }
+    if (pod.getSpec().getInitContainers().stream().anyMatch(container ->
+        BOOTSTRAP_INIT_CONTAINER.equals(container.getName()))) {
+      throw new IOException("Kubernetes template overrides the secure bootstrap init container");
+    }
+    pod.getSpec().getInitContainers().add(new ContainerBuilder()
+        .withName(BOOTSTRAP_INIT_CONTAINER)
+        .withImage(containerImage)
+        .withCommand("sh", "-c")
+        .withArgs("umask 077; cp " + BOOTSTRAP_SOURCE_PATH + "/" + BOOTSTRAP_FILE_NAME
+            + " " + BOOTSTRAP_WORK_PATH + "/" + BOOTSTRAP_FILE_NAME
+            + "; chmod 600 " + BOOTSTRAP_WORK_PATH + "/" + BOOTSTRAP_FILE_NAME)
+        .withVolumeMounts(
+            new VolumeMountBuilder()
+                .withName(BOOTSTRAP_SECRET_VOLUME)
+                .withMountPath(BOOTSTRAP_SOURCE_PATH)
+                .withReadOnly(true)
+                .build(),
+            new VolumeMountBuilder()
+                .withName(BOOTSTRAP_WORK_VOLUME)
+                .withMountPath(BOOTSTRAP_WORK_PATH)
+                .build())
+        .build());
+
+    if (pod.getSpec().getVolumes() == null) {
+      pod.getSpec().setVolumes(new ArrayList<>());
+    }
+    if (pod.getSpec().getVolumes().stream().anyMatch(volume ->
+        BOOTSTRAP_SECRET_VOLUME.equals(volume.getName())
+            || BOOTSTRAP_WORK_VOLUME.equals(volume.getName()))) {
+      throw new IOException("Kubernetes template overrides secure bootstrap volumes");
+    }
+    pod.getSpec().getVolumes().add(new VolumeBuilder()
+        .withName(BOOTSTRAP_SECRET_VOLUME)
+        .withNewSecret()
+          .withSecretName(getBootstrapSecretName())
+          .withDefaultMode(0444)
+        .endSecret()
+        .build());
+    pod.getSpec().getVolumes().add(new VolumeBuilder()
+        .withName(BOOTSTRAP_WORK_VOLUME)
+        .withNewEmptyDir()
+        .endEmptyDir()
+        .build());
+  }
+
+  private String getBootstrapSecretName() {
+    String suffix = BOOTSTRAP_SECRET_SUFFIX + "-" + getIncarnationId();
+    int maximumPodPrefixLength = 253 - suffix.length();
+    return (podName.length() > maximumPodPrefixLength
+        ? podName.substring(0, maximumPodPrefixLength) : podName) + suffix;
+  }
+
+  @VisibleForTesting
+  void confirmBootstrapBindingForTesting() {
+    synchronized (started) {
+      bootstrapBindingDeadlineNanos = Long.MAX_VALUE;
+      bootstrapSecretBound = true;
+      started.notifyAll();
+    }
+  }
+
+  @VisibleForTesting
+  void setBootstrapProviderIdentityForTesting(String providerIdentity) {
+    bootstrapProviderIdentity = providerIdentity;
+  }
+
+  private void deleteBootstrapSecret() {
+    try {
+      Secret secret = client.secrets().inNamespace(interpreterNamespace)
+          .withName(getBootstrapSecretName()).get();
+      if (secret == null) {
+        return;
+      }
+      String expectedUid = bootstrapPodUid;
+      if (StringUtils.isBlank(expectedUid)
+          || secret.getMetadata() == null
+          || secret.getMetadata().getOwnerReferences() == null
+          || secret.getMetadata().getOwnerReferences().stream()
+              .noneMatch(reference -> expectedUid.equals(reference.getUid()))) {
+        LOGGER.error("Refusing to delete a Kubernetes bootstrap secret with an unexpected owner");
+        return;
+      }
+      client.secrets().inNamespace(interpreterNamespace)
+          .withName(getBootstrapSecretName()).delete();
+    } catch (RuntimeException e) {
+      LOGGER.warn("Unable to delete one-time Kubernetes bootstrap secret", e);
     }
   }
 
@@ -507,20 +811,73 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
   }
 
   @Override
-  public void processStarted(int port, String host) {
+  public synchronized void prepareRegistrationEndpoint(String advertisedHost, int advertisedPort)
+      throws IOException {
     if (portForward) {
       LOGGER.info("Starting Port Forwarding");
+      if (localPortForward != null) {
+        throw new IOException("Kubernetes interpreter port forwarding is already active");
+      }
+      int localForwardedPodPort =
+          RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces();
       try {
-        int localForwardedPodPort = RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces();
         localPortForward = client.pods().inNamespace(interpreterNamespace).withName(podName)
             .portForward(K8S_INTERPRETER_SERVICE_PORT, localForwardedPodPort);
-        super.processStarted(localForwardedPodPort, "localhost");
-      } catch (IOException e) {
-        LOGGER.error("Unable to create a PortForward", e);
+        observeRegistrationEndpoint("localhost", localForwardedPodPort);
+      } catch (IOException | RuntimeException e) {
+        abortRegistrationEndpointPreparation();
+        throw new IOException("Unable to create a Kubernetes interpreter port forward", e);
       }
     } else {
-      super.processStarted(port, getInterpreterPodDnsName());
+      observeRegistrationEndpoint(getInterpreterPodDnsName(), advertisedPort);
     }
+  }
+
+  @Override
+  public synchronized void abortRegistrationEndpointPreparation() {
+    super.abortRegistrationEndpointPreparation();
+    if (localPortForward != null) {
+      try {
+        localPortForward.close();
+      } catch (IOException e) {
+        LOGGER.warn("Unable to close an unauthenticated interpreter port forward", e);
+      } finally {
+        localPortForward = null;
+      }
+    }
+  }
+
+  @Override
+  public void processStarted(int port, String host) {
+    String preparedHost = getObservedCommandHost();
+    int preparedPort = getObservedCommandPort();
+    if (preparedHost == null || preparedPort < 1) {
+      throw new IllegalStateException(
+          "Kubernetes interpreter command endpoint was not authenticated");
+    }
+    synchronized (started) {
+      while (!bootstrapSecretBound && !Thread.currentThread().isInterrupted()) {
+        long remainingNanos = bootstrapBindingDeadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0) {
+          throw new IllegalStateException(
+              "Kubernetes bootstrap secret was not bound to the pod identity");
+        }
+        try {
+          TimeUnit.NANOSECONDS.timedWait(started, remainingNanos);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(
+              "Interrupted while binding the Kubernetes bootstrap identity", e);
+        }
+      }
+    }
+    deleteBootstrapSecret();
+    if (client.secrets().inNamespace(interpreterNamespace)
+        .withName(getBootstrapSecretName()).get() != null) {
+      throw new IllegalStateException(
+          "One-time Kubernetes bootstrap secret remained after authenticated registration");
+    }
+    super.processStarted(preparedPort, preparedHost);
     LOGGER.info("Interpreter pod created {}:{}", getHost(), getPort());
     synchronized (started) {
       started.set(true);

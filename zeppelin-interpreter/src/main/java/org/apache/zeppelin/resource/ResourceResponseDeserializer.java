@@ -45,8 +45,11 @@ import java.util.Set;
  * <p>The complete schema is null, strings, primitive wrappers, {@link ColumnDef.TYPE}, primitive
  * arrays, and arrays whose declared leaf component is {@code Object} or one of those concrete
  * value classes (including {@link Resource}, {@link ResourceId}, {@link ColumnDef}, and
- * {@link Row}) and whose elements are in this schema. Interface arrays such as
- * {@code Serializable[]} are not part of the schema. Responses are limited to 8 MiB on the wire,
+ * {@link Row}) and whose elements are in this schema. The explicit format additionally supports
+ * the exact built-in {@link ArrayList} and {@link java.util.LinkedList} classes containing only
+ * schema values; the legacy compatibility reader accepts no collection implementations.
+ * Interface arrays such as {@code Serializable[]} are not part of the schema. Responses are
+ * limited to 8 MiB on the wire,
  * depth 32,
  * 50,000 references, 50,000 reference-array slots and graph edges, 100,000 visited decoded values,
  * 4 MiB of primitive-array payload, 4 MiB of UTF-8 string data, and a 16 MiB estimate for decoded
@@ -141,6 +144,10 @@ public final class ResourceResponseDeserializer {
     }
     if (response.remaining() > MAX_BYTES) {
       throw invalidObject("Remote resource response exceeds the byte limit");
+    }
+
+    if (ResourceResponseCodec.isExplicitFormat(response)) {
+      return ResourceResponseCodec.decode(response);
     }
 
     ByteBuffer source = response.duplicate();

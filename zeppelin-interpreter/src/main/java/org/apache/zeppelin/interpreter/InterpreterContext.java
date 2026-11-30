@@ -32,8 +32,6 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class InterpreterContext {
   private static final ThreadLocal<InterpreterContext> threadIC = new ThreadLocal<>();
-  private static final ConcurrentHashMap<Thread, InterpreterContext> allContexts = new ConcurrentHashMap<>();
-
   public InterpreterOutput out;
 
   public static InterpreterContext get() {
@@ -42,16 +40,24 @@ public class InterpreterContext {
 
   public static void set(InterpreterContext ic) {
     threadIC.set(ic);
-    allContexts.put(Thread.currentThread(), ic);
   }
 
   public static void remove() {
     threadIC.remove();
-    allContexts.remove(Thread.currentThread());
   }
 
+  /**
+   * Returns only the caller's current context. Exposing other execution threads would disclose
+   * their authenticated subject and per-user credentials in a shared interpreter process.
+   */
+  @Deprecated
   public static ConcurrentHashMap<Thread, InterpreterContext> getAllContexts() {
-    return allContexts;
+    ConcurrentHashMap<Thread, InterpreterContext> current = new ConcurrentHashMap<>();
+    InterpreterContext context = threadIC.get();
+    if (context != null) {
+      current.put(Thread.currentThread(), context);
+    }
+    return current;
   }
 
   private String noteId;

@@ -18,7 +18,14 @@
 package org.apache.zeppelin.interpreter.remote;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -26,7 +33,10 @@ import org.apache.commons.exec.CommandLine;
 import org.apache.commons.exec.ExecuteException;
 import org.apache.hadoop.yarn.util.ConverterUtils;
 import org.apache.zeppelin.interpreter.YarnAppMonitor;
+import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchIdentity;
+import org.apache.zeppelin.interpreter.launcher.InterpreterProcessRetirementService;
 import org.apache.zeppelin.interpreter.util.ProcessLauncher;
+import org.apache.zeppelin.util.FileUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,9 +47,16 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   private static final Logger LOGGER = LoggerFactory.getLogger(ExecRemoteInterpreterProcess.class);
 
   private static final Pattern YARN_APP_PATTER = Pattern.compile("Submitted application (\\w+)");
+  private static final long RETIREMENT_RESERVE_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
 
   private final String interpreterRunner;
   private InterpreterProcessLauncher interpreterProcessLauncher;
+  private volatile org.apache.hadoop.yarn.api.records.ApplicationId yarnApplicationId;
+  private Path launchCredentialDirectory;
+  private Path reservedLaunchGate;
+  private long reservedLaunchDeadlineNanos;
+  private long reservedAdmissionDeadlineNanos;
+  private InterpreterProcessLaunchIdentity reservedLaunchIdentity;
 
   public ExecRemoteInterpreterProcess(
       int intpEventServerPort,
@@ -61,7 +78,141 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   @Override
   public void start(String userName) throws IOException {
-    // start server process
+    if (interpreterProcessLauncher != null) {
+      throw new IOException("Interpreter process has already been started");
+    }
+    long deadlineNanos = deadlineAfterMillis(getConnectTimeout());
+    Map<String, String> launchEnvironment = prepareCredentialEnvironment();
+    try {
+      launch(userName, launchEnvironment);
+      interpreterProcessLauncher.waitForReadyUntil(deadlineNanos);
+      validateReadyProcess();
+      detectAndMonitorYarnApplication();
+    } finally {
+      cleanupLaunchFiles();
+    }
+  }
+
+  /**
+   * Starts the actual local interpreter incarnation behind a release gate. Bootstrap credentials
+   * are supplied only through an owner-only file and are never placed in the child environment.
+   */
+  public synchronized InterpreterProcessLaunchIdentity prepareStart(String userName)
+      throws IOException {
+    if (interpreterProcessLauncher != null) {
+      throw new IOException("Interpreter process has already been started");
+    }
+    validateReservedLaunchProvider(userName);
+    reservedLaunchDeadlineNanos = deadlineAfterMillis(getConnectTimeout());
+    long nowNanos = System.nanoTime();
+    long remainingNanos = Math.max(1, reservedLaunchDeadlineNanos - nowNanos);
+    long retirementReserveNanos = Math.min(
+        RETIREMENT_RESERVE_NANOS, Math.max(1, remainingNanos / 4));
+    reservedAdmissionDeadlineNanos = Math.max(
+        nowNanos + 1, reservedLaunchDeadlineNanos - retirementReserveNanos);
+    Map<String, String> reservedEnvironment = prepareCredentialEnvironment();
+    addReservedLaunchGate(reservedEnvironment);
+    try {
+      launch(userName, reservedEnvironment);
+      String locator = interpreterProcessLauncher.waitForProcessIdentity(
+          RemoteInterpreterServer.class.getName(), getInterpreterGroupId(),
+          reservedAdmissionDeadlineNanos);
+      reservedLaunchIdentity = new InterpreterProcessLaunchIdentity(
+          InterpreterProcessLaunchIdentity.LOCAL_PROCESS,
+          getInterpreterGroupId(), getIncarnationId(), locator);
+      return reservedLaunchIdentity;
+    } catch (IOException | RuntimeException e) {
+      try {
+        abortPreparedStart();
+      } catch (IOException abortFailure) {
+        e.addSuppressed(abortFailure);
+      }
+      throw e;
+    }
+  }
+
+  /** Releases a prepared process and waits for authenticated registration within the same budget. */
+  public synchronized void releasePreparedStart() throws IOException {
+    if (reservedLaunchIdentity == null || reservedLaunchGate == null
+        || interpreterProcessLauncher == null) {
+      throw new IOException("Interpreter process launch was not prepared");
+    }
+    if (!isPreparedLaunchIdentityCurrent(reservedLaunchIdentity.getLocator())) {
+      IOException failure = new IOException(
+          "Prepared interpreter process identity changed before release");
+      try {
+        abortPreparedStart();
+      } catch (IOException abortFailure) {
+        failure.addSuppressed(abortFailure);
+      }
+      throw failure;
+    }
+    if (System.nanoTime() >= reservedAdmissionDeadlineNanos) {
+      IOException failure = new IOException(
+          "Interpreter launch deadline reached before durable release");
+      try {
+        abortPreparedStart();
+      } catch (IOException abortFailure) {
+        failure.addSuppressed(abortFailure);
+      }
+      throw failure;
+    }
+    try {
+      FileUtils.atomicWriteToFile("release\n", reservedLaunchGate.toFile(),
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+      interpreterProcessLauncher.waitForReadyUntil(reservedAdmissionDeadlineNanos);
+      validateReadyProcess();
+      detectAndMonitorYarnApplication();
+    } catch (IOException | RuntimeException e) {
+      try {
+        abortPreparedStart();
+      } catch (IOException abortFailure) {
+        e.addSuppressed(abortFailure);
+      }
+      throw e;
+    } finally {
+      cleanupLaunchFiles();
+    }
+  }
+
+  /** Aborts a prepared launch without creating a new timeout budget. */
+  public synchronized void abortPreparedStart() throws IOException {
+    InterpreterProcessLauncher launcher = interpreterProcessLauncher;
+    IOException failure = null;
+    if (reservedLaunchIdentity != null && reservedLaunchDeadlineNanos != 0) {
+      try {
+        new InterpreterProcessRetirementService().retire(
+            reservedLaunchIdentity, reservedLaunchDeadlineNanos);
+      } catch (IOException e) {
+        failure = e;
+      }
+    } else if (launcher != null && (reservedLaunchDeadlineNanos == 0
+        || System.nanoTime() < reservedLaunchDeadlineNanos)) {
+      // Before an exact child identity exists, the retained Process object is the only non-ABA
+      // authority available. Stop it only inside the original launch budget.
+      launcher.stop();
+    }
+    cleanupLaunchFiles();
+    if (failure != null) {
+      throw failure;
+    }
+  }
+
+  public synchronized long getReservedLaunchDeadlineNanos() {
+    return reservedLaunchDeadlineNanos;
+  }
+
+  public synchronized long getReservedAdmissionDeadlineNanos() {
+    return reservedAdmissionDeadlineNanos;
+  }
+
+  public synchronized boolean isPreparedLaunchIdentityCurrent(String expectedIdentity) {
+    return interpreterProcessLauncher != null
+        && interpreterProcessLauncher.isProcessIdentityCurrent(
+            expectedIdentity, RemoteInterpreterServer.class.getName(), getInterpreterGroupId());
+  }
+
+  private void launch(String userName, Map<String, String> launchEnvironment) {
     CommandLine cmdLine = CommandLine.parse(interpreterRunner);
     cmdLine.addArgument("-d", false);
     cmdLine.addArgument(getInterpreterDir(), false);
@@ -82,9 +233,11 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     cmdLine.addArgument("-g", false);
     cmdLine.addArgument(getInterpreterSettingName(), false);
 
-    interpreterProcessLauncher = new InterpreterProcessLauncher(cmdLine, getEnv());
+    interpreterProcessLauncher = new InterpreterProcessLauncher(cmdLine, launchEnvironment);
     interpreterProcessLauncher.launch();
-    interpreterProcessLauncher.waitForReady(getConnectTimeout());
+  }
+
+  private void validateReadyProcess() throws IOException {
     if (interpreterProcessLauncher.isLaunchTimeout()) {
       throw new IOException(
           String.format("Interpreter Process creation is time out in %d seconds", getConnectTimeout() / 1000) + "\n"
@@ -96,16 +249,96 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     if (!interpreterProcessLauncher.isRunning()) {
       throw new IOException("Fail to launch interpreter process:\n" + interpreterProcessLauncher.getErrorMessage());
     }
+  }
 
+  private void detectAndMonitorYarnApplication() {
     if (isHadoopClientAvailable()) {
       String launchOutput = interpreterProcessLauncher.getProcessLaunchOutput();
       Matcher m = YARN_APP_PATTER.matcher(launchOutput);
       if (m.find()) {
-        String appId = m.group(1);
-        LOGGER.info("Detected yarn app: {}, add it to YarnAppMonitor", appId);
-        YarnAppMonitor.get().addYarnApp(ConverterUtils.toApplicationId(appId), this);
+        yarnApplicationId = ConverterUtils.toApplicationId(m.group(1));
+        LOGGER.info("Detected yarn app: {}, add it to YarnAppMonitor", yarnApplicationId);
+        YarnAppMonitor.get().addYarnApp(yarnApplicationId, this);
       }
     }
+  }
+
+  private void validateReservedLaunchProvider(String userName) throws IOException {
+    if (isUserImpersonated() && !"anonymous".equals(userName)) {
+      throw new IOException("Reserved secure launch does not support interpreter impersonation");
+    }
+    if (Boolean.parseBoolean(getEnv().getOrDefault("ZEPPELIN_SPARK_YARN_CLUSTER", "false"))
+        || getEnv().containsKey("ZEPPELIN_FLINK_APPLICATION_MODE")
+        || "yarn".equalsIgnoreCase(getEnv().get("ZEPPELIN_INTERPRETER_LAUNCHER"))) {
+      throw new IOException("Reserved secure launch requires a local interpreter incarnation");
+    }
+    if (System.getProperty("os.name", "").startsWith("Windows")) {
+      throw new IOException("Reserved secure launch is unavailable on Windows");
+    }
+  }
+
+  private Map<String, String> prepareCredentialEnvironment() throws IOException {
+    String callbackToken = getEnv().remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+    String commandToken = getEnv().remove(InterpreterRpcSasl.COMMAND_TOKEN_ENV);
+    Map<String, String> environment = new HashMap<>(getEnv());
+    if (callbackToken == null || !callbackToken.matches("[A-Za-z0-9_-]{43}")
+        || commandToken == null || !commandToken.matches("[A-Za-z0-9_-]{43}")) {
+      throw new IOException("Interpreter bootstrap credentials are unavailable");
+    }
+    Path parent = Paths.get(environment.getOrDefault(
+        "ZEPPELIN_PID_DIR", System.getProperty("java.io.tmpdir")));
+    try {
+      launchCredentialDirectory = FileUtils.createOwnerOnlyTempDirectory(
+          parent, "zeppelin-launch-");
+      Path credentialFile = launchCredentialDirectory.resolve("credential");
+      FileUtils.atomicWriteToFile(callbackToken + "\n" + commandToken + "\n",
+          credentialFile.toFile(),
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+      environment.put(InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV,
+          credentialFile.toString());
+      return environment;
+    } catch (IOException | RuntimeException e) {
+      cleanupLaunchFiles();
+      throw e;
+    }
+  }
+
+  private void addReservedLaunchGate(Map<String, String> environment) {
+    reservedLaunchGate = launchCredentialDirectory.resolve("release");
+    environment.put(InterpreterRpcSasl.LAUNCH_GATE_ENV, reservedLaunchGate.toString());
+    long remainingNanos = Math.max(1, reservedAdmissionDeadlineNanos - System.nanoTime());
+    long remainingMillis = Math.max(1,
+        TimeUnit.NANOSECONDS.toMillis(remainingNanos - 1) + 1);
+    long nowMillis = System.currentTimeMillis();
+    long deadlineEpochMillis = nowMillis + remainingMillis;
+    if (deadlineEpochMillis < nowMillis) {
+      deadlineEpochMillis = Long.MAX_VALUE;
+    }
+    environment.put(InterpreterRpcSasl.LAUNCH_GATE_DEADLINE_ENV,
+        Long.toString(deadlineEpochMillis));
+  }
+
+  private void cleanupLaunchFiles() {
+    Path directory = launchCredentialDirectory;
+    if (directory == null) {
+      return;
+    }
+    try {
+      Files.deleteIfExists(directory.resolve("release"));
+      Files.deleteIfExists(directory.resolve("credential"));
+      Files.deleteIfExists(directory);
+    } catch (IOException e) {
+      LOGGER.warn("Unable to remove reserved interpreter launch files", e);
+    }
+    launchCredentialDirectory = null;
+    reservedLaunchGate = null;
+  }
+
+  private static long deadlineAfterMillis(long timeoutMillis) {
+    long now = System.nanoTime();
+    long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1, timeoutMillis));
+    long deadline = now + timeoutNanos;
+    return deadline < now ? Long.MAX_VALUE : deadline;
   }
 
   private boolean isHadoopClientAvailable() {
@@ -126,18 +359,25 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   @Override
   public void stop() {
-    if (isRunning()) {
-      super.stop();
-      // wait for a clean shutdown
-      this.interpreterProcessLauncher.waitForShutdown(RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500);
-      // kill process
-      this.interpreterProcessLauncher.stop();
-      this.interpreterProcessLauncher = null;
-      LOGGER.info("Remote exec process of interpreter group: {} is terminated", getInterpreterGroupId());
-    } else {
-      // Shutdown connection
-      super.close();
-      LOGGER.warn("Try to stop a not running interpreter process of interpreter group: {}", getInterpreterGroupId());
+    try {
+      if (isRunning()) {
+        super.stop();
+        // wait for a clean shutdown
+        this.interpreterProcessLauncher.waitForShutdown(
+            RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500);
+        // kill process
+        this.interpreterProcessLauncher.stop();
+        this.interpreterProcessLauncher = null;
+        LOGGER.info("Remote exec process of interpreter group: {} is terminated",
+            getInterpreterGroupId());
+      } else {
+        // Shutdown connection
+        super.close();
+        LOGGER.warn("Try to stop a not running interpreter process of interpreter group: {}",
+            getInterpreterGroupId());
+      }
+    } finally {
+      notifyTermination();
     }
   }
 
@@ -154,6 +394,54 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   @Override
   public boolean isRunning() {
     return interpreterProcessLauncher != null && interpreterProcessLauncher.isRunning();
+  }
+
+  @Override
+  public String getProviderIdentity() {
+    org.apache.hadoop.yarn.api.records.ApplicationId appId = detectYarnApplicationId();
+    if (appId != null) {
+      return YarnAppMonitor.get().getApplicationIdentity(appId, this);
+    }
+    return interpreterProcessLauncher == null
+        ? super.getProviderIdentity() : providerIdentityOrAuthenticatedEndpoint();
+  }
+
+  @Override
+  public boolean isProviderIdentityCurrent(String expectedIdentity) {
+    if (expectedIdentity == null) {
+      return false;
+    }
+    org.apache.hadoop.yarn.api.records.ApplicationId appId = detectYarnApplicationId();
+    if (appId != null) {
+      return expectedIdentity.equals(YarnAppMonitor.get().getApplicationIdentity(appId, this))
+          && isAuthenticatedCommandEndpointCurrent();
+    }
+    if (interpreterProcessLauncher != null
+        && interpreterProcessLauncher.isProcessIdentityCurrent(
+            expectedIdentity, RemoteInterpreterServer.class.getName(), getInterpreterGroupId())) {
+      return isAuthenticatedCommandEndpointCurrent();
+    }
+    return super.isProviderIdentityCurrent(expectedIdentity);
+  }
+
+  private String providerIdentityOrAuthenticatedEndpoint() {
+    String localIdentity = interpreterProcessLauncher.getProcessIdentity(
+        RemoteInterpreterServer.class.getName(), getInterpreterGroupId());
+    return localIdentity == null ? super.getProviderIdentity() : localIdentity;
+  }
+
+  private org.apache.hadoop.yarn.api.records.ApplicationId detectYarnApplicationId() {
+    if (yarnApplicationId != null || interpreterProcessLauncher == null
+        || !isHadoopClientAvailable()) {
+      return yarnApplicationId;
+    }
+    Matcher matcher = YARN_APP_PATTER.matcher(
+        interpreterProcessLauncher.getProcessLaunchOutput());
+    if (matcher.find()) {
+      yarnApplicationId = ConverterUtils.toApplicationId(matcher.group(1));
+      YarnAppMonitor.get().addYarnApp(yarnApplicationId, this);
+    }
+    return yarnApplicationId;
   }
 
   @Override
@@ -191,21 +479,23 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
     @Override
     public void waitForReady(int timeout) {
+      waitForReadyUntil(deadlineAfterMillis(timeout));
+    }
+
+    public void waitForReadyUntil(long absoluteDeadlineNanos) {
       synchronized (this) {
-        long startTime = System.currentTimeMillis();
-        long timeoutTime = startTime + timeout;
         // RUNNING means interpreter process notify zeppelin-server (onProcessRunning is called)
         // it is in RUNNING state.
         // TERMINATED means the launcher fail to launch interpreter process.
         while (state != State.RUNNING && state != State.TERMINATED
                 && !Thread.currentThread().isInterrupted()) {
-          long timetoTimeout = timeoutTime - System.currentTimeMillis();
-          if (timetoTimeout <= 0) {
+          long remainingNanos = absoluteDeadlineNanos - System.nanoTime();
+          if (remainingNanos <= 0) {
             LOGGER.warn("Ready timeout reached");
             break;
           }
           try {
-            wait(timetoTimeout);
+            TimeUnit.NANOSECONDS.timedWait(this, remainingNanos);
           } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             LOGGER.warn("waitForReady interrupted", e);
@@ -251,6 +541,10 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
             "Interpreter process exited with status " + exitValue);
       } else {
         transition(State.COMPLETED);
+        if (!isSparkYarnClusterMode() && !isFlinkApplicationMode()) {
+          ExecRemoteInterpreterProcess.this.processStopped(
+              "Interpreter process exited cleanly");
+        }
       }
     }
 
@@ -266,6 +560,8 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     @Override
     public void onProcessFailed(ExecuteException e) {
       super.onProcessFailed(e);
+      ExecRemoteInterpreterProcess.this.processStopped(
+          "Interpreter process failed: " + e.getMessage());
       synchronized (this) {
         notifyAll();
       }

@@ -1,0 +1,99 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.zeppelin.interpreter;
+
+import java.io.IOException;
+import java.util.Properties;
+
+import org.apache.zeppelin.conf.ZeppelinConfiguration;
+import org.apache.zeppelin.interpreter.launcher.InterpreterLaunchCapability;
+import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
+import org.apache.zeppelin.plugin.PluginManager;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+
+class InterpreterReservedLaunchCapabilityTest {
+
+  @Test
+  void rejectsUnsupportedProviderBeforeLauncherOrCredentialSideEffects() {
+    PluginManager pluginManager = mock(PluginManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    InterpreterOption option = new InterpreterOption();
+    option.setUserImpersonate(true);
+    InterpreterSetting setting = setting("test", option, pluginManager, eventServer);
+
+    assertThrows(IOException.class,
+        () -> setting.reserveInterpreterProcess("group", "user", new Properties()));
+
+    verifyNoInteractions(pluginManager, eventServer);
+  }
+
+  @Test
+  void rejectsDistributedModesButKeepsOrdinaryLocalModeEligible() {
+    PluginManager pluginManager = mock(PluginManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    InterpreterSetting spark = setting(
+        "spark", new InterpreterOption(), pluginManager, eventServer);
+    Properties yarn = new Properties();
+    yarn.setProperty("spark.master", "yarn");
+    yarn.setProperty("spark.submit.deployMode", "cluster");
+
+    InterpreterLaunchCapability yarnCapability = spark.getReservedLaunchCapability(yarn);
+    assertFalse(yarnCapability.isSupported());
+
+    Properties local = new Properties();
+    local.setProperty("spark.master", "local[*]");
+    assertTrue(spark.getReservedLaunchCapability(local).isSupported());
+    verifyNoInteractions(pluginManager, eventServer);
+  }
+
+  @Test
+  void rejectsFlinkApplicationModeWithoutLoadingItsPlugin() {
+    PluginManager pluginManager = mock(PluginManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    InterpreterSetting flink = setting(
+        "flink", new InterpreterOption(), pluginManager, eventServer);
+    Properties properties = new Properties();
+    properties.setProperty("flink.execution.mode", "kubernetes-application");
+
+    assertFalse(flink.getReservedLaunchCapability(properties).isSupported());
+    verifyNoInteractions(pluginManager, eventServer);
+  }
+
+  private static InterpreterSetting setting(String group,
+                                            InterpreterOption option,
+                                            PluginManager pluginManager,
+                                            RemoteInterpreterEventServer eventServer) {
+    ZeppelinConfiguration configuration = ZeppelinConfiguration.load();
+    configuration.setRunMode(ZeppelinConfiguration.RUN_MODE.LOCAL);
+    return new InterpreterSetting.Builder()
+        .setId("setting")
+        .setName("setting")
+        .setGroup(group)
+        .setOption(option)
+        .setConf(configuration)
+        .setPluginManager(pluginManager)
+        .setRemoteInterpreterEventServer(eventServer)
+        .setRecoveryStorage(mock(RecoveryStorage.class))
+        .create();
+  }
+}

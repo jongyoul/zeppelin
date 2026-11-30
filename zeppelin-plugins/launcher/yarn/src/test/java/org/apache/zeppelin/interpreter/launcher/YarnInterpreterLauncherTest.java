@@ -19,6 +19,7 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.InterpreterOption;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.junit.jupiter.api.Test;
 
@@ -30,17 +31,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class YarnInterpreterLauncherTest {
 
   @Test
-  void passesCallbackCredentialToYarnLauncherEnvironment() {
+  void passesBootstrapCredentialsToYarnLauncherEnvironment() {
     YarnInterpreterLauncher launcher = new YarnInterpreterLauncher(
         ZeppelinConfiguration.load(), null);
     InterpreterLaunchContext context = new InterpreterLaunchContext(
         new Properties(), new InterpreterOption(), null, "user", "group-id",
         "setting-id", "group", "name", 0, "host");
     context.setIntpEventCallbackToken("callback-token");
+    context.setIntpCommandToken("command-token");
 
     Map<String, String> environment = launcher.buildEnvFromProperties(context);
 
     assertEquals("callback-token",
         environment.get(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV));
+    assertEquals("command-token",
+        environment.get(InterpreterRpcSasl.COMMAND_TOKEN_ENV));
   }
 }

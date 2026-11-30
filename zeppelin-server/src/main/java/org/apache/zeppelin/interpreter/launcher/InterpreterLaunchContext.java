@@ -38,6 +38,7 @@ public class InterpreterLaunchContext {
   private int intpEventServerPort;
   private String intpEventServerHost;
   private String intpEventCallbackToken;
+  private String intpCommandToken;
 
   public InterpreterLaunchContext(Properties properties,
                                   InterpreterOption option,
@@ -107,5 +108,13 @@ public class InterpreterLaunchContext {
 
   public void setIntpEventCallbackToken(String intpEventCallbackToken) {
     this.intpEventCallbackToken = intpEventCallbackToken;
+  }
+
+  public String getIntpCommandToken() {
+    return intpCommandToken;
+  }
+
+  public void setIntpCommandToken(String intpCommandToken) {
+    this.intpCommandToken = intpCommandToken;
   }
 }

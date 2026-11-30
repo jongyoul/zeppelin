@@ -16,9 +16,7 @@
  */
 package org.apache.zeppelin.resource;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.ObjectOutputStream;
 import java.nio.ByteBuffer;
 
 /** Serializer for the remote resource response wire contract. */
@@ -26,12 +24,8 @@ public final class ResourceResponseSerializer {
   private ResourceResponseSerializer() {
   }
 
-  /** Serializes every value, including null, as a complete Java serialization stream. */
+  /** Encodes every supported value, including null, without invoking serialization hooks. */
   public static ByteBuffer serializeResourceResponse(Object value) throws IOException {
-    ByteArrayOutputStream output = new ByteArrayOutputStream();
-    try (ObjectOutputStream objectOutput = new ObjectOutputStream(output)) {
-      objectOutput.writeObject(value);
-    }
-    return ByteBuffer.wrap(output.toByteArray());
+    return ResourceResponseCodec.encode(value);
   }
 }

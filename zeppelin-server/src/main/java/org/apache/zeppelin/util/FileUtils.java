@@ -29,7 +29,15 @@ import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipal;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.Set;
 
 public class FileUtils {
@@ -45,7 +53,7 @@ public class FileUtils {
     Files.createDirectories(destinationDirectory);
     File tempFile = Files.createTempFile(destinationDirectory, file.getName(), null).toFile();
     if (permissions != null && !permissions.isEmpty()) {
-      Files.setPosixFilePermissions(tempFile.toPath(), permissions);
+      setOwnerOnlyPermissions(tempFile.toPath(), permissions);
     }
     try (FileOutputStream out = new FileOutputStream(tempFile)) {
       IOUtils.write(content, out, StandardCharsets.UTF_8);
@@ -63,11 +71,116 @@ public class FileUtils {
       // move never crosses file systems and the atomic move is always supported.
       Files.move(tempFile.toPath(), destinationFilePath,
               StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      if (permissions != null && !permissions.isEmpty()) {
+        setOwnerOnlyPermissions(destinationFilePath, permissions);
+        verifyOwnerOnlyPermissions(destinationFilePath, permissions);
+      }
     } catch (IOException iox) {
       if (!tempFile.delete()) {
         tempFile.deleteOnExit();
       }
       throw iox;
+    }
+  }
+
+  private static void setOwnerOnlyPermissions(Path path, Set<PosixFilePermission> permissions)
+      throws IOException {
+    PosixFileAttributeView posix = Files.getFileAttributeView(path, PosixFileAttributeView.class);
+    if (posix != null) {
+      Files.setPosixFilePermissions(path, permissions);
+      return;
+    }
+    AclFileAttributeView acl = Files.getFileAttributeView(path, AclFileAttributeView.class);
+    if (acl == null) {
+      throw new IOException("File system cannot enforce owner-only permissions: " + path);
+    }
+    UserPrincipal owner = Files.getOwner(path);
+    AclEntry entry = AclEntry.newBuilder()
+        .setType(AclEntryType.ALLOW)
+        .setPrincipal(owner)
+        .setPermissions(EnumSet.of(
+            AclEntryPermission.READ_DATA,
+            AclEntryPermission.WRITE_DATA,
+            AclEntryPermission.APPEND_DATA,
+            AclEntryPermission.READ_ATTRIBUTES,
+            AclEntryPermission.WRITE_ATTRIBUTES,
+            AclEntryPermission.READ_ACL,
+            AclEntryPermission.WRITE_ACL,
+            AclEntryPermission.SYNCHRONIZE))
+        .build();
+    acl.setAcl(Collections.singletonList(entry));
+  }
+
+  public static Path createOwnerOnlyTempDirectory(Path parent, String prefix) throws IOException {
+    Files.createDirectories(parent);
+    Path directory = Files.createTempDirectory(parent, prefix);
+    try {
+      PosixFileAttributeView posix = Files.getFileAttributeView(
+          directory, PosixFileAttributeView.class);
+      if (posix != null) {
+        Set<PosixFilePermission> permissions = EnumSet.of(
+            PosixFilePermission.OWNER_READ,
+            PosixFilePermission.OWNER_WRITE,
+            PosixFilePermission.OWNER_EXECUTE);
+        Files.setPosixFilePermissions(directory, permissions);
+        if (!Files.getPosixFilePermissions(directory).equals(permissions)) {
+          throw new IOException(
+              "Owner-only directory permissions were not preserved: " + directory);
+        }
+        return directory;
+      }
+      AclFileAttributeView acl = Files.getFileAttributeView(directory, AclFileAttributeView.class);
+      if (acl == null) {
+        throw new IOException("File system cannot enforce an owner-only directory: " + directory);
+      }
+      UserPrincipal owner = Files.getOwner(directory);
+      AclEntry entry = AclEntry.newBuilder()
+          .setType(AclEntryType.ALLOW)
+          .setPrincipal(owner)
+          .setPermissions(EnumSet.of(
+              AclEntryPermission.READ_DATA,
+              AclEntryPermission.WRITE_DATA,
+              AclEntryPermission.APPEND_DATA,
+              AclEntryPermission.EXECUTE,
+              AclEntryPermission.DELETE_CHILD,
+              AclEntryPermission.READ_ATTRIBUTES,
+              AclEntryPermission.WRITE_ATTRIBUTES,
+              AclEntryPermission.READ_ACL,
+              AclEntryPermission.WRITE_ACL,
+              AclEntryPermission.DELETE,
+              AclEntryPermission.SYNCHRONIZE))
+          .build();
+      acl.setAcl(Collections.singletonList(entry));
+      if (acl.getAcl().isEmpty()
+          || acl.getAcl().stream().anyMatch(candidate -> !candidate.principal().equals(owner))) {
+        throw new IOException("Owner-only directory ACL was not preserved: " + directory);
+      }
+      return directory;
+    } catch (IOException | RuntimeException e) {
+      try {
+        Files.deleteIfExists(directory);
+      } catch (IOException cleanupFailure) {
+        e.addSuppressed(cleanupFailure);
+      }
+      throw e;
+    }
+  }
+
+  private static void verifyOwnerOnlyPermissions(Path path,
+                                                 Set<PosixFilePermission> permissions)
+      throws IOException {
+    PosixFileAttributeView posix = Files.getFileAttributeView(path, PosixFileAttributeView.class);
+    if (posix != null) {
+      if (!Files.getPosixFilePermissions(path).equals(permissions)) {
+        throw new IOException("Owner-only permissions were not preserved: " + path);
+      }
+      return;
+    }
+    AclFileAttributeView acl = Files.getFileAttributeView(path, AclFileAttributeView.class);
+    UserPrincipal owner = Files.getOwner(path);
+    if (acl == null || acl.getAcl().isEmpty()
+        || acl.getAcl().stream().anyMatch(entry -> !entry.principal().equals(owner))) {
+      throw new IOException("Owner-only ACL was not preserved: " + path);
     }
   }
 

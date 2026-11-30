@@ -57,7 +57,7 @@ import static org.mockito.Mockito.verify;
 
 class AppendOutputRunnerTest {
 
-  private static final int NUM_EVENTS = 10000;
+  private static final int NUM_EVENTS = 400;
   private static final int NUM_CLUBBED_EVENTS = 100;
   private static final ScheduledExecutorService service = Executors.newSingleThreadScheduledExecutor();
   private static ScheduledFuture<?> future = null;
@@ -206,7 +206,7 @@ class AppendOutputRunnerTest {
     Thread.sleep(1000);
 
     /* NUM_CLUBBED_EVENTS is a heuristic number.
-     * It has been observed that for 10,000 continuos event
+     * It has been observed that for a burst of continuous events
      * calls, 30-40 Web-socket calls are made. Keeping
      * the unit-test to a pessimistic 100 web-socket calls.
      */
@@ -218,12 +218,8 @@ class AppendOutputRunnerTest {
   void testWarnLoggerForLargeData() throws InterruptedException {
     RemoteInterpreterProcessListener listener = mock(RemoteInterpreterProcessListener.class);
     AppendOutputRunner runner = new AppendOutputRunner(listener);
-    String data = "data\n";
-    int numEvents = 100000;
-
-    for (int i=0; i<numEvents; i++) {
-      runner.appendBuffer("noteId", "paraId", 0, null, data);
-    }
+    String data = "x".repeat(100_001);
+    runner.appendBuffer("noteId", "paraId", 0, null, data);
 
     TestAppender appender = new TestAppender();
     Logger logger = Logger.getRootLogger();
@@ -232,12 +228,27 @@ class AppendOutputRunnerTest {
     runner.run();
     try {
       String expected = "Processing size for buffered append-output is high: "
-          + (data.length() * numEvents) + " characters.";
+          + data.length() + " characters.";
       assertTrue(appender.getLog().stream().anyMatch(event ->
           Level.WARN.equals(event.getLevel()) && expected.equals(event.getMessage())));
     } finally {
       logger.removeAppender(appender);
     }
+  }
+
+  @Test
+  void oneExecutionCannotExhaustTheGlobalOutputQueue() {
+    AppendOutputRunner runner =
+        new AppendOutputRunner(mock(RemoteInterpreterProcessListener.class));
+    for (int index = 0; index < AppendOutputRunner.MAX_QUEUED_EVENTS_PER_EXECUTION; index++) {
+      runner.appendBuffer("execution-a", "note", "paragraph", 0, "owner", "x");
+    }
+
+    assertThrows(IllegalStateException.class,
+        () -> runner.appendBuffer(
+            "execution-a", "note", "paragraph", 0, "owner", "overflow"));
+    runner.appendBuffer("execution-b", "note", "paragraph", 0, "owner", "allowed");
+    runner.run();
   }
 
   @Test

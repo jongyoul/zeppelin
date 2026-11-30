@@ -47,6 +47,8 @@ import org.apache.hadoop.yarn.exceptions.YarnException;
 import org.apache.hadoop.yarn.util.ConverterUtils;
 import org.apache.hadoop.yarn.util.Records;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,8 +60,10 @@ import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Files;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -82,6 +86,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private final InterpreterLaunchContext launchContext;
   private final Properties properties;
   private final Map<String, String> envs;
+  private String callbackToken;
+  private String commandToken;
   private AtomicBoolean isYarnAppRunning = new AtomicBoolean(false);
   private String errorMessage;
 
@@ -91,11 +97,14 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private FileSystem localFs;
   private YarnClient yarnClient;
   private ApplicationId appId;
+  private volatile String providerIdentity;
   private Path stagingDir;
 
   // App files are world-wide readable and owner writable -> rw-r--r--
   private static final FsPermission APP_FILE_PERMISSION =
           FsPermission.createImmutable(Short.parseShort("644", 8));
+  private static final FsPermission CREDENTIAL_FILE_PERMISSION =
+          FsPermission.createImmutable(Short.parseShort("600", 8));
 
   public YarnRemoteInterpreterProcess(
           InterpreterLaunchContext launchContext,
@@ -111,7 +120,9 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     this.zConf = zConf;
     this.launchContext = launchContext;
     this.properties = properties;
-    this.envs = envs;
+    this.envs = new HashMap<>(envs);
+    this.callbackToken = this.envs.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+    this.commandToken = this.envs.remove(InterpreterRpcSasl.COMMAND_TOKEN_ENV);
     this.hadoopConf = new YarnConfiguration();
     // Add core-site.xml and yarn-site.xml. This is for integration test where using MiniHadoopCluster.
     if (properties.containsKey("HADOOP_CONF_DIR") &&
@@ -172,6 +183,10 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
 
   @Override
   public void start(String userName) throws IOException {
+    if (callbackToken == null || !callbackToken.matches("[A-Za-z0-9_-]{43}")
+        || commandToken == null || !commandToken.matches("[A-Za-z0-9_-]{43}")) {
+      throw new IOException("Yarn interpreter bootstrap credentials are unavailable");
+    }
     try {
       LOGGER.info("Submitting zeppelin-interpreter app to yarn");
       final YarnClientApplication yarnApplication = yarnClient.createApplication();
@@ -206,9 +221,24 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
                 + ", applicationId=" + appId
                 + ", diagnostics=" + appReport.getDiagnostics());
       }
+      providerIdentity = providerIdentity(appReport);
+      if (providerIdentity == null) {
+        throw new IOException(
+            "YARN interpreter application has no stable attempt identity");
+      }
       isYarnAppRunning.set(true);
     } catch (Exception e) {
       LOGGER.error("Fail to launch yarn interpreter process", e);
+      if (appId != null) {
+        try {
+          yarnClient.killApplication(appId);
+        } catch (Exception cleanupFailure) {
+          e.addSuppressed(cleanupFailure);
+        }
+      }
+      callbackToken = null;
+      commandToken = null;
+      notifyTermination();
       throw new IOException(e);
     } finally {
       if (stagingDir != null) {
@@ -313,6 +343,27 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       }
     }
 
+    java.nio.file.Path localCredentialDirectory =
+        org.apache.zeppelin.util.FileUtils.createOwnerOnlyTempDirectory(
+            java.nio.file.Path.of(System.getProperty("java.io.tmpdir")),
+            "zeppelin-yarn-credential-");
+    java.nio.file.Path localCredential = localCredentialDirectory.resolve("credential");
+    try {
+      org.apache.zeppelin.util.FileUtils.atomicWriteToFile(
+          callbackToken + "\n" + commandToken + "\n", localCredential.toFile(),
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+      srcPath = localFs.makeQualified(new Path(localCredential.toUri()));
+      destPath = copyFileToRemote(
+          stagingDir, srcPath, (short) 1, CREDENTIAL_FILE_PERMISSION);
+      addResource(fs, destPath, localResources, LocalResourceType.FILE,
+          "zeppelin-interpreter-credential", LocalResourceVisibility.PRIVATE);
+      callbackToken = null;
+      commandToken = null;
+    } finally {
+      Files.deleteIfExists(localCredential);
+      Files.deleteIfExists(localCredentialDirectory);
+    }
+
     amContainer.setLocalResources(localResources);
 
     // Setup the command to run the AM
@@ -358,6 +409,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     int memory = Integer.parseInt(
             properties.getProperty("zeppelin.interpreter.yarn.resource.memory", "1024"));
     this.envs.put("ZEPPELIN_INTP_MEM", "-Xmx" + memory + "m");
+    this.envs.put(InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV,
+        ApplicationConstants.Environment.PWD.$() + "/zeppelin-interpreter-credential");
     amContainer.setEnvironment(this.envs);
 
     return amContainer;
@@ -573,6 +626,14 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
           Path destDir,
           Path srcPath,
           Short replication) throws IOException {
+    return copyFileToRemote(destDir, srcPath, replication, APP_FILE_PERMISSION);
+  }
+
+  private Path copyFileToRemote(
+          Path destDir,
+          Path srcPath,
+          Short replication,
+          FsPermission permission) throws IOException {
     FileSystem destFs = destDir.getFileSystem(hadoopConf);
     FileSystem srcFs = srcPath.getFileSystem(hadoopConf);
 
@@ -580,7 +641,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     LOGGER.info("Uploading resource {} to {}", srcPath, destPath);
     FileUtil.copy(srcFs, srcPath, destFs, destPath, false, hadoopConf);
     destFs.setReplication(destPath, replication);
-    destFs.setPermission(destPath, APP_FILE_PERMISSION);
+    destFs.setPermission(destPath, permission);
 
     return destPath;
   }
@@ -591,12 +652,23 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
           Map<String, LocalResource> localResources,
           LocalResourceType resourceType,
           String link) throws IOException {
+    addResource(fs, destPath, localResources, resourceType, link,
+        LocalResourceVisibility.PUBLIC);
+  }
+
+  private void addResource(
+          FileSystem fs,
+          Path destPath,
+          Map<String, LocalResource> localResources,
+          LocalResourceType resourceType,
+          String link,
+          LocalResourceVisibility visibility) throws IOException {
 
     LOGGER.info("Add resource: {}, type: {}, link: {}", destPath, resourceType, link);
     FileStatus destStatus = fs.getFileStatus(destPath);
     LocalResource amJarRsrc = Records.newRecord(LocalResource.class);
     amJarRsrc.setType(resourceType);
-    amJarRsrc.setVisibility(LocalResourceVisibility.PUBLIC);
+    amJarRsrc.setVisibility(visibility);
     amJarRsrc.setResource(ConverterUtils.getYarnUrlFromPath(destPath));
     amJarRsrc.setTimestamp(destStatus.getModificationTime());
     amJarRsrc.setSize(destStatus.getLen());
@@ -605,23 +677,29 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
 
   @Override
   public void stop() {
-    if (isRunning()) {
-      LOGGER.info("Kill interpreter process");
-      try {
-        callRemoteFunction(client -> {
-          client.shutdown();
-          return null;
-        });
-      } catch (Exception e) {
-        LOGGER.warn("ignore the exception when shutting down", e);
+    try {
+      if (isRunning()) {
+        LOGGER.info("Kill interpreter process");
+        try {
+          callRemoteFunction(client -> {
+            client.shutdown();
+            return null;
+          });
+        } catch (Exception e) {
+          LOGGER.warn("ignore the exception when shutting down", e);
+        }
+
+        // Shutdown connection
+        super.close();
       }
 
-      // Shutdown connection
-      super.close();
+      yarnClient.stop();
+      LOGGER.info("Remote process terminated");
+    } finally {
+      callbackToken = null;
+      commandToken = null;
+      notifyTermination();
     }
-
-    yarnClient.stop();
-    LOGGER.info("Remote process terminated");
   }
 
   @Override
@@ -636,12 +714,57 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
 
   @Override
   public boolean isAlive() {
-    //TODO(ZEPPELIN-5876): Implement it more accurately
     return isRunning();
   }
 
   @Override
   public boolean isRunning() {
-    return isYarnAppRunning.get();
+    if (!isYarnAppRunning.get() || appId == null) {
+      return false;
+    }
+    try {
+      YarnApplicationState state = getApplicationReport(appId).getYarnApplicationState();
+      boolean running = state == YarnApplicationState.ACCEPTED
+          || state == YarnApplicationState.RUNNING;
+      if (!running) {
+        isYarnAppRunning.set(false);
+        notifyTermination();
+      }
+      return running;
+    } catch (Exception e) {
+      LOGGER.warn("Unable to verify Yarn interpreter application state", e);
+      return false;
+    }
+  }
+
+  @Override
+  public String getProviderIdentity() {
+    return providerIdentity;
+  }
+
+  private String observeProviderIdentity() {
+    if (appId == null) {
+      return null;
+    }
+    try {
+      return providerIdentity(getApplicationReport(appId));
+    } catch (Exception e) {
+      LOGGER.warn("Unable to establish Yarn interpreter application identity", e);
+      return null;
+    }
+  }
+
+  private static String providerIdentity(ApplicationReport report) {
+    return report == null || report.getApplicationId() == null
+        || report.getCurrentApplicationAttemptId() == null
+        ? null : "yarn:" + report.getApplicationId() + ":"
+            + report.getCurrentApplicationAttemptId();
+  }
+
+  @Override
+  public boolean isProviderIdentityCurrent(String expectedIdentity) {
+    return expectedIdentity != null && expectedIdentity.equals(providerIdentity)
+        && expectedIdentity.equals(observeProviderIdentity()) && isRunning()
+        && isAuthenticatedCommandEndpointCurrent();
   }
 }

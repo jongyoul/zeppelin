@@ -21,8 +21,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -36,6 +41,24 @@ class FileUtilsTest {
 
   private static final int WRITERS = 16;
   private static final int WRITES_PER_WRITER = 300;
+
+  @Test
+  void createsOwnerOnlyLaunchDirectory(@TempDir Path tempDir) throws Exception {
+    Path directory = FileUtils.createOwnerOnlyTempDirectory(tempDir, "launch-");
+    try {
+      PosixFileAttributeView posix = Files.getFileAttributeView(
+          directory, PosixFileAttributeView.class);
+      if (posix != null) {
+        Set<PosixFilePermission> expected = EnumSet.of(
+            PosixFilePermission.OWNER_READ,
+            PosixFilePermission.OWNER_WRITE,
+            PosixFilePermission.OWNER_EXECUTE);
+        assertEquals(expected, Files.getPosixFilePermissions(directory));
+      }
+    } finally {
+      Files.deleteIfExists(directory);
+    }
+  }
 
   /**
    * Several threads write the same file, the way the interpreter settings are written when

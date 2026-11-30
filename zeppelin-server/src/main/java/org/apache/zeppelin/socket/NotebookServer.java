@@ -16,6 +16,7 @@
  */
 package org.apache.zeppelin.socket;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.reflect.TypeToken;
@@ -37,10 +38,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -73,6 +76,7 @@ import org.apache.zeppelin.eventbus.NoteRemovedEvent;
 import org.apache.zeppelin.interpreter.InterpreterGroup;
 import org.apache.zeppelin.interpreter.InterpreterResult;
 import org.apache.zeppelin.interpreter.InterpreterSetting;
+import org.apache.zeppelin.interpreter.RemoteInterpreterEventServer;
 import org.apache.zeppelin.interpreter.remote.RemoteAngularObjectRegistry;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
 import org.apache.zeppelin.interpreter.thrift.InterpreterCompletion;
@@ -155,7 +159,9 @@ public class NotebookServer implements AngularObjectRegistryListener,
   private static final Set<OP> MSG_ID_CORRELATED_READS = Collections.unmodifiableSet(
       new HashSet<>(Arrays.asList(OP.GET_NOTE, OP.RELOAD_NOTE, OP.NOTE_REVISION)));
 
-  private final ExecutorService executorService = Executors.newFixedThreadPool(10);
+  private ExecutorService executorService = new ThreadPoolExecutor(
+      10, 10, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(256),
+      new ThreadPoolExecutor.CallerRunsPolicy());
 
   // Package-private (not private) so NotebookServerHeartbeatTest can observe scheduler
   // lifecycle without exposing it as part of the public API.
@@ -202,6 +208,16 @@ public class NotebookServer implements AngularObjectRegistryListener,
     if (subscriptions != null && !subscriptions.isDisposed()) {
       subscriptions.dispose();
     }
+    executorService.shutdownNow();
+  }
+
+  @VisibleForTesting
+  public void setAsyncExecutorForTesting(ExecutorService executorService) {
+    if (executorService == null) {
+      throw new IllegalArgumentException("Executor service is required");
+    }
+    this.executorService.shutdownNow();
+    this.executorService = executorService;
   }
 
   @Inject
@@ -1860,12 +1876,15 @@ public class NotebookServer implements AngularObjectRegistryListener,
         .put("data", output);
     try {
       getNotebook().processNote(noteId, note -> {
-        if (note == null) {
-          LOGGER.warn("Note {} not found", noteId);
-        } else if (!note.isPersonalizedMode()) {
+        RemoteInterpreterEventServer.ExecutionAuthorization execution =
+            requireCallbackAuthorization();
+        Paragraph paragraph = requireCallbackParagraph(
+            execution, note, paragraphId);
+        String authenticatedOwner = execution.getSubject().getUser();
+        if (!note.isPersonalizedMode()) {
           connectionManager.broadcast(noteId, msg);
-        } else if (executionOwner != null) {
-          connectionManager.multicastToUser(executionOwner, msg);
+        } else if (authenticatedOwner != null && paragraph != null) {
+          connectionManager.multicastToUser(authenticatedOwner, msg);
         } else {
           LOGGER.debug("Dropping ownerless personalized output for note {} paragraph {}",
               noteId, paragraphId);
@@ -1898,27 +1917,24 @@ public class NotebookServer implements AngularObjectRegistryListener,
     try {
       getNotebook().processNote(noteId,
         note -> {
-          if (note == null) {
-            LOGGER.warn("Note {} not found", noteId);
-            return null;
-          }
+          RemoteInterpreterEventServer.ExecutionAuthorization execution =
+              requireCallbackAuthorization();
+          Paragraph paragraph = requireCallbackParagraph(
+              execution, note, paragraphId);
+          String authenticatedOwner = execution.getSubject().getUser();
           if (note.isPersonalizedMode()) {
-            if (executionOwner == null) {
+            if (authenticatedOwner == null) {
               LOGGER.debug("Dropping ownerless personalized output for note {} paragraph {}",
                   noteId, paragraphId);
               return null;
             }
             // The shared outputBuffer is both what checkpointOutput saves and what new users'
             // copies are cloned from, so one user's output goes to that user's own copy.
-            Paragraph userParagraph =
-                note.getParagraph(paragraphId).getUserParagraphMap().get(executionOwner);
-            if (userParagraph != null) {
-              userParagraph.updateOutputBuffer(index, type, output);
-            }
-            connectionManager.multicastToUser(executionOwner, msg);
+            paragraph.updateOutputBuffer(index, type, output);
+            connectionManager.multicastToUser(authenticatedOwner, msg);
             return null;
           }
-          note.getParagraph(paragraphId).updateOutputBuffer(index, type, output);
+          paragraph.updateOutputBuffer(index, type, output);
           connectionManager.broadcast(noteId, msg);
           return null;
         });
@@ -1939,29 +1955,24 @@ public class NotebookServer implements AngularObjectRegistryListener,
     try {
       getNotebook().processNote(noteId,
         note -> {
-          if (note == null) {
-            // It is possible the note is removed, but the job is still running
-            LOGGER.warn("Note {} doesn't existed, it maybe deleted.", noteId);
-            return null;
-          }
+          RemoteInterpreterEventServer.ExecutionAuthorization execution =
+              requireCallbackAuthorization();
+          Paragraph paragraph = requireCallbackParagraph(
+              execution, note, paragraphId);
+          String authenticatedOwner = execution.getSubject().getUser();
           if (note.isPersonalizedMode()) {
-            if (executionOwner == null) {
+            if (authenticatedOwner == null) {
               LOGGER.debug("Dropping ownerless personalized clear for note {} paragraph {}",
                   noteId, paragraphId);
               return null;
             }
             // Clearing the shared paragraph would discard output the other users still own.
-            if (note.getParagraph(paragraphId).getUserParagraphMap()
-                .containsKey(executionOwner)) {
-              Paragraph userParagraph =
-                  note.clearPersonalizedParagraphOutput(paragraphId, executionOwner);
-              connectionManager.multicastToUser(executionOwner, new Message(OP.PARAGRAPH)
-                  .withMsgId(MSG_ID_NOT_DEFINED).put("paragraph", userParagraph));
-            }
+            note.clearParagraphOutputFields(paragraph);
+            connectionManager.multicastToUser(authenticatedOwner, new Message(OP.PARAGRAPH)
+                .withMsgId(MSG_ID_NOT_DEFINED).put("paragraph", paragraph));
             return null;
           }
-          note.clearParagraphOutput(paragraphId);
-          Paragraph paragraph = note.getParagraph(paragraphId);
+          note.clearParagraphOutputFields(paragraph);
           broadcastParagraph(note, paragraph, MSG_ID_NOT_DEFINED);
           return null;
         });
@@ -1971,59 +1982,149 @@ public class NotebookServer implements AngularObjectRegistryListener,
     }
   }
 
+  private static RemoteInterpreterEventServer.ExecutionAuthorization
+      requireCallbackAuthorization() throws IOException {
+    RemoteInterpreterEventServer.ExecutionAuthorization execution =
+        RemoteInterpreterEventServer.currentExecutionAuthorization();
+    if (execution == null || !execution.isValid()) {
+      throw new IOException("Interpreter callback authorization is unavailable");
+    }
+    return execution;
+  }
+
+  private static Paragraph requireCallbackParagraph(
+      RemoteInterpreterEventServer.ExecutionAuthorization execution,
+      Note note,
+      String paragraphId) throws IOException {
+    if (note == null || paragraphId == null) {
+      throw new IOException("Interpreter callback target is unavailable");
+    }
+    Paragraph base = note.getParagraph(paragraphId);
+    AuthenticationInfo subject = execution.getSubject();
+    Paragraph paragraph = note.isPersonalizedMode() && base != null
+        ? base.getUserParagraphMap().get(subject.getUser()) : base;
+    if (paragraph == null || !execution.matchesSource(note, paragraph)) {
+      throw new IOException("Interpreter callback target was closed or replaced");
+    }
+    return paragraph;
+  }
+
   @Override
   public void runParagraphs(String noteId,
                             List<Integer> paragraphIndices,
                             List<String> paragraphIds,
                             String curParagraphId) throws IOException {
-    getNotebook().processNote(noteId,
-      note -> {
-        final List<String> toBeRunParagraphIds = new ArrayList<>();
-        if (note == null) {
-          throw new IOException("Not existed noteId: " + noteId);
+    RemoteInterpreterEventServer.ExecutionAuthorization execution =
+        RemoteInterpreterEventServer.currentExecutionAuthorization();
+    if (execution == null || paragraphIds == null || paragraphIndices == null) {
+      throw new IOException("Interpreter callback authorization is unavailable");
+    }
+    RemoteInterpreterEventServer.QueuedExecutionAuthorization queuedAuthorization =
+        execution.reserveQueuedAction();
+    AuthenticationInfo subject = queuedAuthorization.getSubject();
+    Set<String> entities = new HashSet<>(subject.getUsersAndRoles());
+    try {
+      getNotebook().processNote(noteId, note -> {
+        Paragraph sourceBase = note == null ? null : note.getParagraph(curParagraphId);
+        Paragraph source = note != null && note.isPersonalizedMode() && sourceBase != null
+            ? sourceBase.getUserParagraphMap().get(subject.getUser()) : sourceBase;
+        if (source == null || !execution.matchesSource(note, source)
+            || !authorizationService.hasRunPermission(entities, noteId)) {
+          throw new IOException("Interpreter callback authorization is no longer valid");
         }
         if (!paragraphIds.isEmpty() && !paragraphIndices.isEmpty()) {
           throw new IOException("Can not specify paragraphIds and paragraphIndices together");
         }
-        if (paragraphIds != null && !paragraphIds.isEmpty()) {
+        List<String> targets = new ArrayList<>();
+        if (!paragraphIds.isEmpty()) {
           for (String paragraphId : paragraphIds) {
-            if (note.getParagraph(paragraphId) == null) {
+            Paragraph paragraph = note.getParagraph(paragraphId);
+            if (paragraph == null) {
               throw new IOException("Not existed paragraphId: " + paragraphId);
             }
             if (!paragraphId.equals(curParagraphId)) {
-              toBeRunParagraphIds.add(paragraphId);
+              targets.add(paragraphId);
             }
           }
         }
-        if (paragraphIndices != null && !paragraphIndices.isEmpty()) {
-          for (int paragraphIndex : paragraphIndices) {
-            if (note.getParagraph(paragraphIndex) == null) {
+        if (!paragraphIndices.isEmpty()) {
+          for (Integer paragraphIndex : paragraphIndices) {
+            Paragraph paragraph = note.getParagraph(paragraphIndex);
+            if (paragraph == null) {
               throw new IOException("Not existed paragraphIndex: " + paragraphIndex);
             }
-            if (!note.getParagraph(paragraphIndex).getId().equals(curParagraphId)) {
-              toBeRunParagraphIds.add(note.getParagraph(paragraphIndex).getId());
+            if (!paragraph.getId().equals(curParagraphId)) {
+              targets.add(paragraph.getId());
             }
           }
         }
-        // run the whole note except the current paragraph
         if (paragraphIds.isEmpty() && paragraphIndices.isEmpty()) {
           for (Paragraph paragraph : note.getParagraphs()) {
             if (!paragraph.getId().equals(curParagraphId)) {
-              toBeRunParagraphIds.add(paragraph.getId());
+              targets.add(paragraph.getId());
             }
           }
         }
-        Runnable runThread = new Runnable() {
-          @Override
-          public void run() {
-            for (String paragraphId : toBeRunParagraphIds) {
-              note.run(paragraphId, true);
+        executorService.submit(() -> {
+          try (RemoteInterpreterEventServer.QueuedExecutionAuthorization ignored =
+                   queuedAuthorization) {
+            for (String targetId : targets) {
+              try {
+                Paragraph target;
+                synchronized (authorizationService) {
+                  if (!queuedAuthorization.isValid()
+                      || !authorizationService.hasRunPermission(entities, noteId)) {
+                    throw new IOException("Interpreter callback authorization is no longer valid");
+                  }
+                  target = getNotebook().processNote(noteId, currentNote -> {
+                    Paragraph currentSourceBase = currentNote == null
+                        ? null : currentNote.getParagraph(curParagraphId);
+                    Paragraph currentSource = currentNote != null
+                        && currentNote.isPersonalizedMode() && currentSourceBase != null
+                        ? currentSourceBase.getUserParagraphMap().get(subject.getUser())
+                        : currentSourceBase;
+                    if (!queuedAuthorization.matchesSource(currentNote, currentSource)) {
+                      throw new IOException("Source execution was closed or replaced");
+                    }
+                    Paragraph currentTarget = currentNote.getParagraph(targetId);
+                    if (currentTarget == null) {
+                      throw new IOException("Target paragraph no longer exists");
+                    }
+                    String executionUser = subject.getUser();
+                    if (currentNote.isPersonalizedMode()) {
+                      currentTarget = currentTarget.getUserParagraph(executionUser);
+                    }
+                    currentTarget.setAuthenticationInfo(
+                        AuthenticationInfo.fromJson(subject.toJson()));
+                    if (!currentNote.run(targetId, null, false, executionUser)) {
+                      throw new IOException("Target paragraph could not be scheduled");
+                    }
+                    return currentTarget;
+                  });
+                }
+                while (!target.isTerminated()) {
+                  if (!queuedAuthorization.isValid()) {
+                    target.abort();
+                    throw new IOException("Source execution authorization was revoked");
+                  }
+                  Thread.sleep(100);
+                }
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+              } catch (IOException e) {
+                LOGGER.warn("Stop interpreter-requested paragraph chain for note {}", noteId, e);
+                break;
+              }
             }
           }
-        };
-        executorService.submit(runThread);
+        });
         return null;
       });
+    } catch (IOException | RuntimeException e) {
+      queuedAuthorization.close();
+      throw e;
+    }
   }
 
   @Override
@@ -2177,8 +2278,11 @@ public class NotebookServer implements AngularObjectRegistryListener,
     try {
       getNotebook().processNote(noteId,
         note -> {
-          note.getParagraph(paragraphId).checkpointOutput();
-          getNotebook().saveNote(note, AuthenticationInfo.ANONYMOUS);
+          RemoteInterpreterEventServer.ExecutionAuthorization execution =
+              requireCallbackAuthorization();
+          Paragraph paragraph = requireCallbackParagraph(execution, note, paragraphId);
+          paragraph.checkpointOutput();
+          getNotebook().saveNote(note, execution.getSubject());
           return null;
         });
     } catch (IOException e) {
@@ -2342,26 +2446,27 @@ public class NotebookServer implements AngularObjectRegistryListener,
     try {
       getNotebook().processNote(noteId,
         note -> {
-          if (note != null) {
-            Paragraph paragraph = note.getParagraph(paragraphId);
-            if (paragraph != null) {
-              InterpreterSetting setting = getNotebook().getInterpreterSettingManager()
-                  .get(interpreterSettingId);
-              String label = metaInfos.get("label");
-              String tooltip = metaInfos.get("tooltip");
-              List<String> keysToRemove = Arrays.asList("noteId", "paraId", "label", "tooltip");
-              for (String removeKey : keysToRemove) {
-                metaInfos.remove(removeKey);
-              }
-              paragraph
-                .updateRuntimeInfos(label, tooltip, metaInfos, setting.getGroup(), setting.getId());
-              getNotebook().saveNote(note, AuthenticationInfo.ANONYMOUS);
-              connectionManager.broadcast(
-                  note.getId(),
-                  new Message(OP.PARAS_INFO).put("id", paragraphId).put("infos",
-                      paragraph.getRuntimeInfos()));
-            }
+          RemoteInterpreterEventServer.ExecutionAuthorization execution =
+              requireCallbackAuthorization();
+          Paragraph paragraph = requireCallbackParagraph(execution, note, paragraphId);
+          InterpreterSetting setting = getNotebook().getInterpreterSettingManager()
+              .get(interpreterSettingId);
+          if (setting == null) {
+            throw new IOException("Interpreter setting is unavailable");
           }
+          String label = metaInfos.get("label");
+          String tooltip = metaInfos.get("tooltip");
+          List<String> keysToRemove = Arrays.asList("noteId", "paraId", "label", "tooltip");
+          for (String removeKey : keysToRemove) {
+            metaInfos.remove(removeKey);
+          }
+          paragraph.updateRuntimeInfos(
+              label, tooltip, metaInfos, setting.getGroup(), setting.getId());
+          getNotebook().saveNote(note, execution.getSubject());
+          connectionManager.broadcast(
+              note.getId(),
+              new Message(OP.PARAS_INFO).put("id", paragraphId).put("infos",
+                  paragraph.getRuntimeInfos()));
           return null;
         });
     } catch (IOException e) {
@@ -2372,20 +2477,16 @@ public class NotebookServer implements AngularObjectRegistryListener,
   @Override
   public List<ParagraphInfo> getParagraphList(String user, String noteId)
       throws IOException, TException, ServiceException{
-      // Check READER permission
-      Set<String> userAndRoles = new HashSet<>();
-      userAndRoles.add(user);
-      boolean isAllowed = authorizationService.isReader(noteId, userAndRoles);
-      Set<String> allowed = authorizationService.getReaders(noteId);
-      if (!isAllowed) {
-        String errorMsg = "Insufficient privileges to READER note. " +
-            "Allowed users or roles: " + allowed;
-        throw new ServiceException(errorMsg);
+      RemoteInterpreterEventServer.ExecutionAuthorization execution =
+          requireCallbackAuthorization();
+      Set<String> userAndRoles = new HashSet<>(execution.getSubject().getUsersAndRoles());
+      if (!authorizationService.isReader(noteId, userAndRoles)) {
+        throw new ServiceException("Paragraph list is unavailable");
       }
       return getNotebook().processNote(noteId,
         note -> {
-          if (null == note) {
-            throw new IOException("Not found this note : " + noteId);
+          if (note == null || !execution.matchesNote(note)) {
+            throw new IOException("Paragraph list is unavailable");
           }
           // Convert Paragraph to ParagraphInfo
           List<ParagraphInfo> paragraphInfos = new ArrayList<>();

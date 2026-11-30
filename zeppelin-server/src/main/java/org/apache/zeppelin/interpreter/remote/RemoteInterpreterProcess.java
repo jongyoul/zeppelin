@@ -19,8 +19,8 @@ package org.apache.zeppelin.interpreter.remote;
 import com.google.gson.Gson;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.protocol.TProtocol;
+import org.apache.thrift.transport.TTransport;
 import org.apache.thrift.transport.TSocket;
-import org.apache.thrift.transport.TTransportException;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterService.Client;
@@ -29,10 +29,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.Base64;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Abstract class for interpreter process
@@ -40,6 +44,7 @@ import java.util.Map;
 public abstract class RemoteInterpreterProcess implements InterpreterClient, AutoCloseable {
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterProcess.class);
   private static final Gson GSON = new Gson();
+  private static final int MAX_CONNECTION_POOL_SIZE = 32;
 
   private int connectTimeout;
   protected String intpEventServerHost;
@@ -48,6 +53,12 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   private PooledRemoteClient<Client> resourceResponseClient;
   private final long startTimeMs;
   private final String startTime;
+  private volatile String commandToken;
+  private volatile long commandDeadlineNanos;
+  private String incarnationId = UUID.randomUUID().toString();
+  private String restoredProviderIdentity;
+  private String observedCommandHost;
+  private int observedCommandPort = -1;
   private Runnable terminationListener = () -> { };
   private boolean terminated;
 
@@ -60,29 +71,184 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     this.intpEventServerPort = intpEventServerPort;
     this.startTimeMs = System.currentTimeMillis();
     this.startTime = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date(startTimeMs));
-    this.remoteClient = new PooledRemoteClient<>(() -> createClient(false), connectionPoolSize);
+    int boundedPoolSize = Math.max(1, Math.min(connectionPoolSize, MAX_CONNECTION_POOL_SIZE));
+    this.remoteClient = new PooledRemoteClient<>(() -> createClient(false), boundedPoolSize);
     this.resourceResponseClient = new PooledRemoteClient<>(
         () -> createClient(true),
-        Math.max(1, Math.min(connectionPoolSize,
+        Math.max(1, Math.min(boundedPoolSize,
             ResourceResponseLimits.MAX_CONCURRENT_RESPONSES)));
   }
 
   private Client createClient(boolean boundedResourceResponse) throws IOException {
+    String token = commandToken;
+    if (token == null || token.isEmpty()) {
+      throw new IOException("Interpreter command credential is unavailable");
+    }
     TSocket transport = new TSocket(getHost(), getPort());
+    int commandTimeout = connectTimeout;
+    long deadline = commandDeadlineNanos;
+    if (deadline != 0) {
+      long remainingNanos = deadline - System.nanoTime();
+      if (remainingNanos <= 0) {
+        throw new IOException("Interpreter command deadline reached");
+      }
+      long remainingMillis = TimeUnit.NANOSECONDS.toMillis(remainingNanos - 1) + 1;
+      commandTimeout = (int) Math.max(1, Math.min(commandTimeout, remainingMillis));
+    }
     if (boundedResourceResponse) {
       ResourceResponseLimits.configureSocket(transport);
-      ResourceResponseLimits.openSocket(transport);
     } else {
-      try {
-        transport.open();
-      } catch (TTransportException e) {
-        throw new IOException(e);
-      }
+      transport.setConnectTimeout(commandTimeout);
+      transport.setSocketTimeout(commandTimeout);
+    }
+    TTransport authenticatedTransport;
+    try {
+      authenticatedTransport = InterpreterRpcSasl.clientTransport(
+          transport, getInterpreterGroupId(), token);
+      authenticatedTransport.open();
+    } catch (Exception e) {
+      transport.close();
+      throw new IOException("Unable to authenticate the interpreter command channel", e);
     }
     TProtocol protocol = boundedResourceResponse
-        ? ResourceResponseLimits.newBoundedProtocol(transport)
-        : new TBinaryProtocol(transport);
+        ? ResourceResponseLimits.newBoundedProtocol(authenticatedTransport)
+        : new TBinaryProtocol(authenticatedTransport,
+            ResourceResponseLimits.MAX_MESSAGE_BYTES,
+            ResourceResponseLimits.MAX_CONTAINER_ELEMENTS, true, true);
     return new Client(protocol);
+  }
+
+  /** Installs the per-incarnation command credential before the first RPC client is created. */
+  public synchronized void setCommandToken(String commandToken) {
+    if (commandToken == null || commandToken.isEmpty()) {
+      throw new IllegalArgumentException("Interpreter command credential is required");
+    }
+    if (this.commandToken != null && !this.commandToken.equals(commandToken)) {
+      throw new IllegalStateException("Interpreter command credential cannot be replaced in place");
+    }
+    this.commandToken = commandToken;
+  }
+
+  public String getCommandToken() {
+    return commandToken;
+  }
+
+  public synchronized String getIncarnationId() {
+    return incarnationId;
+  }
+
+  public synchronized void restoreIncarnationId(String incarnationId) {
+    if (incarnationId == null || !incarnationId.matches("[0-9a-fA-F-]{36}")) {
+      throw new IllegalArgumentException("Invalid interpreter incarnation id");
+    }
+    this.incarnationId = incarnationId;
+  }
+
+  /** Provider-observed identity used to reject endpoint replacement for this incarnation. */
+  public synchronized String getProviderIdentity() {
+    if (restoredProviderIdentity != null) {
+      return restoredProviderIdentity;
+    }
+    if (observedCommandHost == null || observedCommandPort < 1) {
+      return null;
+    }
+    String encodedHost = Base64.getUrlEncoder().withoutPadding().encodeToString(
+        observedCommandHost.getBytes(StandardCharsets.UTF_8));
+    return "authenticated-endpoint:" + incarnationId + ":" + encodedHost
+        + ":" + observedCommandPort;
+  }
+
+  public synchronized void restoreProviderIdentity(String providerIdentity) {
+    if (providerIdentity == null || providerIdentity.isEmpty()
+        || providerIdentity.indexOf('\n') >= 0 || providerIdentity.length() > 2048) {
+      throw new IllegalArgumentException("Invalid interpreter provider identity");
+    }
+    this.restoredProviderIdentity = providerIdentity;
+  }
+
+  public boolean isProviderIdentityCurrent(String expectedIdentity) {
+    String restored = restoredProviderIdentity;
+    if (restored != null) {
+      return expectedIdentity != null && expectedIdentity.equals(restored) && isAlive();
+    }
+    return expectedIdentity != null && expectedIdentity.equals(getProviderIdentity())
+        && isAuthenticatedCommandEndpointCurrent();
+  }
+
+  /**
+   * Prepares the provider-reachable command endpoint before registration is accepted.
+   * Providers that require a tunnel or a provider DNS name must establish it here and record
+   * that endpoint with {@link #observeRegistrationEndpoint(String, int)}.
+   */
+  public void prepareRegistrationEndpoint(String advertisedHost, int advertisedPort)
+      throws IOException {
+    observeRegistrationEndpoint(advertisedHost, advertisedPort);
+  }
+
+  /** Records the provider-reachable endpoint while the callback transport is authenticated. */
+  public synchronized void observeRegistrationEndpoint(String host, int port) {
+    if (host == null || host.isEmpty() || port < 1 || port > 65535) {
+      throw new IllegalArgumentException("Interpreter command endpoint is invalid");
+    }
+    if (observedCommandHost != null
+        && (!observedCommandHost.equals(host) || observedCommandPort != port)) {
+      throw new IllegalStateException("Interpreter command endpoint cannot change in place");
+    }
+    observedCommandHost = host;
+    observedCommandPort = port;
+  }
+
+  public synchronized void clearObservedRegistrationEndpoint(String host, int port) {
+    if (observedCommandPort == port && java.util.Objects.equals(observedCommandHost, host)) {
+      observedCommandHost = null;
+      observedCommandPort = -1;
+    }
+  }
+
+  /** Aborts any provider endpoint preparation after registration authentication fails. */
+  public synchronized void abortRegistrationEndpointPreparation() {
+    observedCommandHost = null;
+    observedCommandPort = -1;
+  }
+
+  protected synchronized String getObservedCommandHost() {
+    return observedCommandHost;
+  }
+
+  protected synchronized int getObservedCommandPort() {
+    return observedCommandPort;
+  }
+
+  public boolean isAuthenticatedCommandEndpointCurrent() {
+    String host;
+    int port;
+    synchronized (this) {
+      host = observedCommandHost;
+      port = observedCommandPort;
+    }
+    String token = commandToken;
+    if (host == null || port < 1 || token == null || token.isEmpty()) {
+      return false;
+    }
+    TSocket socket = new TSocket(host, port);
+    int timeout = Math.max(1, Math.min(connectTimeout, 10_000));
+    socket.setConnectTimeout(timeout);
+    socket.setSocketTimeout(timeout);
+    TTransport transport = null;
+    try {
+      transport = InterpreterRpcSasl.clientTransport(
+          socket, getInterpreterGroupId(), token);
+      transport.open();
+      return true;
+    } catch (Exception e) {
+      return false;
+    } finally {
+      if (transport != null) {
+        transport.close();
+      } else {
+        socket.close();
+      }
+    }
   }
 
   public int getConnectTimeout() {
@@ -115,6 +281,8 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   protected synchronized void notifyTermination() {
     if (!terminated) {
       terminated = true;
+      commandToken = null;
+      close();
       terminationListener.run();
     }
   }
@@ -164,6 +332,26 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     });
   }
 
+  public synchronized void initBeforeDeadline(ZeppelinConfiguration zConf,
+                                              String interpreterGroupId,
+                                              Map<String, String> overrides,
+                                              long absoluteDeadlineNanos) throws IOException {
+    if (System.nanoTime() >= absoluteDeadlineNanos) {
+      throw new IOException("Interpreter admission deadline reached before initialization");
+    }
+    commandDeadlineNanos = absoluteDeadlineNanos;
+    try {
+      init(zConf, interpreterGroupId, overrides);
+    } catch (RuntimeException e) {
+      throw new IOException("Interpreter initialization failed", e);
+    } finally {
+      commandDeadlineNanos = 0;
+    }
+    if (System.nanoTime() >= absoluteDeadlineNanos) {
+      throw new IOException("Interpreter admission deadline reached during initialization");
+    }
+  }
+
   static Map<String, String> createInitConfiguration(ZeppelinConfiguration zConf,
       String interpreterGroupId, Map<String, String> overrides) {
     Map<String, String> configuration = new HashMap<>(zConf.getCompleteConfiguration());
@@ -174,6 +362,8 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     configuration.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY);
     configuration.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY,
         interpreterGroupId);
+    configuration.put(
+        InterpreterRpcSasl.PROTOCOL_VERSION_PROPERTY, InterpreterRpcSasl.PROTOCOL_VERSION);
     return configuration;
   }
 
@@ -189,12 +379,8 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   }
 
   protected void reconnectToEventServer() {
-    remoteClient.callRemoteFunction(client -> {
-      client.reconnect(intpEventServerHost, intpEventServerPort);
-      return null;
-    });
+    throw new IllegalStateException("Authenticated reconnect rotation is required");
   }
-
 
   /**
    * called by RemoteInterpreterEventServer to notify that RemoteInterpreter Process is started

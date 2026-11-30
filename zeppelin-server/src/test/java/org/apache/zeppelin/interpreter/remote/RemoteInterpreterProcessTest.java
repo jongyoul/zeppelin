@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -46,18 +47,43 @@ class RemoteInterpreterProcessTest {
         RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY));
     assertFalse(configuration.containsKey(
         RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY));
+    assertEquals(InterpreterRpcSasl.PROTOCOL_VERSION,
+        configuration.get(InterpreterRpcSasl.PROTOCOL_VERSION_PROPERTY));
   }
 
   @Test
   void terminationListenerRunsOnceWhenInstalledAfterTermination() {
     TestRemoteInterpreterProcess process = new TestRemoteInterpreterProcess();
     AtomicInteger notifications = new AtomicInteger();
+    process.setCommandToken("credential");
 
     process.terminate();
     process.setTerminationListener(notifications::incrementAndGet);
     process.terminate();
 
     assertEquals(1, notifications.get());
+    assertNull(process.getCommandToken());
+  }
+
+  @Test
+  void previousCustomProcessApiRemainsSourceCompatibleButFailsClosedWithoutProviderProof() {
+    TestRemoteInterpreterProcess process = new TestRemoteInterpreterProcess();
+
+    assertNull(process.getProviderIdentity());
+    assertFalse(process.isProviderIdentityCurrent("incarnation-only"));
+  }
+
+  @Test
+  void managedStopRevokesCredentialsEvenWhenShutdownRpcFails() {
+    TestManagedRemoteInterpreterProcess process = new TestManagedRemoteInterpreterProcess();
+    AtomicInteger notifications = new AtomicInteger();
+    process.setCommandToken("credential");
+    process.setTerminationListener(notifications::incrementAndGet);
+
+    process.stop();
+
+    assertEquals(1, notifications.get());
+    assertNull(process.getCommandToken());
   }
 
   private static final class TestRemoteInterpreterProcess extends RemoteInterpreterProcess {
@@ -115,6 +141,29 @@ class RemoteInterpreterProcessTest {
     @Override
     public String getErrorMessage() {
       return null;
+    }
+  }
+
+  private static final class TestManagedRemoteInterpreterProcess
+      extends RemoteInterpreterManagedProcess {
+
+    private TestManagedRemoteInterpreterProcess() {
+      super(1, "localhost", ":", "/tmp/interpreter", "/tmp/repo", new HashMap<>(),
+          1, 1, "setting", "group", false);
+    }
+
+    @Override
+    public void start(String userName) {
+    }
+
+    @Override
+    public boolean isAlive() {
+      return false;
+    }
+
+    @Override
+    public boolean isRunning() {
+      return false;
     }
   }
 }

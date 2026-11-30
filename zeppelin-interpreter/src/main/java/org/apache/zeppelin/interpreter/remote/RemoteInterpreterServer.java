@@ -22,11 +22,14 @@ import com.google.gson.reflect.TypeToken;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.thrift.TException;
+import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.server.TThreadPoolServer;
+import org.apache.thrift.transport.TSaslServerTransport;
 import org.apache.thrift.transport.TServerSocket;
 import org.apache.thrift.transport.TTransportException;
 import org.apache.zeppelin.display.AngularObject;
 import org.apache.zeppelin.display.AngularObjectRegistry;
+import org.apache.zeppelin.display.AngularObjectRegistryListener;
 import org.apache.zeppelin.display.GUI;
 import org.apache.zeppelin.interpreter.Constants;
 import org.apache.zeppelin.interpreter.Interpreter;
@@ -52,8 +55,10 @@ import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResult;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResultMessage;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterService;
 import org.apache.zeppelin.resource.DistributedResourcePool;
+import org.apache.zeppelin.resource.ExecutionScopedResourcePool;
 import org.apache.zeppelin.resource.Resource;
 import org.apache.zeppelin.resource.ResourceResponseErrors;
+import org.apache.zeppelin.resource.ResourceResponseLimits;
 import org.apache.zeppelin.resource.ResourceResponseMethodInvoker;
 import org.apache.zeppelin.resource.ResourceResponseSerializer;
 import org.apache.zeppelin.resource.ResourcePool;
@@ -67,10 +72,24 @@ import org.apache.zeppelin.scheduler.SchedulerFactory;
 import org.apache.zeppelin.user.AuthenticationInfo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.security.sasl.SaslException;
+
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.net.URL;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -78,14 +97,18 @@ import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.Optional;
 
 /**
  * Entry point for Interpreter process.
@@ -97,7 +120,10 @@ public class RemoteInterpreterServer extends Thread
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterServer.class);
   private static final String TEST_CALLBACK_CREDENTIAL =
       "remote-interpreter-server-test-callback-credential";
+  private static final String TEST_COMMAND_CREDENTIAL =
+      "remote-interpreter-server-test-command-credential";
   private static final long CALLBACK_REGISTRATION_TIMEOUT_SECONDS = 30;
+  private static final String DISTRIBUTED_CREDENTIAL_FILE = "zeppelin-interpreter-credential";
 
   public static final int DEFAULT_SHUTDOWN_TIMEOUT = 2000;
 
@@ -106,20 +132,50 @@ public class RemoteInterpreterServer extends Thread
   private AngularObjectRegistry angularObjectRegistry;
   private InterpreterHookRegistry hookRegistry;
   private DistributedResourcePool resourcePool;
+  private final AngularObjectRegistryListener executionAngularListener =
+      new AngularObjectRegistryListener() {
+        private RemoteInterpreterEventClient currentClient() {
+          InterpreterContext context = InterpreterContext.get();
+          if (context == null || context.getIntpEventClient() == null) {
+            throw new IllegalStateException("Angular callback has no live execution");
+          }
+          return context.getIntpEventClient();
+        }
+
+        @Override
+        public void onAddAngularObject(String groupId, AngularObject angularObject) {
+          currentClient().onAddAngularObject(groupId, angularObject);
+        }
+
+        @Override
+        public void onUpdateAngularObject(String groupId, AngularObject angularObject) {
+          currentClient().onUpdateAngularObject(groupId, angularObject);
+        }
+
+        @Override
+        public void onRemoveAngularObject(String groupId, AngularObject angularObject) {
+          currentClient().onRemoveAngularObject(groupId, angularObject);
+        }
+      };
   private Gson gson = new Gson();
   private String launcherEnv = System.getenv("ZEPPELIN_INTERPRETER_LAUNCHER");
 
   private String intpEventServerHost;
   private int intpEventServerPort;
-  private final String intpEventCallbackToken;
+  private volatile String intpEventCallbackToken;
+  private final String commandToken;
   private final boolean callbackRegistrationRequired;
   private final CountDownLatch callbackRegistrationReady;
   private final CountDownLatch callbackRegistrationComplete;
   private String host;
   private int port;
   private TThreadPoolServer server;
+  private ExecutorService commandExecutor;
   private final Object intpEventClientLock = new Object();
   RemoteInterpreterEventClient intpEventClient;
+  private volatile RemoteInterpreterEventClient executionCallbackFacade;
+  private final ConcurrentMap<InterpreterContext, ExecutionCallbackBinding>
+      executionCallbackClients = new ConcurrentHashMap<>();
   private LifecycleManager lifecycleManager;
 
   // Hold information for manual progress update
@@ -157,9 +213,30 @@ public class RemoteInterpreterServer extends Thread
                                  String interpreterGroupId,
                                  boolean isTest) throws Exception {
     this(intpEventServerHost, intpEventServerPort, portRange, interpreterGroupId, isTest,
-        isTest ? TEST_CALLBACK_CREDENTIAL
-            : System.getenv(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV),
+        constructorBootstrapCredentials(intpEventServerHost, isTest),
         intpEventServerHost != null && !isTest);
+  }
+
+  private RemoteInterpreterServer(String intpEventServerHost,
+                                  int intpEventServerPort,
+                                  String portRange,
+                                  String interpreterGroupId,
+                                  boolean isTest,
+                                  BootstrapCredentials credentials,
+                                  boolean callbackRegistrationRequired) throws Exception {
+    this(intpEventServerHost, intpEventServerPort, portRange, interpreterGroupId, isTest,
+        credentials.callbackToken, credentials.commandToken, callbackRegistrationRequired);
+  }
+
+  private static BootstrapCredentials constructorBootstrapCredentials(
+      String intpEventServerHost, boolean isTest) throws IOException {
+    if (intpEventServerHost == null) {
+      return new BootstrapCredentials(null, null);
+    }
+    if (isTest) {
+      return new BootstrapCredentials(TEST_CALLBACK_CREDENTIAL, TEST_COMMAND_CREDENTIAL);
+    }
+    return loadBootstrapCredentials();
   }
 
   RemoteInterpreterServer(String intpEventServerHost,
@@ -179,6 +256,20 @@ public class RemoteInterpreterServer extends Thread
                           boolean isTest,
                           String callbackCredential,
                           boolean callbackRegistrationRequired) throws Exception {
+    this(intpEventServerHost, intpEventServerPort, portRange, interpreterGroupId, isTest,
+        callbackCredential,
+        isTest ? TEST_COMMAND_CREDENTIAL : null,
+        callbackRegistrationRequired);
+  }
+
+  RemoteInterpreterServer(String intpEventServerHost,
+                          int intpEventServerPort,
+                          String portRange,
+                          String interpreterGroupId,
+                          boolean isTest,
+                          String callbackCredential,
+                          String commandCredential,
+                          boolean callbackRegistrationRequired) throws Exception {
     super("RemoteInterpreterServer-Thread");
     if (intpEventServerHost != null && StringUtils.isBlank(callbackCredential)) {
       throw new IllegalArgumentException(
@@ -196,6 +287,11 @@ public class RemoteInterpreterServer extends Thread
     this.isTest = isTest;
     this.interpreterGroupId = interpreterGroupId;
     this.intpEventCallbackToken = callbackCredential;
+    this.commandToken = commandCredential;
+    if (intpEventServerHost != null && StringUtils.isBlank(commandToken)) {
+      throw new IllegalArgumentException(
+          "Interpreter command credential is required before startup");
+    }
     this.callbackRegistrationRequired = callbackRegistrationRequired;
     this.callbackRegistrationReady = new CountDownLatch(
         interpreterGroupId != null
@@ -209,10 +305,24 @@ public class RemoteInterpreterServer extends Thread
     RemoteInterpreterService.Processor<RemoteInterpreterServer> processor =
       new RemoteInterpreterService.Processor<>(this);
     try (TServerSocket tSocket = new TServerSocket(port)){
+      TSaslServerTransport.Factory commandTransportFactory =
+          InterpreterRpcSasl.serverTransportFactory(interpreterGroupId, commandToken);
+      commandExecutor = new ThreadPoolExecutor(
+          2, 64, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<>(128),
+          new ThreadPoolExecutor.CallerRunsPolicy());
       server = new TThreadPoolServer(
       new TThreadPoolServer.Args(tSocket)
         .stopTimeoutVal(DEFAULT_SHUTDOWN_TIMEOUT)
         .stopTimeoutUnit(TimeUnit.MILLISECONDS)
+        .transportFactory(commandTransportFactory)
+        .protocolFactory(new TBinaryProtocol.Factory(
+            true, true, ResourceResponseLimits.MAX_MESSAGE_BYTES,
+            ResourceResponseLimits.MAX_CONTAINER_ELEMENTS))
+        .minWorkerThreads(2)
+        .maxWorkerThreads(64)
+        .requestTimeout(30)
+        .requestTimeoutUnit(TimeUnit.SECONDS)
+        .executorService(commandExecutor)
         .processor(processor));
 
       if (callbackRegistrationRequired) {
@@ -222,8 +332,12 @@ public class RemoteInterpreterServer extends Thread
       }
       LOGGER.info("Launching ThriftServer at {}:{}", this.host, this.port);
       server.serve();
-    } catch (TTransportException e) {
+    } catch (TTransportException | SaslException e) {
       LOGGER.error("Failure in TTransport", e);
+    } finally {
+      if (commandExecutor != null) {
+        commandExecutor.shutdownNow();
+      }
     }
     LOGGER.info("RemoteInterpreterServer-Thread finished");
   }
@@ -232,6 +346,12 @@ public class RemoteInterpreterServer extends Thread
   public void init(Map<String, String> properties) throws InterpreterRPCException, TException {
     this.zProperties = new Properties();
     this.zProperties.putAll(properties);
+    if (intpEventServerHost != null && !isTest
+        && !InterpreterRpcSasl.PROTOCOL_VERSION.equals(
+            zProperties.getProperty(InterpreterRpcSasl.PROTOCOL_VERSION_PROPERTY))) {
+      throw new InterpreterRPCException(
+          "Interpreter security protocol negotiation failed; coordinated restart required");
+    }
     this.zProperties.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY);
     String configuredGroupId = zProperties.getProperty(
         RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY);
@@ -261,6 +381,7 @@ public class RemoteInterpreterServer extends Thread
           intpEventClient = createInterpreterEventClient(
               intpEventServerHost, intpEventServerPort, connectionPoolSize);
         }
+        getExecutionCallbackFacade();
       }
       // An externally managed process can start before Zeppelin has installed its pre-shared
       // credential. init() carries only this readiness signal, never the credential itself.
@@ -353,11 +474,21 @@ public class RemoteInterpreterServer extends Thread
         portRange = args[3];
       }
     }
-    String callbackCredential = args.length > 4
-        ? args[4] : System.getenv(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+    if (args.length > 4) {
+      throw new IllegalArgumentException(
+          "Interpreter credentials must not be passed in process arguments");
+    }
+    BootstrapCredentials credentials;
+    try {
+      awaitLaunchRelease();
+      credentials = loadBootstrapCredentials();
+    } catch (Exception e) {
+      deleteUnconsumedCredentialFile();
+      throw e;
+    }
     RemoteInterpreterServer remoteInterpreterServer = new RemoteInterpreterServer(
         zeppelinServerHost, port, portRange, interpreterGroupId, false,
-        callbackCredential, zeppelinServerHost != null);
+        credentials.callbackToken, credentials.commandToken, zeppelinServerHost != null);
     remoteInterpreterServer.start();
 
     /*
@@ -381,15 +512,153 @@ public class RemoteInterpreterServer extends Thread
     }
   }
 
+  private static void awaitLaunchRelease() throws IOException {
+    String configuredGate = System.getenv(InterpreterRpcSasl.LAUNCH_GATE_ENV);
+    if (StringUtils.isBlank(configuredGate)) {
+      return;
+    }
+    long deadlineEpochMillis;
+    try {
+      deadlineEpochMillis = Long.parseLong(System.getenv(
+          InterpreterRpcSasl.LAUNCH_GATE_DEADLINE_ENV));
+    } catch (NumberFormatException e) {
+      throw new IOException("Interpreter launch gate deadline is invalid", e);
+    } catch (NullPointerException e) {
+      throw new IOException("Interpreter launch gate deadline is unavailable", e);
+    }
+    long timeoutMillis = deadlineEpochMillis - System.currentTimeMillis();
+    if (timeoutMillis < 1 || timeoutMillis > TimeUnit.MINUTES.toMillis(10)) {
+      throw new IOException("Interpreter launch gate deadline is out of range");
+    }
+    awaitLaunchRelease(Path.of(configuredGate).toAbsolutePath().normalize(), timeoutMillis);
+  }
+
+  static void awaitLaunchRelease(Path gate, long timeoutMillis) throws IOException {
+    if (gate == null || timeoutMillis < 1
+        || timeoutMillis > TimeUnit.MINUTES.toMillis(10)) {
+      throw new IOException("Interpreter launch gate is invalid");
+    }
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+    while (!Files.exists(gate, LinkOption.NOFOLLOW_LINKS)) {
+      if (System.nanoTime() >= deadline) {
+        throw new IOException("Interpreter launch was not durably admitted before deadline");
+      }
+      try {
+        TimeUnit.MILLISECONDS.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted before interpreter launch admission", e);
+      }
+    }
+    if (!Files.isRegularFile(gate, LinkOption.NOFOLLOW_LINKS)
+        || Files.size(gate) > 32
+        || !"release".equals(Files.readString(gate, StandardCharsets.UTF_8).trim())) {
+      throw new IOException("Interpreter launch gate is invalid");
+    }
+    Files.delete(gate);
+  }
+
+  private static void deleteUnconsumedCredentialFile() {
+    String configuredPath = System.getenv(InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV);
+    Path credentialFile = StringUtils.isBlank(configuredPath)
+        ? Path.of(DISTRIBUTED_CREDENTIAL_FILE) : Path.of(configuredPath);
+    try {
+      Files.deleteIfExists(credentialFile);
+    } catch (IOException e) {
+      LOGGER.warn("Unable to remove unconsumed interpreter credential file", e);
+    }
+  }
+
+  private static BootstrapCredentials loadBootstrapCredentials() throws IOException {
+    return loadBootstrapCredentials(System.getenv(), Path.of(DISTRIBUTED_CREDENTIAL_FILE));
+  }
+
+  static BootstrapCredentials loadBootstrapCredentials(
+      Map<String, String> environment, Path defaultCredentialFile) throws IOException {
+    if (StringUtils.isAnyNotBlank(
+        environment.get(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV),
+        environment.get(InterpreterRpcSasl.COMMAND_TOKEN_ENV))) {
+      throw new IOException("Interpreter credentials must not be inherited through the environment");
+    }
+    String configuredPath = environment.get(
+        InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV);
+    Path credentialFile = StringUtils.isBlank(configuredPath)
+        ? defaultCredentialFile : Path.of(configuredPath);
+    if (!Files.isRegularFile(credentialFile, LinkOption.NOFOLLOW_LINKS)
+        || Files.size(credentialFile) > 256) {
+      throw new IOException("Interpreter credential file is unavailable or invalid");
+    }
+    try {
+      verifyOwnerOnlyCredentialFile(credentialFile);
+      List<String> lines = Files.readAllLines(credentialFile, StandardCharsets.UTF_8);
+      if (lines.size() != 2 || !lines.get(0).matches("[A-Za-z0-9_-]{43}")
+          || !lines.get(1).matches("[A-Za-z0-9_-]{43}")) {
+        throw new IOException("Interpreter credential file contents are invalid");
+      }
+      return new BootstrapCredentials(lines.get(0), lines.get(1));
+    } finally {
+      Files.deleteIfExists(credentialFile);
+    }
+  }
+
+  static void verifyOwnerOnlyCredentialFile(Path credentialFile) throws IOException {
+    PosixFileAttributeView posix = Files.getFileAttributeView(
+        credentialFile, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+    if (posix != null) {
+      Set<PosixFilePermission> permissions = posix.readAttributes().permissions();
+      if (permissions.contains(PosixFilePermission.GROUP_READ)
+          || permissions.contains(PosixFilePermission.GROUP_WRITE)
+          || permissions.contains(PosixFilePermission.GROUP_EXECUTE)
+          || permissions.contains(PosixFilePermission.OTHERS_READ)
+          || permissions.contains(PosixFilePermission.OTHERS_WRITE)
+          || permissions.contains(PosixFilePermission.OTHERS_EXECUTE)) {
+        throw new IOException("Interpreter credential file permissions are not owner-only");
+      }
+      return;
+    }
+
+    AclFileAttributeView acl = Files.getFileAttributeView(
+        credentialFile, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+    if (acl == null) {
+      throw new IOException("Interpreter credential file permissions cannot be verified");
+    }
+    UserPrincipal owner = Files.getOwner(credentialFile, LinkOption.NOFOLLOW_LINKS);
+    boolean ownerCanRead = false;
+    for (AclEntry entry : acl.getAcl()) {
+      if (entry.type() != AclEntryType.ALLOW) {
+        continue;
+      }
+      if (!owner.equals(entry.principal())) {
+        throw new IOException("Interpreter credential file ACL is not owner-only");
+      }
+      ownerCanRead |= entry.permissions().contains(AclEntryPermission.READ_DATA);
+    }
+    if (!ownerCanRead) {
+      throw new IOException("Interpreter credential file owner cannot read the file");
+    }
+  }
+
+  static final class BootstrapCredentials {
+    final String callbackToken;
+    final String commandToken;
+
+    private BootstrapCredentials(String callbackToken, String commandToken) {
+      this.callbackToken = callbackToken;
+      this.commandToken = commandToken;
+    }
+  }
+
   @Override
   public void createInterpreter(String interpreterGroupId, String sessionId, String
       className, Map<String, String> properties, String userName) throws InterpreterRPCException, TException {
     try {
       if (interpreterGroup == null) {
         interpreterGroup = new InterpreterGroup(interpreterGroupId);
-        angularObjectRegistry = new AngularObjectRegistry(interpreterGroup.getId(), intpEventClient);
+        angularObjectRegistry = new AngularObjectRegistry(
+            interpreterGroup.getId(), executionAngularListener);
         hookRegistry = new InterpreterHookRegistry();
-        resourcePool = new DistributedResourcePool(interpreterGroup.getId(), intpEventClient);
+        resourcePool = new DistributedResourcePool(
+            interpreterGroup.getId(), getExecutionCallbackFacade());
         interpreterGroup.setInterpreterHookRegistry(hookRegistry);
         interpreterGroup.setAngularObjectRegistry(angularObjectRegistry);
         interpreterGroup.setResourcePool(resourcePool);
@@ -522,54 +791,46 @@ public class RemoteInterpreterServer extends Thread
 
   @Override
   public void reconnect(String host, int port) throws InterpreterRPCException, TException {
-    RemoteInterpreterEventClient replacement = null;
-    try {
-      LOGGER.info("Reconnect to this interpreter process from {}:{}", host, port);
-      replacement = createInterpreterEventClient(host, port,
-          Integer.parseInt(zProperties.getProperty(
-              "zeppelin.interpreter.connection.poolsize", "100")));
-      replacement.registerInterpreterProcess(
-          new RegisterInfo(this.host, this.port, interpreterGroupId));
-
-      RemoteInterpreterEventClient previous;
-      synchronized (intpEventClientLock) {
-        previous = intpEventClient;
-        this.intpEventServerHost = host;
-        this.intpEventServerPort = port;
-        intpEventClient = replacement;
-
-        if (interpreterGroup != null) {
-          this.angularObjectRegistry =
-              new AngularObjectRegistry(interpreterGroup.getId(), intpEventClient);
-          this.resourcePool =
-              new DistributedResourcePool(interpreterGroup.getId(), intpEventClient);
-          interpreterGroup.setAngularObjectRegistry(angularObjectRegistry);
-          interpreterGroup.setResourcePool(resourcePool);
-
-          // Reset every context in this interpreter process that retained the previous client.
-          for (InterpreterContext context : InterpreterContext.getAllContexts().values()) {
-            context.setIntpEventClient(intpEventClient);
-            context.setAngularObjectRegistry(angularObjectRegistry);
-            context.setResourcePool(resourcePool);
-          }
-        }
-      }
-      if (previous != null) {
-        previous.close();
-      }
-    } catch (Exception e) {
-      if (replacement != null && replacement != intpEventClient) {
-        replacement.close();
-      }
-      throw new InterpreterRPCException(e.toString());
-    }
+    throw new InterpreterRPCException(
+        "Interpreter recovery requires a coordinated process restart");
   }
 
   RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
                                                              int eventServerPort,
                                                              int connectionPoolSize) {
+    return createInterpreterEventClient(
+        eventServerHost, eventServerPort, connectionPoolSize, intpEventCallbackToken);
+  }
+
+  RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
+                                                             int eventServerPort,
+                                                             int connectionPoolSize,
+                                                             String callbackToken) {
     return new RemoteInterpreterEventClient(eventServerHost, eventServerPort,
-        connectionPoolSize, interpreterGroupId, intpEventCallbackToken);
+        connectionPoolSize, interpreterGroupId, callbackToken);
+  }
+
+  private RemoteInterpreterEventClient currentExecutionCallbackClient() {
+    InterpreterContext context = InterpreterContext.get();
+    ExecutionCallbackBinding binding =
+        context == null ? null : executionCallbackClients.get(context);
+    return binding != null && binding.ownerThread == Thread.currentThread()
+        ? binding.client : null;
+  }
+
+  private RemoteInterpreterEventClient getExecutionCallbackFacade() {
+    RemoteInterpreterEventClient facade = executionCallbackFacade;
+    if (facade == null) {
+      synchronized (intpEventClientLock) {
+        facade = executionCallbackFacade;
+        if (facade == null) {
+          facade = new RemoteInterpreterEventClient(
+              interpreterGroupId, this::currentExecutionCallbackClient);
+          executionCallbackFacade = facade;
+        }
+      }
+    }
+    return facade;
   }
 
   @Override
@@ -578,6 +839,8 @@ public class RemoteInterpreterServer extends Thread
                                            String st,
                                            RemoteInterpreterContext interpreterContext)
           throws InterpreterRPCException, TException {
+    RemoteInterpreterEventClient executionClient = null;
+    InterpreterContext context = null;
     try {
       if (LOGGER.isDebugEnabled()) {
         LOGGER.debug("st:\n{}", st);
@@ -585,23 +848,34 @@ public class RemoteInterpreterServer extends Thread
       lifecycleManager.onInterpreterUse(interpreterGroupId);
 
       Interpreter intp = getInterpreter(sessionId, className);
-      InterpreterContext context = convert(interpreterContext);
+      Map<String, String> localProperties = new HashMap<>(
+          interpreterContext.getLocalProperties());
+      String executionToken = localProperties.remove(
+          RemoteInterpreterEventClient.EXECUTION_TOKEN_PROPERTY);
+      if (StringUtils.isBlank(executionToken)) {
+        throw new InterpreterRPCException("Interpreter execution credential is required");
+      }
+      RemoteInterpreterContext scopedContext = new RemoteInterpreterContext(interpreterContext);
+      scopedContext.setLocalProperties(localProperties);
+      executionClient = new RemoteInterpreterEventClient(
+          intpEventServerHost, intpEventServerPort,
+          Math.min(4, Integer.parseInt(zProperties.getProperty(
+              "zeppelin.interpreter.connection.poolsize", "100"))),
+          interpreterGroupId, executionToken);
+      context = convert(scopedContext, getExecutionCallbackFacade());
       context.setInterpreterClassName(intp.getClassName());
+      ExecutionCallbackBinding executionBinding =
+          new ExecutionCallbackBinding(executionClient);
+      if (executionCallbackClients.putIfAbsent(context, executionBinding) != null) {
+        throw new InterpreterRPCException("Interpreter execution callback is already registered");
+      }
 
       InterpretJob interpretJob = null;
       boolean isRecover = Boolean.parseBoolean(
               context.getLocalProperties().getOrDefault("isRecover", "false"));
       if (isRecover) {
-        LOGGER.info("Recovering paragraph: {} of note: {}",
-                context.getParagraphId(), context.getNoteId());
-        interpretJob = runningJobs.get(context.getParagraphId());
-        if (interpretJob == null) {
-          InterpreterResult result = new InterpreterResult(Code.ERROR, "Job is finished, unable to recover it");
-          return convert(result,
-                  context.getConfig(),
-                  context.getGui(),
-                  context.getNoteGui());
-        }
+        throw new InterpreterRPCException(
+            "Live paragraph recovery is disabled after callback credential rotation");
       } else {
         Scheduler scheduler = intp.getScheduler();
         InterpretJobListener jobListener = new InterpretJobListener();
@@ -611,7 +885,9 @@ public class RemoteInterpreterServer extends Thread
                 jobListener,
                 intp,
                 st,
-                context);
+                context,
+                executionBinding::bindCurrentThread,
+                executionBinding::clearCurrentThread);
         runningJobs.put(context.getParagraphId(), interpretJob);
         scheduler.submit(interpretJob);
       }
@@ -628,8 +904,9 @@ public class RemoteInterpreterServer extends Thread
       }
 
       progressMap.remove(context.getParagraphId());
+      String completedParagraphId = context.getParagraphId();
       resultCleanService.schedule(() -> {
-        runningJobs.remove(context.getParagraphId());
+        runningJobs.remove(completedParagraphId);
       }, resultCacheInSeconds, TimeUnit.SECONDS);
 
       InterpreterResult result = interpretJob.getReturn();
@@ -644,6 +921,16 @@ public class RemoteInterpreterServer extends Thread
     } catch (Exception e) {
       LOGGER.error("Internal error when interpret code", e);
       throw new InterpreterRPCException(e.toString());
+    } finally {
+      if (context != null && executionClient != null) {
+        ExecutionCallbackBinding binding = executionCallbackClients.get(context);
+        if (binding != null && binding.client == executionClient) {
+          executionCallbackClients.remove(context, binding);
+        }
+      }
+      if (executionClient != null) {
+        executionClient.close();
+      }
     }
   }
 
@@ -816,6 +1103,28 @@ public class RemoteInterpreterServer extends Thread
     }
   }
 
+  private static final class ExecutionCallbackBinding {
+    private final RemoteInterpreterEventClient client;
+    private volatile Thread ownerThread;
+
+    private ExecutionCallbackBinding(RemoteInterpreterEventClient client) {
+      this.client = client;
+    }
+
+    private synchronized void bindCurrentThread() {
+      if (ownerThread != null) {
+        throw new IllegalStateException("Interpreter execution thread is already bound");
+      }
+      ownerThread = Thread.currentThread();
+    }
+
+    private synchronized void clearCurrentThread() {
+      if (ownerThread == Thread.currentThread()) {
+        ownerThread = null;
+      }
+    }
+  }
+
   public static class InterpretJob extends Job<InterpreterResult> {
 
     private Interpreter interpreter;
@@ -823,6 +1132,8 @@ public class RemoteInterpreterServer extends Thread
     private InterpreterContext context;
     private Map<String, Object> infos;
     private InterpreterResult results;
+    private final Runnable executionStarted;
+    private final Runnable executionFinished;
 
     public InterpretJob(
         String jobId,
@@ -831,10 +1142,24 @@ public class RemoteInterpreterServer extends Thread
         Interpreter interpreter,
         String script,
         InterpreterContext context) {
+      this(jobId, jobName, listener, interpreter, script, context, () -> { }, () -> { });
+    }
+
+    public InterpretJob(
+        String jobId,
+        String jobName,
+        JobListener listener,
+        Interpreter interpreter,
+        String script,
+        InterpreterContext context,
+        Runnable executionStarted,
+        Runnable executionFinished) {
       super(jobId, jobName, listener);
       this.interpreter = interpreter;
       this.script = script;
       this.context = context;
+      this.executionStarted = executionStarted;
+      this.executionFinished = executionFinished;
     }
 
     @Override
@@ -897,6 +1222,7 @@ public class RemoteInterpreterServer extends Thread
     public InterpreterResult jobRun() throws Throwable {
       ClassLoader currentThreadContextClassloader = Thread.currentThread().getContextClassLoader();
       try {
+        executionStarted.run();
         InterpreterContext.set(context);
         // clear the result of last run in frontend before running this paragraph.
         context.out.clear();
@@ -967,6 +1293,7 @@ public class RemoteInterpreterServer extends Thread
       } finally {
         Thread.currentThread().setContextClassLoader(currentThreadContextClassloader);
         InterpreterContext.remove();
+        executionFinished.run();
       }
     }
 
@@ -997,7 +1324,7 @@ public class RemoteInterpreterServer extends Thread
     } else {
       Thread thread = new Thread( ()-> {
         try {
-          intp.cancel(convert(interpreterContext, null));
+          intp.cancel(convert(interpreterContext, (InterpreterOutput) null));
         } catch (InterpreterException e) {
           LOGGER.error("Fail to cancel paragraph: {}", interpreterContext.getParagraphId());
         }
@@ -1021,7 +1348,7 @@ public class RemoteInterpreterServer extends Thread
         throw new InterpreterRPCException("No interpreter " + className + " existed for session " + sessionId);
       }
       try {
-        return intp.getProgress(convert(interpreterContext, null));
+        return intp.getProgress(convert(interpreterContext, (InterpreterOutput) null));
       } catch (InterpreterException e) {
         throw new InterpreterRPCException(e.toString());
       }
@@ -1049,15 +1376,21 @@ public class RemoteInterpreterServer extends Thread
           throws InterpreterRPCException, TException{
     Interpreter intp = getInterpreter(sessionId, className);
     try {
-      return intp.completion(buf, cursor, convert(remoteInterpreterContext, null));
+      return intp.completion(buf, cursor, convert(remoteInterpreterContext,
+          (InterpreterOutput) null));
     } catch (InterpreterException e) {
       throw new InterpreterRPCException("Fail to get completion, cause: " + e.getMessage());
     }
   }
 
   private InterpreterContext convert(RemoteInterpreterContext ric) {
-    return convert(ric, createInterpreterOutput(
-        ric.getNoteId(), ric.getParagraphId(), executionOwnerOf(ric)));
+    return convert(ric, getExecutionCallbackFacade());
+  }
+
+  private InterpreterContext convert(RemoteInterpreterContext ric,
+                                     RemoteInterpreterEventClient callbackClient) {
+    return convert(ric, callbackClient, createInterpreterOutput(
+        ric.getNoteId(), ric.getParagraphId(), executionOwnerOf(ric), callbackClient));
   }
 
   private static String executionOwnerOf(RemoteInterpreterContext ric) {
@@ -1067,6 +1400,12 @@ public class RemoteInterpreterServer extends Thread
   }
 
   private InterpreterContext convert(RemoteInterpreterContext ric, InterpreterOutput output) {
+    return convert(ric, getExecutionCallbackFacade(), output);
+  }
+
+  private InterpreterContext convert(RemoteInterpreterContext ric,
+                                     RemoteInterpreterEventClient callbackClient,
+                                     InterpreterOutput output) {
     return InterpreterContext.builder()
         .setNoteId(ric.getNoteId())
         .setNoteName(ric.getNoteName())
@@ -1081,9 +1420,10 @@ public class RemoteInterpreterServer extends Thread
                    new TypeToken<Map<String, Object>>() {}.getType()))
         .setNoteGUI(GUI.fromJson(ric.getNoteGui()))
         .setAngularObjectRegistry(interpreterGroup.getAngularObjectRegistry())
-        .setResourcePool(interpreterGroup.getResourcePool())
+        .setResourcePool(new ExecutionScopedResourcePool(
+            interpreterGroup.getResourcePool(), callbackClient))
         .setInterpreterOut(output)
-        .setIntpEventClient(intpEventClient)
+        .setIntpEventClient(callbackClient)
         .setProgressMap(progressMap)
         .build();
   }
@@ -1091,11 +1431,18 @@ public class RemoteInterpreterServer extends Thread
 
   protected InterpreterOutput createInterpreterOutput(final String noteId, final String
       paragraphId, final String executionOwner) {
+    return createInterpreterOutput(
+        noteId, paragraphId, executionOwner, getExecutionCallbackFacade());
+  }
+
+  protected InterpreterOutput createInterpreterOutput(final String noteId, final String
+      paragraphId, final String executionOwner,
+      final RemoteInterpreterEventClient callbackClient) {
     return new InterpreterOutput(new InterpreterOutputListener() {
       @Override
       public void onUpdateAll(InterpreterOutput out) {
         try {
-          intpEventClient.onInterpreterOutputUpdateAll(
+          callbackClient.onInterpreterOutputUpdateAll(
               noteId, paragraphId, executionOwner, out.toInterpreterResultMessage());
         } catch (IOException e) {
           LOGGER.error(e.getMessage(), e);
@@ -1106,7 +1453,7 @@ public class RemoteInterpreterServer extends Thread
       public void onAppend(int index, InterpreterResultMessageOutput out, byte[] line) {
         String output = new String(line);
         LOGGER.debug("Output Append: {}", output);
-        intpEventClient.onInterpreterOutputAppend(
+        callbackClient.onInterpreterOutputAppend(
             noteId, paragraphId, index, executionOwner, output);
       }
 
@@ -1116,7 +1463,7 @@ public class RemoteInterpreterServer extends Thread
         try {
           output = new String(out.toByteArray());
           LOGGER.debug("Output Update for index {}: {}", index, output);
-          intpEventClient.onInterpreterOutputUpdate(
+          callbackClient.onInterpreterOutputUpdate(
               noteId, paragraphId, index, executionOwner, out.getType(), output);
         } catch (IOException e) {
           LOGGER.error(e.getMessage(), e);
@@ -1318,6 +1665,11 @@ public class RemoteInterpreterServer extends Thread
     DistributedResourcePool pool = requireResourcePool();
     InvokeResourceMethodEventMessage message =
         InvokeResourceMethodEventMessage.fromJson(invokeMessage);
+    try {
+      message.validate();
+    } catch (ClassNotFoundException e) {
+      throw ResourceResponseErrors.unavailable();
+    }
     Resource resource = pool.get(noteId, paragraphId, resourceName, false);
     if (resource == null || resource.get() == null) {
       return serializeResourceResponse(null);
@@ -1325,7 +1677,7 @@ public class RemoteInterpreterServer extends Thread
       try {
         Object o = resource.get();
         Object ret = ResourceResponseMethodInvoker.invoke(
-            o, message.methodName, message.getParamTypes(), message.params);
+            o, message.methodName, message.getParamTypes(), message.getValidatedParams());
         if (message.shouldPutResultIntoResourcePool()) {
           // if return resource name is specified,
           // then put result into resource pool

@@ -26,6 +26,7 @@ import org.slf4j.LoggerFactory;
 
 import jakarta.inject.Inject;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -38,7 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class AuthorizationService {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(AuthorizationService.class);
-  private static final Set<String> EMPTY_SET = new HashSet<>();
+  private static final Set<String> EMPTY_SET = Collections.emptySet();
 
   private final ZeppelinConfiguration zConf;
   private final ConfigStorage configStorage;
@@ -48,6 +49,8 @@ public class AuthorizationService {
 
   // cached note permission info. (noteId --> NoteAuth)
   private Map<String, NoteAuth> notesAuth = new ConcurrentHashMap<>();
+  private final Map<String, Long> noteAuthorizationRevisions = new ConcurrentHashMap<>();
+  private long roleAuthorizationRevision;
 
   @Inject
   public AuthorizationService(NoteManager noteManager, ZeppelinConfiguration zConf,
@@ -63,6 +66,7 @@ public class AuthorizationService {
           String noteId = entry.getKey();
           Map<String, Set<String>> permissions = entry.getValue();
           notesAuth.put(noteId, new NoteAuth(noteId, permissions, zConf));
+          noteAuthorizationRevisions.put(noteId, 1L);
         }
       }
 
@@ -70,6 +74,7 @@ public class AuthorizationService {
       for (String noteId : noteManager.getNotesInfo().keySet()) {
         if (!notesAuth.containsKey(noteId)) {
           notesAuth.put(noteId, new NoteAuth(noteId, zConf));
+          noteAuthorizationRevisions.put(noteId, 1L);
         }
       }
     } catch (IOException e) {
@@ -84,9 +89,10 @@ public class AuthorizationService {
    * @param subject
    * @throws IOException
    */
-  public void createNoteAuth(String noteId, AuthenticationInfo subject) {
+  public synchronized void createNoteAuth(String noteId, AuthenticationInfo subject) {
     NoteAuth noteAuth = new NoteAuth(noteId, subject, zConf);
     this.notesAuth.put(noteId, noteAuth);
+    incrementNoteAuthorizationRevision(noteId);
   }
 
   /**
@@ -98,8 +104,19 @@ public class AuthorizationService {
     configStorage.save(new NotebookAuthorizationInfoSaving(this.notesAuth));
   }
 
-  public void removeNoteAuth(String noteId) {
+  public synchronized void removeNoteAuth(String noteId) {
     this.notesAuth.remove(noteId);
+    incrementNoteAuthorizationRevision(noteId);
+  }
+
+  /** Monotonic generation used to invalidate in-flight interpreter callback authorizations. */
+  public synchronized String getAuthorizationRevision(String noteId) {
+    return noteAuthorizationRevisions.getOrDefault(noteId, 0L)
+        + ":" + roleAuthorizationRevision;
+  }
+
+  private void incrementNoteAuthorizationRevision(String noteId) {
+    noteAuthorizationRevisions.merge(noteId, 1L, Long::sum);
   }
 
   // skip empty user and remove the white space around user name.
@@ -137,52 +154,61 @@ public class AuthorizationService {
     clearPermission(noteId, true);
   }
 
-  public void setOwners(String noteId, Set<String> entities, boolean broadcast) throws IOException {
+  public synchronized void setOwners(String noteId, Set<String> entities, boolean broadcast)
+      throws IOException {
     entities = normalizeUsers(entities);
     NoteAuth noteAuth = notesAuth.get(noteId);
     if (noteAuth == null) {
       throw new IOException("No noteAuth found for noteId: " + noteId);
     }
     noteAuth.setOwners(entities);
+    incrementNoteAuthorizationRevision(noteId);
   }
 
-  public void setReaders(String noteId, Set<String> entities, boolean broadcast) throws IOException {
+  public synchronized void setReaders(String noteId, Set<String> entities, boolean broadcast)
+      throws IOException {
     entities = normalizeUsers(entities);
     NoteAuth noteAuth = notesAuth.get(noteId);
     if (noteAuth == null) {
       throw new IOException("No noteAuth found for noteId: " + noteId);
     }
     noteAuth.setReaders(entities);
+    incrementNoteAuthorizationRevision(noteId);
   }
 
-  public void setRunners(String noteId, Set<String> entities, boolean broadcast) throws IOException {
+  public synchronized void setRunners(String noteId, Set<String> entities, boolean broadcast)
+      throws IOException {
     entities = normalizeUsers(entities);
     NoteAuth noteAuth = notesAuth.get(noteId);
     if (noteAuth == null) {
       throw new IOException("No noteAuth found for noteId: " + noteId);
     }
     noteAuth.setRunners(entities);
+    incrementNoteAuthorizationRevision(noteId);
   }
 
-  public void setWriters(String noteId, Set<String> entities, boolean broadcast) throws IOException {
+  public synchronized void setWriters(String noteId, Set<String> entities, boolean broadcast)
+      throws IOException {
     entities = normalizeUsers(entities);
     NoteAuth noteAuth = notesAuth.get(noteId);
     if (noteAuth == null) {
       throw new IOException("No noteAuth found for noteId: " + noteId);
     }
     noteAuth.setWriters(entities);
+    incrementNoteAuthorizationRevision(noteId);
   }
 
-  public void setRoles(String user, Set<String> roles, boolean broadcast) {
+  public synchronized void setRoles(String user, Set<String> roles, boolean broadcast) {
     if (StringUtils.isBlank(user)) {
       LOGGER.warn("Setting roles for empty user");
       return;
     }
     roles = normalizeUsers(roles);
     userRoles.put(user, roles);
+    roleAuthorizationRevision++;
   }
 
-  public void clearPermission(String noteId, boolean broadcast) throws IOException {
+  public synchronized void clearPermission(String noteId, boolean broadcast) throws IOException {
     NoteAuth noteAuth = notesAuth.get(noteId);
     if (noteAuth == null) {
       throw new IOException("No noteAuth found for noteId: " + noteId);
@@ -191,6 +217,7 @@ public class AuthorizationService {
     noteAuth.setRunners(new HashSet<>());
     noteAuth.setWriters(new HashSet<>());
     noteAuth.setOwners(new HashSet<>());
+    incrementNoteAuthorizationRevision(noteId);
 
   }
 
@@ -200,7 +227,7 @@ public class AuthorizationService {
       LOGGER.warn("No noteAuth found for noteId: {}", noteId);
       return EMPTY_SET;
     }
-    return noteAuth.getOwners();
+    return new HashSet<>(noteAuth.getOwners());
   }
 
   public Set<String> getReaders(String noteId) {
@@ -209,7 +236,7 @@ public class AuthorizationService {
       LOGGER.warn("No noteAuth found for noteId: {}", noteId);
       return EMPTY_SET;
     }
-    return noteAuth.getReaders();
+    return new HashSet<>(noteAuth.getReaders());
   }
 
   public Set<String> getRunners(String noteId) {
@@ -218,7 +245,7 @@ public class AuthorizationService {
       LOGGER.warn("No noteAuth found for noteId: {}", noteId);
       return EMPTY_SET;
     }
-    return noteAuth.getRunners();
+    return new HashSet<>(noteAuth.getRunners());
   }
 
   public Set<String> getWriters(String noteId) {
@@ -227,11 +254,11 @@ public class AuthorizationService {
       LOGGER.warn("No noteAuth found for noteId: {}", noteId);
       return EMPTY_SET;
     }
-    return noteAuth.getWriters();
+    return new HashSet<>(noteAuth.getWriters());
   }
 
   public Set<String> getRoles(String user) {
-    return userRoles.getOrDefault(user, new HashSet<>());
+    return new HashSet<>(userRoles.getOrDefault(user, Collections.emptySet()));
   }
 
   public boolean isOwner(String noteId, Set<String> entities) {

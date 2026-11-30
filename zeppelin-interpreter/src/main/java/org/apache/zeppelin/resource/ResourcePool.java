@@ -24,11 +24,12 @@ package org.apache.zeppelin.resource;
  * strings, primitive wrappers, {@code ColumnDef.TYPE}, primitive arrays, and arrays whose declared
  * leaf component is {@code Object} or one of those concrete supported value classes and whose
  * elements are also supported, plus {@code Resource}/{@code ResourceId} handles,
- * {@code ColumnDef}, and {@code Row}. Arrays declared with another interface or superclass (for
- * example, {@code Serializable[]}) are not supported even when their current elements would be.
- * Collection implementations and other {@link java.io.Serializable} classes are not remote
- * response types. A non-serializable, unsupported, failed, timed-out, or over-limit remote
- * response fails with
+ * {@code ColumnDef}, {@code Row}, and the exact built-in {@link java.util.ArrayList} and
+ * {@link java.util.LinkedList} classes containing only supported values. Arrays declared with
+ * another interface or superclass (for example, {@code Serializable[]}) are not supported even
+ * when their current elements would be. Collection subclasses and other
+ * {@link java.io.Serializable} classes are not remote response types. A non-serializable,
+ * unsupported, failed, timed-out, or over-limit remote response fails with
  * {@link RemoteResourceResponseException}; it is not returned as a successful null value.
  */
 public interface ResourcePool {

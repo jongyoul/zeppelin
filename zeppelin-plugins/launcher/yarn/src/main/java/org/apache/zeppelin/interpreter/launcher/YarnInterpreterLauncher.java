@@ -22,6 +22,7 @@ import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,6 +65,9 @@ public class YarnInterpreterLauncher extends InterpreterLauncher {
     if (StringUtils.isNotBlank(context.getIntpEventCallbackToken())) {
       env.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV,
           context.getIntpEventCallbackToken());
+    }
+    if (StringUtils.isNotBlank(context.getIntpCommandToken())) {
+      env.put(InterpreterRpcSasl.COMMAND_TOKEN_ENV, context.getIntpCommandToken());
     }
     env.put("ZEPPELIN_INTERPRETER_LAUNCHER", "yarn");
     return env;

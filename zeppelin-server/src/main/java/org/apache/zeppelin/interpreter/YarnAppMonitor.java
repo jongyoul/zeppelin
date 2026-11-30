@@ -83,6 +83,8 @@ public class YarnAppMonitor {
                       LOGGER.info("Remove {} from YarnAppMonitor, because its state is {}", appId,
                               appReport.getYarnApplicationState());
                     } else if (appReport.getYarnApplicationState() == YarnApplicationState.FINISHED) {
+                      interpreterManagedProcess.processStopped(
+                          "Yarn application finished: " + appId);
                       iter.remove();
                       LOGGER.info("Remove {} from YarnAppMonitor, because its state is {}", appId,
                               appReport.getYarnApplicationState());
@@ -106,6 +108,28 @@ public class YarnAppMonitor {
 
   public void addYarnApp(ApplicationId appId, RemoteInterpreterManagedProcess interpreterManagedProcess) {
     LOGGER.info("Add {} to YarnAppMonitor", appId);
-    this.apps.put(appId, interpreterManagedProcess);
+    if (apps != null) {
+      this.apps.put(appId, interpreterManagedProcess);
+    }
+  }
+
+  public String getApplicationIdentity(
+      ApplicationId appId, RemoteInterpreterManagedProcess interpreterManagedProcess) {
+    if (appId == null || apps == null || apps.get(appId) != interpreterManagedProcess
+        || yarnClient == null) {
+      return null;
+    }
+    try {
+      ApplicationReport report = yarnClient.getApplicationReport(appId);
+      YarnApplicationState state = report.getYarnApplicationState();
+      if ((state != YarnApplicationState.ACCEPTED && state != YarnApplicationState.RUNNING)
+          || report.getCurrentApplicationAttemptId() == null) {
+        return null;
+      }
+      return "yarn:" + appId + ":" + report.getCurrentApplicationAttemptId();
+    } catch (Exception e) {
+      LOGGER.warn("Unable to verify Yarn application identity {}", appId, e);
+      return null;
+    }
   }
 }

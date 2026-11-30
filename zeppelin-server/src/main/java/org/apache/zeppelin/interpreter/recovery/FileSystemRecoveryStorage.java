@@ -18,6 +18,7 @@
 package org.apache.zeppelin.interpreter.recovery;
 
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.InterpreterSetting;
 import org.apache.zeppelin.interpreter.InterpreterSettingManager;
@@ -33,15 +34,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-
 /**
  * Hadoop compatible FileSystem based RecoveryStorage implementation.
  * All the running interpreter process info will be save into files on hdfs.
  * Each interpreter setting will have one file.
  *
-   * Recovery records include the interpreter command endpoint and the callback credential and
-   * endpoint needed to prove process identity after a server restart. Files are owner-readable
-   * and owner-writable because the callback credential is secret.
+ * Recovery records contain only a provider-observed local process locator. Surviving interpreter
+ * JVMs are retired after restart rather than rebound to the new server incarnation. Files remain
+ * owner-readable and owner-writable so older credential-bearing records are never accepted from
+ * a less restrictive path during a rolling upgrade.
  */
 public class FileSystemRecoveryStorage extends RecoveryStorage {
 
@@ -84,6 +85,11 @@ public class FileSystemRecoveryStorage extends RecoveryStorage {
     Path recoveryFile = new Path(recoveryDir, interpreterSettingName + ".recovery");
     fs.writeFile(recoveryData, recoveryFile, true,
         EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+    FsPermission actual = fs.getFs().getFileStatus(recoveryFile).getPermission();
+    FsPermission expected = FsPermission.createImmutable((short) 0600);
+    if (!expected.equals(actual)) {
+      throw new IOException("Recovery storage did not preserve owner-only permissions");
+    }
   }
 
   @Override
@@ -92,6 +98,10 @@ public class FileSystemRecoveryStorage extends RecoveryStorage {
     List<Path> paths = fs.list(new Path(recoveryDir + "/*.recovery"));
 
     for (Path path : paths) {
+      FsPermission actual = fs.getFs().getFileStatus(path).getPermission();
+      if (!FsPermission.createImmutable((short) 0600).equals(actual)) {
+        throw new IOException("Refusing recovery metadata without owner-only permissions");
+      }
       String fileName = path.getName();
       String interpreterSettingName = fileName.substring(0,
           fileName.length() - ".recovery".length());

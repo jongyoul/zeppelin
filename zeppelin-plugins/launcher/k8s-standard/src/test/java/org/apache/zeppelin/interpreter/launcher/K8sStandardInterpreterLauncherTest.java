@@ -22,10 +22,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.Properties;
 
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.InterpreterOption;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -63,6 +65,7 @@ class K8sStandardInterpreterLauncherTest {
             0,
             "host");
     context.setIntpEventCallbackToken("callback-token");
+    context.setIntpCommandToken("command-token");
 
     // when
     InterpreterClient client = launcher.launch(context);
@@ -70,8 +73,12 @@ class K8sStandardInterpreterLauncherTest {
     // then
     assertTrue(client instanceof K8sRemoteInterpreterProcess);
     K8sRemoteInterpreterProcess process = (K8sRemoteInterpreterProcess) client;
-    assertEquals("callback-token",
-        process.getEnv().get(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV));
+    assertFalse(process.getEnv().containsKey(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV));
+    assertFalse(process.getEnv().containsKey(InterpreterRpcSasl.COMMAND_TOKEN_ENV));
+    Map<String, String> podEnvironment = (Map<String, String>) process
+        .getTemplateBindings("user1").get("zeppelin.k8s.envs");
+    assertFalse(podEnvironment.containsKey(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV));
+    assertFalse(podEnvironment.containsKey(InterpreterRpcSasl.COMMAND_TOKEN_ENV));
     process.close();
   }
 

@@ -18,6 +18,9 @@
 package org.apache.zeppelin.interpreter.remote;
 
 import org.apache.thrift.TException;
+import org.apache.thrift.protocol.TBinaryProtocol;
+import org.apache.thrift.transport.TSocket;
+import org.apache.thrift.transport.TTransport;
 import org.apache.zeppelin.interpreter.Interpreter;
 import org.apache.zeppelin.interpreter.InterpreterContext;
 import org.apache.zeppelin.interpreter.InterpreterException;
@@ -26,18 +29,31 @@ import org.apache.zeppelin.interpreter.LazyOpenInterpreter;
 import org.apache.zeppelin.interpreter.thrift.InterpreterRPCException;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterContext;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResult;
+import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterService;
 import org.apache.zeppelin.resource.ResourceId;
 import org.apache.zeppelin.resource.ResourceResponseDeserializer;
 import org.apache.zeppelin.resource.ResourceResponseErrors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -48,10 +64,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
@@ -62,6 +79,226 @@ import static org.mockito.Mockito.verify;
 class RemoteInterpreterServerTest {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterServerTest.class);
+  @Test
+  void launchGateBlocksUntilDurableReleaseAndConsumesGate(
+      @TempDir Path temporaryDirectory) throws Exception {
+    Path gate = temporaryDirectory.resolve("release");
+    Thread releaser = new Thread(() -> {
+      try {
+        Thread.sleep(25);
+        Files.writeString(gate, "release\n", StandardCharsets.UTF_8);
+      } catch (Exception e) {
+        throw new RuntimeException(e);
+      }
+    });
+    releaser.start();
+
+    RemoteInterpreterServer.awaitLaunchRelease(gate, 1_000);
+    releaser.join();
+
+    assertFalse(Files.exists(gate));
+  }
+
+  @Test
+  void launchGateFailsClosedWithoutDurableRelease(
+      @TempDir Path temporaryDirectory) {
+    Path gate = temporaryDirectory.resolve("release");
+
+    assertThrows(IOException.class,
+        () -> RemoteInterpreterServer.awaitLaunchRelease(gate, 20));
+    assertFalse(Files.exists(gate));
+  }
+
+  @Test
+  void launchGateRejectsMalformedRelease(
+      @TempDir Path temporaryDirectory) throws Exception {
+    Path gate = temporaryDirectory.resolve("release");
+    Files.writeString(gate, "continue\n", StandardCharsets.UTF_8);
+
+    assertThrows(IOException.class,
+        () -> RemoteInterpreterServer.awaitLaunchRelease(gate, 1_000));
+  }
+
+  @Test
+  void bootstrapCredentialsRequireOwnerOnlyFileAndAreConsumed(
+      @TempDir Path temporaryDirectory) throws Exception {
+    Path credential = temporaryDirectory.resolve("credential");
+    assumeTrue(Files.getFileAttributeView(
+        credential.getParent(), PosixFileAttributeView.class) != null);
+    String callback = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    String command = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    Files.writeString(credential, callback + "\n" + command + "\n", StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(credential,
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+
+    RemoteInterpreterServer.BootstrapCredentials loaded =
+        RemoteInterpreterServer.loadBootstrapCredentials(
+            Map.of(InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV,
+                credential.toString()), credential);
+
+    assertEquals(callback, loaded.callbackToken);
+    assertEquals(command, loaded.commandToken);
+    assertFalse(Files.exists(credential));
+  }
+
+  @Test
+  void downloaderReadsReservedCredentialFileWithoutConsumingIt(
+      @TempDir Path temporaryDirectory) throws Exception {
+    Path credential = temporaryDirectory.resolve("credential");
+    assumeTrue(Files.getFileAttributeView(
+        credential.getParent(), PosixFileAttributeView.class) != null);
+    String callback = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    String command = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+    Files.writeString(credential, callback + "\n" + command + "\n", StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(credential,
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+
+    assertEquals(callback, RemoteInterpreterDownloader.loadCallbackCredential(
+        Map.of(InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV, credential.toString())));
+    assertTrue(Files.exists(credential));
+  }
+
+  @Test
+  void bootstrapCredentialsRejectEnvironmentBearersBeforeReadingFile(
+      @TempDir Path temporaryDirectory) {
+    Path credential = temporaryDirectory.resolve("credential");
+
+    assertThrows(IOException.class, () -> RemoteInterpreterServer.loadBootstrapCredentials(
+        Map.of(
+            RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV,
+            "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+            InterpreterRpcSasl.COMMAND_TOKEN_ENV,
+            "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"), credential));
+  }
+
+  @Test
+  void everyCommandRpcRejectsRawClientsBeforeHandlerDispatch() throws Exception {
+    String bootstrapToken = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    RemoteInterpreterServer server = new RemoteInterpreterServer(
+        "localhost", RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(),
+        ":", "groupId", true, bootstrapToken,
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", false);
+    server.start();
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (!server.isRunning() && System.currentTimeMillis() < deadline) {
+      Thread.sleep(50);
+    }
+    assertTrue(server.isRunning());
+
+    RemoteInterpreterContext context = new RemoteInterpreterContext();
+    List<RawCommand> commands = List.of(
+        client -> client.createInterpreter(
+            "groupId", "session", "class", Collections.emptyMap(), "user"),
+        client -> client.init(Collections.emptyMap()),
+        client -> client.open("session", "class"),
+        client -> client.close("session", "class"),
+        client -> client.reconnect("localhost", 12345),
+        client -> client.interpret("session", "class", "code", context),
+        client -> client.cancel("session", "class", context),
+        client -> client.getProgress("session", "class", context),
+        client -> client.getFormType("session", "class"),
+        client -> client.completion("session", "class", "", 0, context),
+        RemoteInterpreterService.Client::shutdown,
+        client -> client.getStatus("session", "job"),
+        RemoteInterpreterService.Client::resourcePoolGetAll,
+        client -> client.resourceGet("session", "paragraph", "resource"),
+        client -> client.resourceRemove("session", "paragraph", "resource"),
+        client -> client.resourceInvokeMethod(
+            "session", "paragraph", "resource", "{}"),
+        client -> client.angularObjectUpdate("name", "session", "paragraph", "{}"),
+        client -> client.angularObjectAdd("name", "session", "paragraph", "{}"),
+        client -> client.angularObjectRemove("name", "session", "paragraph"),
+        client -> client.angularRegistryPush("{}"));
+    assertEquals(RemoteInterpreterService.Iface.class.getDeclaredMethods().length,
+        commands.size());
+    for (RawCommand command : commands) {
+      assertRawCommandRejected(server, command);
+    }
+    assertNull(server.getProperties());
+
+    TSocket authenticatedSocket = new TSocket("localhost", server.getPort(), 2_000);
+    TTransport authenticated = InterpreterRpcSasl.clientTransport(
+        authenticatedSocket, "groupId",
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
+    try {
+      authenticated.open();
+      RemoteInterpreterService.Client client =
+          new RemoteInterpreterService.Client(new TBinaryProtocol(authenticated));
+      client.init(Collections.emptyMap());
+      assertNotNull(server.getProperties());
+      client.shutdown();
+    } finally {
+      authenticated.close();
+    }
+  }
+
+  private static void assertRawCommandRejected(
+      RemoteInterpreterServer server, RawCommand command) throws Exception {
+    TSocket rawSocket = new TSocket("localhost", server.getPort(), 2_000);
+    try {
+      rawSocket.open();
+      RemoteInterpreterService.Client raw =
+          new RemoteInterpreterService.Client(new TBinaryProtocol(rawSocket));
+      assertThrows(Exception.class, () -> command.call(raw));
+    } finally {
+      rawSocket.close();
+    }
+  }
+
+  @FunctionalInterface
+  private interface RawCommand {
+    void call(RemoteInterpreterService.Client client) throws Exception;
+  }
+
+  @Test
+  void stolenInterpreterContextCannotRouteAnotherExecutionCredential() throws Exception {
+    RemoteInterpreterServer server = new RemoteInterpreterServer(
+        "localhost", RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(),
+        ":", "groupId", true);
+    RemoteInterpreterEventClient victimClient = mock(RemoteInterpreterEventClient.class);
+
+    Method facadeMethod = RemoteInterpreterServer.class.getDeclaredMethod(
+        "getExecutionCallbackFacade");
+    facadeMethod.setAccessible(true);
+    RemoteInterpreterEventClient facade =
+        (RemoteInterpreterEventClient) facadeMethod.invoke(server);
+    InterpreterContext victimContext = InterpreterContext.builder()
+        .setNoteId("victim-note")
+        .setParagraphId("victim-paragraph")
+        .setIntpEventClient(facade)
+        .build();
+
+    Class<?> bindingClass = Class.forName(
+        RemoteInterpreterServer.class.getName() + "$ExecutionCallbackBinding");
+    Constructor<?> constructor = bindingClass.getDeclaredConstructor(
+        RemoteInterpreterEventClient.class);
+    constructor.setAccessible(true);
+    Object binding = constructor.newInstance(victimClient);
+    Field ownerThread = bindingClass.getDeclaredField("ownerThread");
+    ownerThread.setAccessible(true);
+    ownerThread.set(binding, new Thread("victim-execution-thread"));
+
+    Field clientsField = RemoteInterpreterServer.class.getDeclaredField(
+        "executionCallbackClients");
+    clientsField.setAccessible(true);
+    Map<InterpreterContext, Object> clients =
+        (Map<InterpreterContext, Object>) clientsField.get(server);
+    clients.put(victimContext, binding);
+
+    try {
+      InterpreterContext.set(victimContext);
+      assertThrows(IllegalStateException.class,
+          () -> victimContext.getIntpEventClient().getParagraphList(
+              "attacker", "victim-note"));
+      verify(victimClient, never()).getParagraphList(anyString(), anyString());
+
+      ownerThread.set(binding, Thread.currentThread());
+      victimContext.getIntpEventClient().getParagraphList("victim", "victim-note");
+      verify(victimClient).getParagraphList("victim", "victim-note");
+    } finally {
+      InterpreterContext.remove();
+    }
+  }
 
   @Test
   void testStartStop() throws Exception {
@@ -140,6 +377,17 @@ class RemoteInterpreterServerTest {
         () -> server.resourceInvokeMethod(
             "note", "paragraph", "reflectionFailure", invocation.toJson()));
     assertEquals(ResourceResponseErrors.UNAVAILABLE_MESSAGE, reflectionFailure.getErrorMessage());
+
+    InvokeResourceMethodEventMessage oversizedInvocation =
+        new InvokeResourceMethodEventMessage(
+            ResourceId.fromJson("{\"resourcePoolId\":\"groupId\",\"name\":\"reflectionFailure\","
+                + "\"noteId\":\"note\",\"paragraphId\":\"paragraph\"}"),
+            "startsWith", new Class[] {String.class},
+            new Object[] {"x".repeat(1024 * 1024 + 1)}, null);
+    InterpreterRPCException oversizedParameter = assertThrows(InterpreterRPCException.class,
+        () -> server.resourceInvokeMethod(
+            "note", "paragraph", "reflectionFailure", oversizedInvocation.toJson()));
+    assertEquals(ResourceResponseErrors.UNAVAILABLE_MESSAGE, oversizedParameter.getErrorMessage());
   }
 
   @Test
@@ -238,72 +486,50 @@ class RemoteInterpreterServerTest {
   }
 
   @Test
-  void testInitKeepsReconnectedEventClient() throws Exception {
+  void reconnectRequiresCoordinatedProcessRestart() throws Exception {
     RemoteInterpreterEventClient initialClient = mock(RemoteInterpreterEventClient.class);
-    RemoteInterpreterEventClient reconnectedClient = mock(RemoteInterpreterEventClient.class);
-    AtomicInteger createdClients = new AtomicInteger();
     RemoteInterpreterServer server = new RemoteInterpreterServer("localhost",
         RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":", "groupId",
-        false, "callback-token", false) {
+        false, "callback-token",
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", false) {
       @Override
       RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
                                                                  int eventServerPort,
                                                                  int connectionPoolSize) {
-        return createdClients.getAndIncrement() == 0 ? initialClient : reconnectedClient;
+        return initialClient;
       }
     };
     Map<String, String> properties = new HashMap<>();
     properties.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY, "groupId");
     properties.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY, "untrusted-token");
     properties.put("zeppelin.interpreter.connection.poolsize", "1");
+    properties.put(InterpreterRpcSasl.PROTOCOL_VERSION_PROPERTY,
+        InterpreterRpcSasl.PROTOCOL_VERSION);
     server.init(properties);
     assertSame(initialClient, server.intpEventClient);
 
-    server.reconnect("localhost",
-        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces());
-    assertNotSame(initialClient, reconnectedClient);
-    assertSame(reconnectedClient, server.intpEventClient);
-    verify(reconnectedClient).registerInterpreterProcess(argThat(info ->
-        info.getInterpreterGroupId().equals("groupId")
-            && info.getHost() != null
-            && !info.getHost().isEmpty()
-            && info.getPort() == server.getPort()));
-
-    server.init(properties);
-    assertSame(reconnectedClient, server.intpEventClient);
-    reconnectedClient.close();
-  }
-
-  @Test
-  void testFailedReconnectKeepsPreviousEventClient() throws Exception {
-    RemoteInterpreterEventClient initialClient = mock(RemoteInterpreterEventClient.class);
-    RemoteInterpreterEventClient failedReplacement = mock(RemoteInterpreterEventClient.class);
-    doThrow(new RuntimeException("callback proof failed"))
-        .when(failedReplacement).registerInterpreterProcess(
-            org.mockito.ArgumentMatchers.any());
-    AtomicInteger createdClients = new AtomicInteger();
-    RemoteInterpreterServer server = new RemoteInterpreterServer("localhost",
-        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":", "groupId",
-        false, "callback-token", false) {
-      @Override
-      RemoteInterpreterEventClient createInterpreterEventClient(String eventServerHost,
-                                                                 int eventServerPort,
-                                                                 int connectionPoolSize) {
-        return createdClients.getAndIncrement() == 0 ? initialClient : failedReplacement;
-      }
-    };
-    Map<String, String> properties = new HashMap<>();
-    properties.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY, "groupId");
-    properties.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_PROPERTY, "untrusted-token");
-    properties.put("zeppelin.interpreter.connection.poolsize", "1");
-    server.init(properties);
-
-    assertThrows(InterpreterRPCException.class, () -> server.reconnect("localhost",
+    assertThrows(InterpreterRPCException.class, () -> server.reconnect(
+        "localhost",
         RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces()));
 
     assertSame(initialClient, server.intpEventClient);
-    verify(failedReplacement).close();
     verify(initialClient, never()).close();
+  }
+
+  @Test
+  void productionInitRejectsMissingOrMismatchedSecurityProtocol() throws Exception {
+    RemoteInterpreterServer server = new RemoteInterpreterServer(
+        "localhost", RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(),
+        ":", "groupId", false,
+        "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", false);
+    Map<String, String> missing = new HashMap<>();
+    missing.put(RemoteInterpreterEventClient.INTERPRETER_GROUP_PROPERTY, "groupId");
+    assertThrows(InterpreterRPCException.class, () -> server.init(missing));
+
+    Map<String, String> mismatched = new HashMap<>(missing);
+    mismatched.put(InterpreterRpcSasl.PROTOCOL_VERSION_PROPERTY, "legacy");
+    assertThrows(InterpreterRPCException.class, () -> server.init(mismatched));
   }
 
   private void startRemoteInterpreterServer(RemoteInterpreterServer server, int timeout)

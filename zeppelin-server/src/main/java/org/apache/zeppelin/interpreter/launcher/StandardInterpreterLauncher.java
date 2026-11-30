@@ -25,6 +25,7 @@ import org.apache.zeppelin.interpreter.InterpreterOption;
 import org.apache.zeppelin.interpreter.InterpreterRunner;
 import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
 import org.apache.zeppelin.interpreter.remote.ExecRemoteInterpreterProcess;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterRunningProcess;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
@@ -82,6 +83,66 @@ public class StandardInterpreterLauncher extends InterpreterLauncher {
     }
   }
 
+  @Override
+  public InterpreterProcessLaunchReservation reserveLaunch(InterpreterLaunchContext context)
+      throws IOException {
+    InterpreterClient candidate = launchDirectly(context);
+    if (!(candidate instanceof ExecRemoteInterpreterProcess)) {
+      throw new IOException("Existing interpreter processes cannot use reserved secure launch");
+    }
+    ExecRemoteInterpreterProcess process = (ExecRemoteInterpreterProcess) candidate;
+    process.setCommandToken(context.getIntpCommandToken());
+    InterpreterProcessLaunchIdentity identity = process.prepareStart(context.getUserName());
+    return new InterpreterProcessLaunchReservation() {
+      private boolean released;
+      private boolean aborted;
+
+      @Override
+      public InterpreterClient getInterpreterClient() {
+        return process;
+      }
+
+      @Override
+      public InterpreterProcessLaunchIdentity getIdentity() {
+        return identity;
+      }
+
+      @Override
+      public long getAbsoluteDeadlineNanos() {
+        return process.getReservedLaunchDeadlineNanos();
+      }
+
+      @Override
+      public long getAdmissionDeadlineNanos() {
+        return process.getReservedAdmissionDeadlineNanos();
+      }
+
+      @Override
+      public boolean isIdentityCurrent() {
+        return process.isPreparedLaunchIdentityCurrent(identity.getLocator());
+      }
+
+      @Override
+      public synchronized void release() throws IOException {
+        if (aborted) {
+          throw new IOException("Interpreter launch reservation was aborted");
+        }
+        if (!released) {
+          process.releasePreparedStart();
+          released = true;
+        }
+      }
+
+      @Override
+      public synchronized void abort() throws IOException {
+        if (!released && !aborted) {
+          aborted = true;
+          process.abortPreparedStart();
+        }
+      }
+    };
+  }
+
   public Map<String, String> buildEnvFromProperties(InterpreterLaunchContext context) throws IOException {
     Map<String, String> env = EnvironmentUtils.getProcEnvironment();
     for (Map.Entry<Object,Object> entry : context.getProperties().entrySet()) {
@@ -96,6 +157,9 @@ public class StandardInterpreterLauncher extends InterpreterLauncher {
     if (StringUtils.isNotBlank(context.getIntpEventCallbackToken())) {
       env.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV,
           context.getIntpEventCallbackToken());
+    }
+    if (StringUtils.isNotBlank(context.getIntpCommandToken())) {
+      env.put(InterpreterRpcSasl.COMMAND_TOKEN_ENV, context.getIntpCommandToken());
     }
     return env;
   }

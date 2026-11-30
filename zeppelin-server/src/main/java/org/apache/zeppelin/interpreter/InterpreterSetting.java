@@ -36,11 +36,17 @@ import org.apache.zeppelin.dep.Dependency;
 import org.apache.zeppelin.dep.DependencyResolver;
 import org.apache.zeppelin.display.AngularObjectRegistry;
 import org.apache.zeppelin.display.AngularObjectRegistryListener;
+import org.apache.zeppelin.interpreter.lifecycle.IdleInterpreterReclaimer;
+import org.apache.zeppelin.interpreter.launcher.InterpreterLaunchCapability;
 import org.apache.zeppelin.interpreter.launcher.InterpreterLaunchContext;
 import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
 import org.apache.zeppelin.interpreter.launcher.InterpreterLauncher;
+import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchIdentity;
+import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchReservation;
+import org.apache.zeppelin.interpreter.launcher.InterpreterProcessRetirementService;
 import org.apache.zeppelin.interpreter.recovery.NullRecoveryStorage;
 import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteAngularObjectRegistry;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreter;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
@@ -802,6 +808,187 @@ public class InterpreterSetting {
     }
   }
 
+  /**
+   * Side-effect-free explicit-session launch preflight. This method deliberately does not load a
+   * launcher plugin, inspect the filesystem, contact a provider, or construct a process object.
+   */
+  public InterpreterLaunchCapability getReservedLaunchCapability(Properties properties) {
+    if (option.isExistingProcess()) {
+      return InterpreterLaunchCapability.unsupported(
+          "Existing interpreter processes do not support reserved secure launch");
+    }
+    if (option.isUserImpersonate()) {
+      return InterpreterLaunchCapability.unsupported(
+          "Interpreter impersonation does not support reserved secure launch");
+    }
+    if (interpreterRunner != null) {
+      return InterpreterLaunchCapability.unsupported(
+          "Custom interpreter runners do not support reserved secure launch");
+    }
+    if (zConf.getRunMode() != ZeppelinConfiguration.RUN_MODE.LOCAL) {
+      return InterpreterLaunchCapability.unsupported(
+          "Container and pod launchers do not support reserved secure launch");
+    }
+    if (System.getProperty("os.name", "").startsWith("Windows")) {
+      return InterpreterLaunchCapability.unsupported(
+          "Reserved secure launch is unavailable on Windows");
+    }
+    String configuredLauncher = properties.getProperty("zeppelin.interpreter.launcher");
+    if (StringUtils.isNotBlank(configuredLauncher)) {
+      return InterpreterLaunchCapability.unsupported(
+          "Custom and YARN launchers do not support reserved secure launch");
+    }
+    if ("spark".equals(group)) {
+      String master = properties.getProperty("spark.master", "local[*]");
+      String deployMode = properties.getProperty("spark.submit.deployMode", "client");
+      if (master.toLowerCase(java.util.Locale.ROOT).startsWith("yarn")
+          || "cluster".equalsIgnoreCase(deployMode)) {
+        return InterpreterLaunchCapability.unsupported(
+            "Spark YARN and cluster deploy modes do not support reserved secure launch");
+      }
+    }
+    if ("flink".equals(group)) {
+      String mode = properties.getProperty("flink.execution.mode");
+      if (!"local".equalsIgnoreCase(mode) && !"remote".equalsIgnoreCase(mode)) {
+        return InterpreterLaunchCapability.unsupported(
+            "Flink YARN and application modes do not support reserved secure launch");
+      }
+    }
+    return InterpreterLaunchCapability.supported(
+        InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
+  }
+
+  /**
+   * Creates a gated local interpreter reservation for an explicit session. The caller must first
+   * durably store the returned identity and only then invoke {@link
+   * InterpreterProcessLaunchReservation#release()}.
+   */
+  public synchronized InterpreterProcessLaunchReservation reserveInterpreterProcess(
+      String interpreterGroupId, String userName, Properties properties) throws IOException {
+    // This must remain the first operation: unsupported providers fail before plugin construction,
+    // process factories, credential issuance, filesystem access, or provider I/O.
+    getReservedLaunchCapability(properties).requireSupported();
+
+    InterpreterLauncher launcher = createLauncher(properties);
+    String callbackToken = interpreterEventServer.issueCallbackToken(interpreterGroupId);
+    String commandToken = InterpreterRpcSasl.newCommandToken();
+    InterpreterLaunchContext launchContext = new InterpreterLaunchContext(
+        properties, option, interpreterRunner, userName, interpreterGroupId, id, group, name,
+        interpreterEventServer.getPort(), interpreterEventServer.getHost());
+    launchContext.setIntpEventCallbackToken(callbackToken);
+    launchContext.setIntpCommandToken(commandToken);
+    InterpreterProcessLaunchReservation providerReservation = null;
+    try {
+      providerReservation = launcher.reserveLaunch(launchContext);
+      if (!(providerReservation.getInterpreterClient() instanceof RemoteInterpreterProcess)) {
+        throw new IOException("Reserved launcher returned an incompatible interpreter client");
+      }
+      RemoteInterpreterProcess process =
+          (RemoteInterpreterProcess) providerReservation.getInterpreterClient();
+      InterpreterProcessLaunchIdentity identity = providerReservation.getIdentity();
+      if (identity == null
+          || !StringUtils.equals(interpreterGroupId, identity.getInterpreterGroupId())
+          || !StringUtils.equals(process.getIncarnationId(), identity.getIncarnationId())
+          || !StringUtils.equals(identity.getLocator(), process.getProviderIdentity())
+          || !providerReservation.isIdentityCurrent()) {
+        throw new IOException("Reserved interpreter provider identity is inconsistent");
+      }
+      interpreterEventServer.bindCallbackCredential(interpreterGroupId, callbackToken, process);
+      process.setTerminationListener(() -> {
+        interpreterEventServer.revokeCallbackToken(interpreterGroupId, callbackToken);
+        try {
+          recoveryStorage.onInterpreterClientStop(process);
+        } catch (IOException e) {
+          LOGGER.warn("Fail to remove terminated interpreter process from recovery storage", e);
+        }
+      });
+      InterpreterProcessLaunchReservation reservation = providerReservation;
+      return new InterpreterProcessLaunchReservation() {
+        private boolean released;
+        private boolean aborted;
+
+        @Override
+        public InterpreterClient getInterpreterClient() {
+          return process;
+        }
+
+        @Override
+        public InterpreterProcessLaunchIdentity getIdentity() {
+          return identity;
+        }
+
+        @Override
+        public long getAbsoluteDeadlineNanos() {
+          return reservation.getAbsoluteDeadlineNanos();
+        }
+
+        @Override
+        public long getAdmissionDeadlineNanos() {
+          return reservation.getAdmissionDeadlineNanos();
+        }
+
+        @Override
+        public boolean isIdentityCurrent() {
+          return reservation.isIdentityCurrent();
+        }
+
+        @Override
+        public synchronized void release() throws IOException {
+          if (aborted) {
+            throw new IOException("Interpreter launch reservation was aborted");
+          }
+          if (released) {
+            return;
+          }
+          try {
+            reservation.release();
+            process.initBeforeDeadline(zConf, interpreterGroupId,
+                IdleInterpreterReclaimer.processConfigurationOverrides(
+                    zConf, InterpreterSetting.this),
+                reservation.getAdmissionDeadlineNanos());
+            released = true;
+          } catch (IOException | RuntimeException e) {
+            aborted = true;
+            interpreterEventServer.revokeCallbackToken(interpreterGroupId, callbackToken);
+            try {
+              new InterpreterProcessRetirementService().retire(
+                  identity, reservation.getAbsoluteDeadlineNanos());
+            } catch (IOException retirementFailure) {
+              e.addSuppressed(retirementFailure);
+            }
+            if (e instanceof IOException) {
+              throw (IOException) e;
+            }
+            throw e;
+          }
+        }
+
+        @Override
+        public synchronized void abort() throws IOException {
+          if (released || aborted) {
+            return;
+          }
+          aborted = true;
+          try {
+            reservation.abort();
+          } finally {
+            interpreterEventServer.revokeCallbackToken(interpreterGroupId, callbackToken);
+          }
+        }
+      };
+    } catch (IOException | RuntimeException e) {
+      if (providerReservation != null) {
+        try {
+          providerReservation.abort();
+        } catch (IOException abortFailure) {
+          e.addSuppressed(abortFailure);
+        }
+      }
+      interpreterEventServer.revokeCallbackToken(interpreterGroupId, callbackToken);
+      throw e;
+    }
+  }
+
   private boolean isRunningOnKubernetes() {
     return zConf.getRunMode() == ZeppelinConfiguration.RUN_MODE.K8S;
   }
@@ -861,32 +1048,50 @@ public class InterpreterSetting {
     InterpreterClient recoveredClient = zConf.isRecoveryEnabled()
         ? recoveryStorage.getInterpreterClient(interpreterGroupId) : null;
     boolean reusableRecoveryCredential = recoveredClient != null && recoveredClient.isRunning();
+    String commandToken = reusableRecoveryCredential
+        && recoveredClient instanceof RemoteInterpreterProcess
+        ? ((RemoteInterpreterProcess) recoveredClient).getCommandToken() : null;
     boolean installedLaunchCredential = false;
     if (!reusableRecoveryCredential) {
       if (option.isExistingProcess()) {
         String tokenVariable =
             RemoteInterpreterEventClient.existingProcessTokenEnvironmentVariable(interpreterGroupId);
+        String commandTokenVariable =
+            InterpreterRpcSasl.existingProcessCommandTokenEnvironmentVariable(interpreterGroupId);
         callbackToken = System.getenv(tokenVariable);
+        commandToken = System.getenv(commandTokenVariable);
         if (callbackToken == null || !callbackToken.matches("[A-Za-z0-9_-]{43}")) {
           throw new IOException("Externally managed interpreters require a distinct 32-byte "
               + "base64url callback credential in " + tokenVariable + " on the Zeppelin server "
-              + "and " + RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV + " on the interpreter");
+              + "and an owner-only two-line bootstrap credential file on the interpreter");
+        }
+        if (commandToken == null || !commandToken.matches("[A-Za-z0-9_-]{43}")) {
+          throw new IOException("Externally managed interpreters require a distinct 32-byte "
+              + "base64url command credential in " + commandTokenVariable
+              + " on the Zeppelin server and the same owner-only bootstrap credential file "
+              + "on the interpreter");
         }
         interpreterEventServer.registerCallbackToken(interpreterGroupId, callbackToken);
       } else {
         callbackToken = interpreterEventServer.issueCallbackToken(interpreterGroupId);
+        commandToken = InterpreterRpcSasl.newCommandToken();
       }
       installedLaunchCredential = true;
     } else if (StringUtils.isBlank(callbackToken)) {
       throw new IOException("Recovered interpreter callback credential is unavailable");
+    } else if (StringUtils.isBlank(commandToken)) {
+      throw new IOException("Recovered interpreter command credential is unavailable");
     }
     InterpreterLaunchContext launchContext = new
         InterpreterLaunchContext(properties, option, interpreterRunner, userName,
         interpreterGroupId, id, group, name, interpreterEventServer.getPort(),
         interpreterEventServer.getHost());
     launchContext.setIntpEventCallbackToken(callbackToken);
+    launchContext.setIntpCommandToken(commandToken);
     try {
       RemoteInterpreterProcess process = (RemoteInterpreterProcess) launcher.launch(launchContext);
+      process.setCommandToken(commandToken);
+      interpreterEventServer.bindCallbackCredential(interpreterGroupId, callbackToken, process);
       String launchedCallbackToken = callbackToken;
       process.setTerminationListener(() -> {
         interpreterEventServer.revokeCallbackToken(

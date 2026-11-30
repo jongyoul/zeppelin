@@ -38,6 +38,7 @@ import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
 import org.slf4j.Logger;
@@ -62,6 +63,8 @@ public class SparkInterpreterLauncher extends StandardInterpreterLauncher {
   @Override
   public Map<String, String> buildEnvFromProperties(InterpreterLaunchContext context) throws IOException {
     Map<String, String> env = super.buildEnvFromProperties(context);
+    String launchCallbackToken = env.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+    String launchCommandToken = env.remove(InterpreterRpcSasl.COMMAND_TOKEN_ENV);
     Properties sparkProperties = new Properties();
     String spMaster = getSparkMaster(context);
     if (spMaster != null) {
@@ -86,12 +89,6 @@ public class SparkInterpreterLauncher extends StandardInterpreterLauncher {
         sparkProperties.setProperty(key, propValue);
       }
     }
-    RemoteInterpreterEventClient.removeServerCallbackCredentials(env);
-    if (StringUtils.isNotBlank(context.getIntpEventCallbackToken())) {
-      env.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV,
-          context.getIntpEventCallbackToken());
-    }
-
     // set spark.app.name if it is not set or empty
     if (!sparkProperties.containsKey("spark.app.name") ||
             StringUtils.isBlank(sparkProperties.getProperty("spark.app.name"))) {
@@ -102,8 +99,8 @@ public class SparkInterpreterLauncher extends StandardInterpreterLauncher {
 
     if ("cluster".equals(getDeployMode(context))) {
       // The submit client keeps the launch environment, but a cluster-mode driver does not.
-      // interpreter.sh therefore supplies the per-launch callback credential as an application
-      // argument only for this mode and redacts it from the local diagnostic command log.
+      // interpreter.sh therefore ships the per-launch credentials in an owner-only file and
+      // supplies no bearer credential in the application arguments.
       env.put("ZEPPELIN_SPARK_CLUSTER", "true");
     }
 
@@ -273,6 +270,12 @@ public class SparkInterpreterLauncher extends StandardInterpreterLauncher {
       if (runAsLoginUser && !"anonymous".equals(userName)) {
         env.put("HADOOP_USER_NAME", userName);
       }
+    }
+    if (StringUtils.isNotBlank(launchCallbackToken)) {
+      env.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV, launchCallbackToken);
+    }
+    if (StringUtils.isNotBlank(launchCommandToken)) {
+      env.put(InterpreterRpcSasl.COMMAND_TOKEN_ENV, launchCommandToken);
     }
     LOGGER.info("buildEnvFromProperties keys: {}", env.keySet());
     return env;

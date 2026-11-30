@@ -20,6 +20,10 @@ import org.apache.zeppelin.interpreter.RemoteInterpreterEventServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.Optional;
+
 /**
  * This class connects to existing process
  */
@@ -32,7 +36,7 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
   private final String interpreterGroupId;
   private final boolean isRecovery;
   private final RemoteInterpreterEventServer interpreterEventServer;
-  private final RemoteInterpreterEventServer.CallbackCredentialRegistration
+  private RemoteInterpreterEventServer.CallbackCredentialRegistration
       callbackCredentialRegistration;
 
   public RemoteInterpreterRunningProcess(
@@ -99,37 +103,35 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
 
   @Override
   public boolean recover() {
-    boolean recovered = super.recover();
-    if (recovered && interpreterEventServer != null) {
-      recovered = interpreterEventServer.isCallbackTokenActive(
-          callbackCredentialRegistration);
-    }
-    if (!recovered && interpreterEventServer != null) {
-      interpreterEventServer.revokeCallbackToken(callbackCredentialRegistration);
-    }
-    return recovered;
+    LOGGER.info("Interpreter recovery is disabled; a surviving process must be retired");
+    return false;
   }
 
   @Override
   public void stop() {
-    // assume process is externally managed. nothing to do. But will kill it
-    // when you want to force stop it. ENV ZEPPELIN_FORCE_STOP control that.
-    if (System.getenv("ZEPPELIN_FORCE_STOP") != null || isRecovery) {
-      if (isRunning()) {
-        LOGGER.info("Kill interpreter process of interpreter group: {}", interpreterGroupId);
-        try {
-          callRemoteFunction(client -> {
-            client.shutdown();
-            return null;
-          });
-        } catch (Exception e) {
-          LOGGER.warn("ignore the exception when shutting down interpreter process.", e);
-        }
+    try {
+      // assume process is externally managed. nothing to do. But will kill it
+      // when you want to force stop it. ENV ZEPPELIN_FORCE_STOP control that.
+      if (System.getenv("ZEPPELIN_FORCE_STOP") != null || isRecovery) {
+        if (isRunning()) {
+          LOGGER.info("Kill interpreter process of interpreter group: {}", interpreterGroupId);
+          try {
+            callRemoteFunction(client -> {
+              client.shutdown();
+              return null;
+            });
+          } catch (Exception e) {
+            LOGGER.warn("ignore the exception when shutting down interpreter process.", e);
+          }
 
-        // Shutdown connection
-        super.close();
-        LOGGER.info("Remote process of interpreter group: {} is terminated.", getInterpreterGroupId());
+          // Shutdown connection
+          super.close();
+          LOGGER.info("Remote process of interpreter group: {} is terminated.",
+              getInterpreterGroupId());
+        }
       }
+    } finally {
+      notifyTermination();
     }
   }
 
@@ -141,6 +143,36 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
   @Override
   public boolean isRunning() {
     return RemoteInterpreterUtils.checkIfRemoteEndpointAccessible(getHost(), getPort());
+  }
+
+  @Override
+  public boolean isProviderIdentityCurrent(String expectedIdentity) {
+    if (expectedIdentity == null || !expectedIdentity.equals(getProviderIdentity())) {
+      return false;
+    }
+    if (!expectedIdentity.startsWith("local:")) {
+      return super.isProviderIdentityCurrent(expectedIdentity);
+    }
+    String[] parts = expectedIdentity.split(":", -1);
+    try {
+      if (parts.length != 4) {
+        return false;
+      }
+      long pid = Long.parseLong(parts[1]);
+      Instant startTime = Instant.ofEpochSecond(
+          Long.parseLong(parts[2]), Integer.parseInt(parts[3]));
+      Optional<ProcessHandle> handle = ProcessHandle.of(pid);
+      Optional<Instant> actualStart = handle.flatMap(process -> process.info().startInstant());
+      Optional<String[]> arguments = handle.flatMap(process -> process.info().arguments());
+      return handle.map(ProcessHandle::isAlive).orElse(false)
+          && actualStart.map(startTime::equals).orElse(false)
+          && arguments.map(values -> Arrays.asList(values).contains(
+              RemoteInterpreterServer.class.getName())
+              && Arrays.asList(values).contains(interpreterGroupId)).orElse(false)
+          && isRunning() && isAuthenticatedCommandEndpointCurrent();
+    } catch (RuntimeException e) {
+      return false;
+    }
   }
 
   @Override

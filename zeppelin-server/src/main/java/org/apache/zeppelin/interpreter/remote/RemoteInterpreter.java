@@ -32,22 +32,29 @@ import org.apache.zeppelin.interpreter.InterpreterContext;
 import org.apache.zeppelin.interpreter.InterpreterException;
 import org.apache.zeppelin.interpreter.InterpreterResult;
 import org.apache.zeppelin.interpreter.ManagedInterpreterGroup;
+import org.apache.zeppelin.interpreter.RemoteInterpreterEventServer;
 import org.apache.zeppelin.interpreter.thrift.InterpreterCompletion;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterContext;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResult;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResultMessage;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterService.Client;
+import org.apache.zeppelin.notebook.Note;
+import org.apache.zeppelin.notebook.Paragraph;
 import org.apache.zeppelin.scheduler.Job;
 import org.apache.zeppelin.scheduler.RemoteScheduler;
 import org.apache.zeppelin.scheduler.Scheduler;
 import org.apache.zeppelin.scheduler.SchedulerFactory;
+import org.apache.zeppelin.user.AuthenticationInfo;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 /**
  * Proxy for Interpreter instance that runs on separate process
@@ -64,6 +71,14 @@ public class RemoteInterpreter extends Interpreter {
   private RemoteInterpreterProcess interpreterProcess;
   private volatile boolean isOpened = false;
   private volatile boolean isCreated = false;
+  private final ConcurrentMap<String, RemoteInterpreterEventServer.ExecutionRegistration>
+      liveExecutions = new ConcurrentHashMap<>();
+
+  public enum TerminalPublication {
+    NOT_FOUND,
+    PUBLISHED,
+    STALE
+  }
 
   /**
    * Remote interpreter and manage interpreter process
@@ -204,6 +219,15 @@ public class RemoteInterpreter extends Interpreter {
   @Override
   public InterpreterResult interpret(final String st, final InterpreterContext context)
       throws InterpreterException {
+    return interpret(st, context, null, null);
+  }
+
+  /** Executes with the exact server-side paragraph incarnation that created the context. */
+  public InterpreterResult interpret(final String st,
+                                     final InterpreterContext context,
+                                     final Note sourceNote,
+                                     final Paragraph sourceParagraph)
+      throws InterpreterException {
     if (LOGGER.isDebugEnabled()) {
       LOGGER.debug("st:\n{}", st);
     }
@@ -220,9 +244,25 @@ public class RemoteInterpreter extends Interpreter {
       return new InterpreterResult(InterpreterResult.Code.ERROR,
               "Interpreter process is not running\n" + interpreterProcess.getErrorMessage());
     }
-    return interpreterProcess.callRemoteFunction(client -> {
+    RemoteInterpreterEventServer eventServer = getInterpreterGroup().getInterpreterSetting()
+        .getInterpreterSettingManager().getInterpreterEventServer();
+    RemoteInterpreterEventServer.ExecutionRegistration execution;
+    try {
+      execution = eventServer.beginExecution(
+          interpreterProcess, sessionId, context, sourceNote, sourceParagraph);
+    } catch (IOException e) {
+      throw new InterpreterException(e);
+    }
+    String executionKey = executionKey(context);
+    if (liveExecutions.putIfAbsent(executionKey, execution) != null) {
+      eventServer.cancelExecution(execution);
+      throw new InterpreterException("Paragraph already has a live remote execution");
+    }
+    try {
+      RemoteInterpreterEventServer.ExecutionRegistration activeExecution = execution;
+      return interpreterProcess.callRemoteFunction(client -> {
           RemoteInterpreterResult remoteResult = client.interpret(
-              sessionId, className, st, convert(context));
+              sessionId, className, st, convert(context, activeExecution));
           Map<String, Object> remoteConfig = (Map<String, Object>) GSON.fromJson(
               remoteResult.getConfig(), new TypeToken<Map<String, Object>>() {
               }.getType());
@@ -252,8 +292,37 @@ public class RemoteInterpreter extends Interpreter {
 
           return convert(remoteResult);
         }
-    );
+      );
+    } finally {
+      eventServer.prepareExecutionCompletion(execution);
+    }
 
+  }
+
+  private String executionKey(InterpreterContext context) {
+    AuthenticationInfo subject = context.getAuthenticationInfo();
+    return executionKey(context.getNoteId(), context.getParagraphId(),
+        subject == null ? null : subject.getUser());
+  }
+
+  private String executionKey(String noteId, String paragraphId, String user) {
+    return noteId + '\0' + paragraphId + '\0' + (user == null ? "" : user);
+  }
+
+  public TerminalPublication publishTerminalStatus(String noteId,
+                                                    String paragraphId,
+                                                    String user,
+                                                    Runnable terminalPublisher) {
+    String executionKey = executionKey(noteId, paragraphId, user);
+    RemoteInterpreterEventServer.ExecutionRegistration execution =
+        liveExecutions.remove(executionKey);
+    if (execution == null) {
+      return TerminalPublication.NOT_FOUND;
+    }
+    boolean published = getInterpreterGroup().getInterpreterSetting()
+        .getInterpreterSettingManager().getInterpreterEventServer()
+        .publishTerminalAndRevoke(execution, terminalPublisher);
+    return published ? TerminalPublication.PUBLISHED : TerminalPublication.STALE;
   }
 
   @Override
@@ -268,10 +337,20 @@ public class RemoteInterpreter extends Interpreter {
     } catch (IOException e) {
       throw new InterpreterException(e);
     }
-    interpreterProcess.callRemoteFunction(client -> {
-      client.cancel(sessionId, className, convert(context));
-      return null;
-    });
+    String executionKey = executionKey(context);
+    RemoteInterpreterEventServer.ExecutionRegistration execution =
+        liveExecutions.get(executionKey);
+    try {
+      interpreterProcess.callRemoteFunction(client -> {
+        client.cancel(sessionId, className, convert(context));
+        return null;
+      });
+    } finally {
+      if (execution != null) {
+        getInterpreterGroup().getInterpreterSetting().getInterpreterSettingManager()
+            .getInterpreterEventServer().prepareCancelledExecution(execution);
+      }
+    }
   }
 
   @Override
@@ -375,11 +454,22 @@ public class RemoteInterpreter extends Interpreter {
   }
 
   private RemoteInterpreterContext convert(InterpreterContext ic) {
+    return convert(ic, null);
+  }
+
+  private RemoteInterpreterContext convert(
+      InterpreterContext ic,
+      RemoteInterpreterEventServer.ExecutionRegistration execution) {
+    Map<String, String> localProperties = new HashMap<>(ic.getLocalProperties());
+    if (execution != null) {
+      localProperties.put(RemoteInterpreterEventClient.EXECUTION_TOKEN_PROPERTY,
+          execution.getToken());
+    }
     return new RemoteInterpreterContext(ic.getNoteId(), ic.getNoteName(), ic.getParagraphId(),
         ic.getReplName(), ic.getParagraphTitle(), ic.getParagraphText(),
         GSON.toJson(ic.getAuthenticationInfo()), GSON.toJson(ic.getConfig()), ic.getGui().toJson(),
         GSON.toJson(ic.getNoteGui()),
-        ic.getLocalProperties());
+        localProperties);
   }
 
   private InterpreterResult convert(RemoteInterpreterResult result) {

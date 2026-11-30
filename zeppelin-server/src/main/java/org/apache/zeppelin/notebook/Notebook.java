@@ -126,6 +126,10 @@ public class Notebook {
     }
   }
 
+  public AuthorizationService getAuthorizationService() {
+    return authorizationService;
+  }
+
   /**
    * Subsystems can add a consumer, which is executed during initialization.
    * Initialization is performed in parallel and with multiple threads.
@@ -320,12 +324,14 @@ public class Notebook {
             new Note(notePath, defaultInterpreterGroup, replFactory, interpreterSettingManager,
                     paragraphJobListener, credentials, noteEventListeners, zConf,
                     notebookRepo.getNoteParser());
-    noteManager.addNote(note, subject);
-    // init noteMeta
-    authorizationService.createNoteAuth(note.getId(), subject);
-    authorizationService.saveNoteAuth();
-    if (save) {
-      noteManager.saveNote(note, subject);
+    synchronized (authorizationService) {
+      noteManager.addNote(note, subject);
+      // init noteMeta
+      authorizationService.createNoteAuth(note.getId(), subject);
+      authorizationService.saveNoteAuth();
+      if (save) {
+        noteManager.saveNote(note, subject);
+      }
     }
     fireNoteCreateEvent(note, subject);
     return note.getId();
@@ -435,10 +441,12 @@ public class Notebook {
 
   private void removeNote(Note note, AuthenticationInfo subject) throws IOException {
     LOGGER.info("Remove note: {}", note.getId());
-    // Set Remove to true to cancel saving this note
-    note.setRemoved(true);
-    noteManager.removeNote(note.getId(), subject);
-    authorizationService.removeNoteAuth(note.getId());
+    synchronized (authorizationService) {
+      // Set Remove to true to cancel saving this note
+      note.setRemoved(true);
+      noteManager.removeNote(note.getId(), subject);
+      authorizationService.removeNoteAuth(note.getId());
+    }
 
     fireNoteRemoveEvent(note, subject);
     if (zConf.isEventBusEnabled()) {
@@ -448,8 +456,10 @@ public class Notebook {
 
   public void removeCorruptedNote(String noteId, AuthenticationInfo subject) throws IOException {
     LOGGER.info("Remove corrupted note: {}", noteId);
-    noteManager.removeNote(noteId, subject);
-    authorizationService.removeNoteAuth(noteId);
+    synchronized (authorizationService) {
+      noteManager.removeNote(noteId, subject);
+      authorizationService.removeNoteAuth(noteId);
+    }
   }
 
   /**
@@ -495,6 +505,16 @@ public class Notebook {
    * @throws IOException when fail to get it from {@link NotebookRepo}
    */
   public <T> T processNote(String noteId, boolean reload, NoteProcessor<T> noteProcessor) throws IOException {
+    if (reload) {
+      synchronized (authorizationService) {
+        return processNoteInternal(noteId, true, noteProcessor);
+      }
+    }
+    return processNoteInternal(noteId, false, noteProcessor);
+  }
+
+  private <T> T processNoteInternal(
+      String noteId, boolean reload, NoteProcessor<T> noteProcessor) throws IOException {
     return noteManager.processNote(noteId, reload, note -> {
       if (note == null) {
         return noteProcessor.process(note);
@@ -564,25 +584,27 @@ public class Notebook {
 
   public void removeFolder(String folderPath, AuthenticationInfo subject) throws IOException {
     LOGGER.info("Remove folder {}", folderPath);
-    // Notes must be loaded and their remove listeners fired before the folder (and its
-    // underlying repo storage) is deleted, otherwise the note content is no longer
-    // available to run the same per-note cleanup as removeNote(String, AuthenticationInfo).
-    List<NoteInfo> noteInfos = noteManager.getNoteInfoRecursively(folderPath);
-    for (NoteInfo noteInfo : noteInfos) {
-      processNote(noteInfo.getId(),
-        note -> {
-          if (note != null) {
-            note.setRemoved(true);
-            authorizationService.removeNoteAuth(note.getId());
-            fireNoteRemoveEvent(note, subject);
-            if (zConf.isEventBusEnabled()) {
-              eventBus.post(new NoteRemovedEvent(note, subject));
+    synchronized (authorizationService) {
+      // Notes must be loaded and their remove listeners fired before the folder (and its
+      // underlying repo storage) is deleted, otherwise the note content is no longer
+      // available to run the same per-note cleanup as removeNote(String, AuthenticationInfo).
+      List<NoteInfo> noteInfos = noteManager.getNoteInfoRecursively(folderPath);
+      for (NoteInfo noteInfo : noteInfos) {
+        processNote(noteInfo.getId(),
+          note -> {
+            if (note != null) {
+              note.setRemoved(true);
+              authorizationService.removeNoteAuth(note.getId());
+              fireNoteRemoveEvent(note, subject);
+              if (zConf.isEventBusEnabled()) {
+                eventBus.post(new NoteRemovedEvent(note, subject));
+              }
             }
-          }
-          return null;
-        });
+            return null;
+          });
+      }
+      noteManager.removeFolder(folderPath, subject);
     }
-    noteManager.removeFolder(folderPath, subject);
   }
 
   public void emptyTrash(AuthenticationInfo subject) throws IOException {

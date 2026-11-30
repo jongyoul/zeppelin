@@ -20,315 +20,729 @@ package org.apache.zeppelin.interpreter;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.transport.TSocket;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
-import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
-import org.apache.zeppelin.interpreter.recovery.RecoveryUtils;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
-import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
-import org.apache.zeppelin.interpreter.remote.RemoteInterpreterRunningProcess;
+import org.apache.zeppelin.interpreter.thrift.OutputAppendEvent;
+import org.apache.zeppelin.interpreter.thrift.OutputUpdateAllEvent;
+import org.apache.zeppelin.interpreter.thrift.OutputUpdateEvent;
+import org.apache.zeppelin.interpreter.thrift.ParagraphInfo;
 import org.apache.zeppelin.interpreter.thrift.RegisterInfo;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterEventService;
 import org.apache.zeppelin.interpreter.thrift.RunParagraphsEvent;
+import org.apache.zeppelin.interpreter.thrift.WebUrlInfo;
+import org.apache.zeppelin.notebook.AuthorizationService;
+import org.apache.zeppelin.notebook.Note;
+import org.apache.zeppelin.notebook.Notebook;
+import org.apache.zeppelin.notebook.Paragraph;
+import org.apache.zeppelin.resource.LocalResourcePool;
+import org.apache.zeppelin.resource.Resource;
+import org.apache.zeppelin.resource.ResourceId;
+import org.apache.zeppelin.resource.ResourceSet;
+import org.apache.zeppelin.socket.ConnectionManager;
+import org.apache.zeppelin.socket.NotebookServer;
+import org.apache.zeppelin.user.AuthenticationInfo;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
-import java.util.Properties;
+import java.util.Queue;
+import java.util.Set;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class RemoteInterpreterEventServerAuthenticationTest {
+  private static final String GROUP_ID = "group-a";
+  private static final String OTHER_GROUP_ID = "group-b";
+  private static final String SETTING_ID = "setting-a";
+  private static final String SESSION_ID = "session-a";
+  private static final String NOTE_ID = "note-a";
+  private static final String PARAGRAPH_ID = "paragraph-a";
+  private static final String OWNER = "runner";
+  private static final String READER_ROLE = "role-reader";
+
+  private final AtomicReference<Note> currentNote = new AtomicReference<>();
+  private final AtomicReference<String> authorizationRevision =
+      new AtomicReference<>("1:1");
+  private final AtomicBoolean providerCurrent = new AtomicBoolean(true);
+  private final AtomicBoolean sessionCurrent = new AtomicBoolean(true);
+  private final AtomicReference<String> processIncarnation = new AtomicReference<>(
+      "11111111-1111-1111-1111-111111111111");
+  private final List<String> callbackOrder = Collections.synchronizedList(new ArrayList<>());
 
   private RemoteInterpreterEventServer eventServer;
-  private InterpreterSettingManager interpreterSettingManager;
+  private RemoteInterpreterEventClient processClient;
+  private RemoteInterpreterProcess process;
+  private InterpreterSettingManager manager;
+  private Notebook notebook;
+  private AuthorizationService authorizationService;
+  private ConnectionManager connectionManager;
+  private NotebookServer notebookServer;
+  private ManualExecutor manualExecutor;
+  private TestNote note;
+  private Paragraph paragraph;
 
   @BeforeEach
   void setUp() throws Exception {
     ZeppelinConfiguration zConf = mock(ZeppelinConfiguration.class);
     when(zConf.getZeppelinServerRpcPort()).thenReturn(OptionalInt.of(0));
+    when(zConf.getBoolean(
+        ZeppelinConfiguration.ConfVars.ZEPPELIN_WEBSOCKET_PARAGRAPH_STATUS_PROGRESS))
+        .thenReturn(true);
 
-    interpreterSettingManager = mock(InterpreterSettingManager.class);
-    when(interpreterSettingManager.getRemoteInterpreterProcessListener())
-        .thenReturn(mock(RemoteInterpreterProcessListener.class));
-    when(interpreterSettingManager.getAllInterpreterGroup())
-        .thenReturn(Collections.emptyList());
+    authorizationService = mock(AuthorizationService.class);
+    when(authorizationService.hasRunPermission(anySet(), eq(NOTE_ID))).thenReturn(true);
+    when(authorizationService.getAuthorizationRevision(NOTE_ID))
+        .thenAnswer(invocation -> authorizationRevision.get());
+    when(authorizationService.getRoles(OWNER))
+        .thenReturn(Collections.singleton(READER_ROLE));
+    when(authorizationService.isReader(eq(NOTE_ID), anySet()))
+        .thenAnswer(invocation ->
+            ((Set<String>) invocation.getArgument(1)).contains(READER_ROLE));
 
-    eventServer = new RemoteInterpreterEventServer(zConf, interpreterSettingManager);
+    note = new TestNote();
+    note.setId(NOTE_ID);
+    paragraph = new Paragraph(PARAGRAPH_ID, note, null);
+    note.getParagraphs().add(paragraph);
+    currentNote.set(note);
+
+    notebook = mock(Notebook.class);
+    when(notebook.getAuthorizationService()).thenReturn(authorizationService);
+    doAnswer(invocation -> {
+      callbackOrder.add("checkpoint");
+      return null;
+    }).when(notebook).saveNote(any(Note.class), any(AuthenticationInfo.class));
+    doAnswer(invocation -> {
+      Notebook.NoteProcessor<?> processor = invocation.getArgument(1);
+      Note selected = NOTE_ID.equals(invocation.getArgument(0)) ? currentNote.get() : null;
+      return processor.process(selected);
+    }).when(notebook).processNote(anyString(), any());
+
+    connectionManager = mock(ConnectionManager.class);
+    notebookServer = new NotebookServer();
+    manualExecutor = new ManualExecutor();
+    notebookServer.setAsyncExecutorForTesting(manualExecutor);
+    notebookServer.setZeppelinConfiguration(zConf);
+    notebookServer.setNotebook(() -> notebook);
+    notebookServer.setAuthorizationService(authorizationService);
+    notebookServer.setConnectionManager(connectionManager);
+
+    manager = mock(InterpreterSettingManager.class);
+    when(manager.getRemoteInterpreterProcessListener()).thenReturn(notebookServer);
+    when(manager.getNotebook()).thenReturn(notebook);
+    when(manager.getAllInterpreterGroup()).thenReturn(Collections.emptyList());
+
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    when(setting.getId()).thenReturn(SETTING_ID);
+    when(setting.isUserAuthorized(anyList())).thenReturn(true);
+
+    ManagedInterpreterGroup group = mock(ManagedInterpreterGroup.class);
+    process = mock(RemoteInterpreterProcess.class);
+    when(process.getInterpreterGroupId()).thenReturn(GROUP_ID);
+    when(process.getIncarnationId()).thenAnswer(invocation -> processIncarnation.get());
+    when(process.getProviderIdentity()).thenReturn("local:1234:5678:900");
+    when(process.isProviderIdentityCurrent(anyString()))
+        .thenAnswer(invocation -> providerCurrent.get()
+            && "local:1234:5678:900".equals(invocation.getArgument(0)));
+    when(group.getInterpreterProcess()).thenReturn(process);
+    when(group.getInterpreterSetting()).thenReturn(setting);
+    when(group.get(SESSION_ID)).thenAnswer(invocation -> sessionCurrent.get()
+        ? Collections.singletonList(mock(Interpreter.class)) : null);
+    when(manager.getInterpreterGroupById(GROUP_ID)).thenReturn(group);
+
+    eventServer = new RemoteInterpreterEventServer(zConf, manager);
+    String processToken = eventServer.issueCallbackToken(GROUP_ID);
+    eventServer.bindCallbackCredential(GROUP_ID, processToken, process);
     eventServer.start();
+
+    processClient = new RemoteInterpreterEventClient(
+        eventServer.getHost(), eventServer.getPort(), 1, GROUP_ID, processToken);
+    processClient.registerInterpreterProcess(
+        new RegisterInfo("127.0.0.1", 12345, GROUP_ID));
   }
 
   @AfterEach
   void tearDown() {
-    eventServer.stop();
-  }
-
-  @Test
-  void authenticatesCallbackConnectionsAndInvalidatesRotatedCredentials() throws Exception {
-    String groupId = "group-a";
-    String callbackToken = eventServer.issueCallbackToken(groupId);
-    String otherToken = eventServer.issueCallbackToken("group-b");
-    assertNotEquals(callbackToken, otherToken);
-    allowRegistration(groupId);
-
-    try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-        eventServer.getHost(), eventServer.getPort(), 1, groupId, callbackToken)) {
-      assertEquals(Collections.emptyList(), client.getAllLibraryMetadatas(""));
-      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(
-          remote -> remote.getAllResources(groupId)));
-      client.registerInterpreterProcess(new RegisterInfo("127.0.0.1", 12345, groupId));
-      assertEquals(Collections.emptyList(), client.callRemoteFunction(
-          remote -> remote.getAllResources(groupId)));
-
-      RuntimeException crossGroupFailure = assertThrows(RuntimeException.class,
-          () -> client.callRemoteFunction(remote -> remote.getAllResources("group-b")));
-      assertEquals(
-          "Authenticated interpreter group does not match the requested interpreter group",
-          crossGroupFailure.getMessage());
-
-      String rotatedToken = eventServer.issueCallbackToken(groupId);
-      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(
-          remote -> remote.getAllResources(groupId)));
-
-      try (RemoteInterpreterEventClient rotatedClient = new RemoteInterpreterEventClient(
-          eventServer.getHost(), eventServer.getPort(), 1, groupId, rotatedToken)) {
-        assertThrows(RuntimeException.class, () -> rotatedClient.callRemoteFunction(
-            remote -> remote.getAllResources(groupId)));
-        rotatedClient.registerInterpreterProcess(
-            new RegisterInfo("127.0.0.1", 23456, groupId));
-        assertEquals(Collections.emptyList(), rotatedClient.callRemoteFunction(
-            remote -> remote.getAllResources(groupId)));
-      }
+    if (processClient != null) {
+      processClient.close();
     }
-
-    assertThrows(RuntimeException.class, () -> {
-      try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-          eventServer.getHost(), eventServer.getPort(), 1, groupId, "wrong-token")) {
-        client.callRemoteFunction(remote -> remote.getAllResources(groupId));
-      }
-    });
-
-    try (TSocket transport = new TSocket(eventServer.getHost(), eventServer.getPort(), 2_000)) {
-      transport.open();
-      RemoteInterpreterEventService.Client rawClient =
-          new RemoteInterpreterEventService.Client(new TBinaryProtocol(transport));
-      assertThrows(Exception.class, () -> rawClient.getAllResources(groupId));
+    if (eventServer != null) {
+      eventServer.stop();
+    }
+    if (notebookServer != null) {
+      notebookServer.close();
     }
   }
 
   @Test
-  void rejectsEndpointReplacementForTheSameLaunchCredential() {
-    String groupId = "group-a";
-    String callbackToken = eventServer.issueCallbackToken(groupId);
-    RemoteInterpreterProcess interpreterProcess = allowRegistration(groupId);
-    AtomicBoolean activeDuringProcessStarted = new AtomicBoolean();
-    doAnswer(invocation -> {
-      try (RemoteInterpreterEventClient activeClient = new RemoteInterpreterEventClient(
-          eventServer.getHost(), eventServer.getPort(), 1, groupId, callbackToken)) {
-        activeDuringProcessStarted.set(Collections.emptyList().equals(
-            activeClient.callRemoteFunction(remote -> remote.getAllResources(groupId))));
+  void deniesUnauthenticatedAndProcessCredentialCallbacksBeforeDispatch() throws Exception {
+    List<RawCallback> callbacks = List.of(
+        client -> client.registerInterpreterProcess(
+            new RegisterInfo("127.0.0.1", 12345, GROUP_ID)),
+        client -> client.unRegisterInterpreterProcess(GROUP_ID),
+        client -> client.appendOutput(new OutputAppendEvent(
+            NOTE_ID, PARAGRAPH_ID, 0, "forged", OWNER)),
+        client -> client.updateOutput(new OutputUpdateEvent(
+            NOTE_ID, PARAGRAPH_ID, 0, "TEXT", "forged", OWNER)),
+        client -> client.updateAllOutput(new OutputUpdateAllEvent(
+            NOTE_ID, PARAGRAPH_ID, Collections.emptyList(), OWNER)),
+        client -> client.checkpointOutput(NOTE_ID, PARAGRAPH_ID),
+        client -> client.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, Collections.emptyList(), Collections.emptyList(), PARAGRAPH_ID)),
+        client -> client.addAngularObject(GROUP_ID, "{}"),
+        client -> client.updateAngularObject(GROUP_ID, "{}"),
+        client -> client.removeAngularObject(GROUP_ID, NOTE_ID, PARAGRAPH_ID, "name"),
+        client -> client.sendWebUrl(new WebUrlInfo(GROUP_ID, "https://example.invalid")),
+        client -> client.sendParagraphInfo(GROUP_ID, "{}"),
+        client -> client.updateParagraphConfig(
+            NOTE_ID, PARAGRAPH_ID, Collections.emptyMap()),
+        client -> client.getAllResources(GROUP_ID),
+        client -> client.getResource("{}"),
+        client -> client.invokeMethod(GROUP_ID, "{}"),
+        client -> client.getParagraphList(OWNER, NOTE_ID),
+        client -> client.getAllLibraryMetadatas("interpreter"),
+        client -> client.getLibrary("interpreter", "library.jar"));
+    assertEquals(RemoteInterpreterEventService.Iface.class.getDeclaredMethods().length,
+        callbacks.size());
+    for (RawCallback callback : callbacks) {
+      try (TSocket transport = new TSocket(
+          eventServer.getHost(), eventServer.getPort(), 2_000)) {
+        transport.open();
+        RemoteInterpreterEventService.Client rawClient =
+            new RemoteInterpreterEventService.Client(new TBinaryProtocol(transport));
+        assertThrows(Exception.class, () -> callback.call(rawClient));
       }
+    }
+
+    assertThrows(RuntimeException.class, () -> processClient.callRemoteFunction(client -> {
+      client.updateParagraphConfig(NOTE_ID, PARAGRAPH_ID,
+          Collections.singletonMap("forged", "true"));
       return null;
-    }).when(interpreterProcess).processStarted(12345, "127.0.0.1");
+    }));
+    assertThrows(RuntimeException.class, () -> processClient.callRemoteFunction(client -> {
+      client.updateOutput(new OutputUpdateEvent(
+          NOTE_ID, PARAGRAPH_ID, 0, "TEXT", "forged", "victim"));
+      return null;
+    }));
+    assertThrows(RuntimeException.class, () -> processClient.callRemoteFunction(client -> {
+      client.checkpointOutput(NOTE_ID, PARAGRAPH_ID);
+      return null;
+    }));
+    assertThrows(RuntimeException.class, () -> processClient.callRemoteFunction(client -> {
+      Map<String, String> infos = new HashMap<>();
+      infos.put("noteId", NOTE_ID);
+      infos.put("paraId", PARAGRAPH_ID);
+      client.sendParagraphInfo(GROUP_ID, new com.google.gson.Gson().toJson(infos));
+      return null;
+    }));
+    assertThrows(RuntimeException.class, () -> processClient.callRemoteFunction(client -> {
+      client.removeAngularObject(GROUP_ID, NOTE_ID, PARAGRAPH_ID, "forged");
+      return null;
+    }));
+    assertThrows(RuntimeException.class, () -> processClient.callRemoteFunction(client -> {
+      client.getAllResources(GROUP_ID);
+      return null;
+    }));
+    assertThrows(RuntimeException.class, () -> processClient.callRemoteFunction(client -> {
+      client.getResource("{}");
+      return null;
+    }));
+    assertThrows(RuntimeException.class, () -> processClient.callRemoteFunction(client -> {
+      client.invokeMethod(GROUP_ID, "{}");
+      return null;
+    }));
 
-    try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-        eventServer.getHost(), eventServer.getPort(), 1, groupId, callbackToken)) {
-      client.registerInterpreterProcess(new RegisterInfo("127.0.0.1", 12345, groupId));
-      client.registerInterpreterProcess(new RegisterInfo("127.0.0.1", 12345, groupId));
-      assertThrows(RuntimeException.class, () -> client.registerInterpreterProcess(
-          new RegisterInfo("127.0.0.1", 54321, groupId)));
-    }
-
-    verify(interpreterProcess, times(1)).processStarted(12345, "127.0.0.1");
-    assertTrue(activeDuringProcessStarted.get());
+    verify(connectionManager, never()).broadcast(eq(NOTE_ID), any());
   }
 
   @Test
-  void revokesBootstrapCredentialWhenProcessStartupNotificationFails() {
-    String groupId = "group-a";
-    String callbackToken = eventServer.issueCallbackToken(groupId);
-    RemoteInterpreterProcess interpreterProcess = allowRegistration(groupId);
-    doThrow(new IllegalStateException("failed to publish endpoint"))
-        .when(interpreterProcess).processStarted(12345, "127.0.0.1");
-
-    try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-        eventServer.getHost(), eventServer.getPort(), 1, groupId, callbackToken)) {
+  void executionCredentialUsesAuthenticatedSubjectAndRoleThroughNotebookServer()
+      throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
       assertThrows(RuntimeException.class, () -> client.registerInterpreterProcess(
-          new RegisterInfo("127.0.0.1", 12345, groupId)));
-    }
+          new RegisterInfo("127.0.0.1", 12345, GROUP_ID)));
+      client.callRemoteFunction(remote -> {
+        remote.updateOutput(new OutputUpdateEvent(
+            NOTE_ID, PARAGRAPH_ID, 0, "TEXT", "owned", "forged-owner"));
+        return null;
+      });
+      client.checkpointOutput(NOTE_ID, PARAGRAPH_ID);
+      List<ParagraphInfo> paragraphs = client.getParagraphList("forged-user", NOTE_ID);
 
-    assertNull(eventServer.getCallbackToken(groupId));
-  }
+      assertEquals(1, paragraphs.size());
+      assertEquals(PARAGRAPH_ID, paragraphs.get(0).getParagraphId());
+      assertNotNull(paragraph.getReturn());
+      assertEquals("owned", paragraph.getReturn().message().get(0).getData());
+      verify(notebook).saveNote(eq(note),
+          org.mockito.ArgumentMatchers.argThat(subject -> OWNER.equals(subject.getUser())));
+      verify(connectionManager).broadcast(eq(NOTE_ID), any());
 
-  @Test
-  void recoveredCredentialRetainsItsRegisteredEndpoint() {
-    String groupId = "group-a";
-    String callbackToken = "recovered-token";
-    RemoteInterpreterEventServer.CallbackCredentialRegistration registration =
-        eventServer.registerCallbackToken(
-        groupId, callbackToken, "127.0.0.1", 12345);
-
-    try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-        eventServer.getHost(), eventServer.getPort(), 1, groupId, callbackToken)) {
-      RunParagraphsEvent runEvent = new RunParagraphsEvent(
-          "note", Collections.emptyList(), Collections.emptyList(), "paragraph");
       assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
-        remote.runParagraphs(runEvent);
+        remote.updateOutput(new OutputUpdateEvent(
+            "other-note", PARAGRAPH_ID, 0, "TEXT", "forged", OWNER));
         return null;
       }));
-      assertThrows(RuntimeException.class, () -> client.getAllLibraryMetadatas(""));
-      assertThrows(RuntimeException.class, () -> client.registerInterpreterProcess(
-          new RegisterInfo("127.0.0.1", 54321, groupId)));
-      client.registerInterpreterProcess(new RegisterInfo("127.0.0.1", 12345, groupId));
-      assertEquals(Collections.emptyList(), client.callRemoteFunction(
-          remote -> remote.getAllResources(groupId)));
-      assertThrows(RuntimeException.class, () -> client.registerInterpreterProcess(
-          new RegisterInfo("127.0.0.1", 54321, groupId)));
-    }
-
-    assertTrue(eventServer.isCallbackTokenActive(registration));
-  }
-
-  @Test
-  void staleRecoveryRegistrationCannotRevokeReplacementCredential() {
-    String groupId = "group-a";
-    RemoteInterpreterEventServer.CallbackCredentialRegistration staleRegistration =
-        eventServer.registerCallbackToken(
-            groupId, "stale-token", "127.0.0.1", 12345);
-    String currentToken = eventServer.issueCallbackToken(groupId);
-    allowRegistration(groupId);
-
-    try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-        eventServer.getHost(), eventServer.getPort(), 1, groupId, currentToken)) {
-      client.registerInterpreterProcess(new RegisterInfo("127.0.0.1", 23456, groupId));
-    }
-
-    eventServer.revokeCallbackToken(staleRegistration);
-
-    try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-        eventServer.getHost(), eventServer.getPort(), 1, groupId, currentToken)) {
-      assertEquals(Collections.emptyList(), client.callRemoteFunction(
-          remote -> remote.getAllResources(groupId)));
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.updateOutput(new OutputUpdateEvent(
+            NOTE_ID, "other-paragraph", 0, "TEXT", "forged", OWNER));
+        return null;
+      }));
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.getResource("{\"resourcePoolId\":\"group-a\",\"name\":\"victim\","
+            + "\"noteId\":\"other-note\",\"paragraphId\":\"victim\"}");
+        return null;
+      }));
+      RuntimeException denied = assertThrows(
+          RuntimeException.class, () -> client.getParagraphList(OWNER, "other-note"));
+      RuntimeException absent = assertThrows(
+          RuntimeException.class, () -> client.getParagraphList(OWNER, "missing-note"));
+      assertEquals(denied.getClass(), absent.getClass());
+      assertFalse(denied.toString().contains(READER_ROLE));
+      assertFalse(absent.toString().contains(READER_ROLE));
+    } finally {
+      eventServer.completeExecution(execution);
     }
   }
 
   @Test
-  void recoveryRequiresCallbackProofAndRevokesUnprovenCredential() {
-    String groupId = "group-a";
-    String callbackToken = "recovered-token";
-    RemoteInterpreterEventServer.CallbackCredentialRegistration registration =
-        eventServer.registerCallbackToken(
-            groupId, callbackToken, "127.0.0.1", 12345);
-    RemoteInterpreterRunningProcess process = recoveryProcess(
-        groupId, registration, () -> { });
-
-    assertFalse(process.recover());
-    assertFalse(eventServer.isCallbackTokenActive(registration));
-    assertNull(eventServer.getCallbackToken(groupId));
-  }
-
-  @Test
-  void recoveryAcceptsProofFromInterpreterHoldingPersistedCredential() {
-    String groupId = "group-a";
-    String callbackToken = "recovered-token";
-    RemoteInterpreterEventServer.CallbackCredentialRegistration registration =
-        eventServer.registerCallbackToken(
-            groupId, callbackToken, "127.0.0.1", 12345);
-    RemoteInterpreterRunningProcess process = recoveryProcess(groupId, registration, () -> {
-      try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-          eventServer.getHost(), eventServer.getPort(), 1, groupId, callbackToken)) {
-        client.registerInterpreterProcess(new RegisterInfo("127.0.0.1", 12345, groupId));
+  void executionCredentialCannotReplayAcrossGroupProviderReplacementOrRevocation()
+      throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      try (RemoteInterpreterEventClient wrongGroup = new RemoteInterpreterEventClient(
+          eventServer.getHost(), eventServer.getPort(), 1,
+          OTHER_GROUP_ID, execution.getToken())) {
+        assertThrows(RuntimeException.class,
+            () -> wrongGroup.getParagraphList(OWNER, NOTE_ID));
       }
-    });
 
-    assertTrue(process.recover());
-    assertTrue(eventServer.isCallbackTokenActive(registration));
+      providerCurrent.set(false);
+      assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
+      providerCurrent.set(true);
+
+      eventServer.completeExecution(execution);
+      assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
+    }
   }
 
   @Test
-  void persistsCallbackIdentitySeparatelyFromEffectiveCommandEndpoint() {
-    String groupId = "group-a";
-    String callbackToken = eventServer.issueCallbackToken(groupId);
-    allowRegistration(groupId);
-    try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-        eventServer.getHost(), eventServer.getPort(), 1, groupId, callbackToken)) {
-      client.registerInterpreterProcess(
-          new RegisterInfo("advertised-host", 2222, groupId));
-    }
+  void processAndExecutionCredentialsRejectIncarnationReplacement() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      processIncarnation.set("22222222-2222-2222-2222-222222222222");
 
-    when(interpreterSettingManager.getInterpreterEventServer()).thenReturn(eventServer);
-    InterpreterSetting interpreterSetting = mock(InterpreterSetting.class);
-    ManagedInterpreterGroup interpreterGroup = mock(ManagedInterpreterGroup.class);
-    RemoteInterpreterProcess interpreterProcess = mock(RemoteInterpreterProcess.class);
-    when(interpreterSetting.getAllInterpreterGroups())
-        .thenReturn(Collections.singletonList(interpreterGroup));
-    when(interpreterSetting.getInterpreterSettingManager())
-        .thenReturn(interpreterSettingManager);
-    when(interpreterGroup.getId()).thenReturn(groupId);
-    when(interpreterGroup.getInterpreterProcess()).thenReturn(interpreterProcess);
-    when(interpreterProcess.isRunning()).thenReturn(true);
-    when(interpreterProcess.getHost()).thenReturn("command-host");
-    when(interpreterProcess.getPort()).thenReturn(1111);
-
-    String recoveryData = RecoveryUtils.getRecoveryData(interpreterSetting);
-    assertEquals("group-a\tcommand-host:1111\t" + callbackToken
-        + "\tadvertised-host\t2222", recoveryData);
-
-    ZeppelinConfiguration recoveryConfig = mock(ZeppelinConfiguration.class);
-    when(recoveryConfig.getTime(
-        ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_CONNECT_TIMEOUT))
-        .thenReturn(1_000L);
-    when(interpreterSettingManager.getByName("setting")).thenReturn(interpreterSetting);
-    when(interpreterSetting.getJavaProperties()).thenReturn(new Properties());
-    Map<String, InterpreterClient> recovered = RecoveryUtils.restoreFromRecoveryData(
-        recoveryData, "setting", interpreterSettingManager, recoveryConfig);
-    RemoteInterpreterRunningProcess process =
-        (RemoteInterpreterRunningProcess) recovered.get(groupId);
-    assertEquals("command-host", process.getHost());
-    assertEquals(1111, process.getPort());
-
-    try (RemoteInterpreterEventClient client = new RemoteInterpreterEventClient(
-        eventServer.getHost(), eventServer.getPort(), 1, groupId, callbackToken)) {
-      assertThrows(RuntimeException.class, () -> client.registerInterpreterProcess(
-          new RegisterInfo("command-host", 1111, groupId)));
-      client.registerInterpreterProcess(
-          new RegisterInfo("advertised-host", 2222, groupId));
+      assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
+      assertThrows(RuntimeException.class, () -> processClient.sendWebUrlInfo("forged"));
+    } finally {
+      eventServer.completeExecution(execution);
     }
   }
 
-  private RemoteInterpreterProcess allowRegistration(String groupId) {
-    ManagedInterpreterGroup interpreterGroup = mock(ManagedInterpreterGroup.class);
-    RemoteInterpreterProcess interpreterProcess = mock(RemoteInterpreterProcess.class);
-    when(interpreterSettingManager.getInterpreterGroupById(groupId)).thenReturn(interpreterGroup);
-    when(interpreterGroup.getInterpreterProcess()).thenReturn(interpreterProcess);
-    return interpreterProcess;
+  @Test
+  void registrationRejectsMalformedAndInPlaceReplacementEndpoints() {
+    assertThrows(RuntimeException.class, () -> processClient.registerInterpreterProcess(
+        new RegisterInfo("127.0.0.1\nforged", 12345, GROUP_ID)));
+    assertThrows(RuntimeException.class, () -> processClient.registerInterpreterProcess(
+        new RegisterInfo("127.0.0.2", 12346, GROUP_ID)));
   }
 
-  private RemoteInterpreterRunningProcess recoveryProcess(
-      String groupId,
-      RemoteInterpreterEventServer.CallbackCredentialRegistration registration,
-      Runnable reconnectAction) {
-    return new RemoteInterpreterRunningProcess(
-        "setting", groupId, 1, 1, "localhost", 1,
-        "127.0.0.1", 12345, true, eventServer, registration) {
-      @Override
-      protected void reconnectToEventServer() {
-        reconnectAction.run();
+  @Test
+  void authenticatedRunParagraphsUsesRoleAndExactSubjectOnTarget() throws Exception {
+    Paragraph target = new Paragraph("target", note, null);
+    note.getParagraphs().add(target);
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, Collections.singletonList("target"), Collections.emptyList(), PARAGRAPH_ID));
+        return null;
+      });
+      assertEquals(1, manualExecutor.queuedTaskCount());
+
+      manualExecutor.runNext();
+
+      assertEquals(Collections.singletonList("target"), note.runParagraphIds);
+      assertEquals(OWNER, note.runUsers.get(0));
+      assertEquals(OWNER, target.getAuthenticationInfo().getUser());
+      assertTrue(target.getAuthenticationInfo().getRoles().contains(READER_ROLE));
+      verify(authorizationService, atLeastOnce()).hasRunPermission(
+          org.mockito.ArgumentMatchers.argThat(entities -> entities.contains(READER_ROLE)),
+          eq(NOTE_ID));
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void queuedRunParagraphsRevalidatesSessionAndSourceAtWorkerStart() throws Exception {
+    Paragraph target = new Paragraph("target", note, null);
+    note.getParagraphs().add(target);
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, Collections.singletonList("target"), Collections.emptyList(), PARAGRAPH_ID));
+        return null;
+      });
+      sessionCurrent.set(false);
+
+      manualExecutor.runNext();
+
+      assertTrue(note.runParagraphIds.isEmpty());
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void terminalPublicationRevokesAnAlreadyQueuedParagraphRun() throws Exception {
+    note.getParagraphs().add(new Paragraph("target", note, null));
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, Collections.singletonList("target"),
+            Collections.emptyList(), PARAGRAPH_ID));
+        return null;
+      });
+
+      assertTrue(eventServer.prepareExecutionCompletion(execution));
+      manualExecutor.runNext();
+      assertTrue(note.runParagraphIds.isEmpty());
+      assertTrue(eventServer.publishTerminalAndRevoke(execution, () -> { }));
+
+      assertTrue(note.runParagraphIds.isEmpty());
+    }
+  }
+
+  @Test
+  void queuedRunParagraphsRevalidatesProviderBetweenTargets() throws Exception {
+    note.getParagraphs().add(new Paragraph("target-1", note, null));
+    note.getParagraphs().add(new Paragraph("target-2", note, null));
+    note.afterRun = () -> providerCurrent.set(false);
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, List.of("target-1", "target-2"),
+            Collections.emptyList(), PARAGRAPH_ID));
+        return null;
+      });
+
+      manualExecutor.runNext();
+
+      assertEquals(Collections.singletonList("target-1"), note.runParagraphIds);
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void personalizedQueuedRunRejectsRemovedAndRecreatedSourceClone() throws Exception {
+    note.setPersonalizedMode(true);
+    paragraph.getUserParagraph(OWNER);
+    note.getParagraphs().add(new Paragraph("target", note, null));
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, Collections.singletonList("target"), Collections.emptyList(), PARAGRAPH_ID));
+        return null;
+      });
+      paragraph.clearUserParagraphs();
+      paragraph.getUserParagraph(OWNER);
+
+      manualExecutor.runNext();
+
+      assertTrue(note.runParagraphIds.isEmpty());
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void boundsQueuedActionsPerExecution() throws Exception {
+    note.getParagraphs().add(new Paragraph("target", note, null));
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      for (int i = 0; i < 32; i++) {
+        client.callRemoteFunction(remote -> {
+          remote.runParagraphs(new RunParagraphsEvent(
+              NOTE_ID, Collections.singletonList("target"),
+              Collections.emptyList(), PARAGRAPH_ID));
+          return null;
+        });
       }
-    };
+
+      assertEquals(32, manualExecutor.queuedTaskCount());
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, Collections.singletonList("target"),
+            Collections.emptyList(), PARAGRAPH_ID));
+        return null;
+      }));
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void noteAndAclIncarnationsInvalidateAnOpenExecutionConnection() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      Note replacement = new Note();
+      replacement.setId(NOTE_ID);
+      replacement.getParagraphs().add(new Paragraph(PARAGRAPH_ID, replacement, null));
+      currentNote.set(replacement);
+      assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
+
+      currentNote.set(note);
+      authorizationRevision.set("2:1");
+      assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void personalizedExecutionBindsTheExactUserParagraphClone() throws Exception {
+    note.setPersonalizedMode(true);
+    Paragraph ownerParagraph = paragraph.getUserParagraph(OWNER);
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.updateOutput(new OutputUpdateEvent(
+            NOTE_ID, PARAGRAPH_ID, 0, "TEXT", "private", "someone-else"));
+        return null;
+      });
+      ownerParagraph.checkpointOutput();
+      paragraph.checkpointOutput();
+      assertEquals("private", ownerParagraph.getReturn().message().get(0).getData());
+      assertTrue(paragraph.getReturn().message().isEmpty());
+
+      paragraph.clearUserParagraphs();
+      assertFalse(paragraph.getUserParagraphMap().containsValue(ownerParagraph));
+      paragraph.getUserParagraph(OWNER);
+      assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void beginExecutionRejectsAReplacedPersonalizedSourceClone() throws Exception {
+    note.setPersonalizedMode(true);
+    Paragraph dispatchedSource = paragraph.getUserParagraph(OWNER);
+    paragraph.clearUserParagraphs();
+    paragraph.getUserParagraph(OWNER);
+    AuthenticationInfo subject = new AuthenticationInfo(
+        OWNER, new HashSet<>(Collections.singleton(READER_ROLE)), "ticket");
+    InterpreterContext context = InterpreterContext.builder()
+        .setNoteId(NOTE_ID)
+        .setParagraphId(PARAGRAPH_ID)
+        .setAuthenticationInfo(subject)
+        .build();
+
+    assertThrows(IOException.class, () -> eventServer.beginExecution(
+        process, SESSION_ID, context, note, dispatchedSource));
+  }
+
+  @Test
+  void processCredentialRotationInvalidatesExistingConnections() {
+    String replacement = eventServer.issueCallbackToken(GROUP_ID);
+    assertThrows(RuntimeException.class, () -> processClient.getAllLibraryMetadatas(""));
+    assertNotNull(replacement);
+  }
+
+  @Test
+  void resourceTargetsMustBeIssuedToTheExactExecutionAndUseAllowedOperations()
+      throws Exception {
+    LocalResourcePool targetPool = new LocalResourcePool(OTHER_GROUP_ID);
+    targetPool.put(NOTE_ID, PARAGRAPH_ID, "allowed", "value");
+    Resource allowed = targetPool.get(NOTE_ID, PARAGRAPH_ID, "allowed");
+
+    InterpreterSetting targetSetting = mock(InterpreterSetting.class);
+    when(targetSetting.isUserAuthorized(anyList())).thenReturn(true);
+    ManagedInterpreterGroup targetGroup = mock(ManagedInterpreterGroup.class);
+    when(targetGroup.getId()).thenReturn(OTHER_GROUP_ID);
+    when(targetGroup.getInterpreterSetting()).thenReturn(targetSetting);
+    when(targetGroup.getResourcePool()).thenReturn(targetPool);
+    when(targetGroup.getRemoteInterpreterProcess()).thenReturn(null);
+    when(manager.getInterpreterGroupById(OTHER_GROUP_ID)).thenReturn(targetGroup);
+    when(manager.getAllInterpreterGroup()).thenReturn(Collections.singletonList(targetGroup));
+
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      assertThrows(RuntimeException.class,
+          () -> client.readResource(allowed.getResourceId()));
+
+      ResourceSet issued = client.getAllResources();
+      assertNotNull(issued);
+      assertEquals(1, issued.size());
+      assertEquals("value", client.readResource(allowed.getResourceId()));
+      assertEquals(5, client.invokeMethod(
+          allowed.getResourceId(), "length", new Class<?>[0], new Object[0]));
+      assertThrows(RuntimeException.class, () -> client.invokeMethod(
+          allowed.getResourceId(), "getClass", new Class<?>[0], new Object[0]));
+
+      ResourceId forged = ResourceId.fromJson(
+          "{\"resourcePoolId\":\"group-b\",\"name\":\"forged\","
+              + "\"noteId\":\"note-a\",\"paragraphId\":\"paragraph-a\"}");
+      assertThrows(RuntimeException.class, () -> client.readResource(forged));
+      ResourceId oversized = ResourceId.fromJson(
+          "{\"resourcePoolId\":\"group-b\",\"name\":\"" + "x".repeat(513)
+              + "\",\"noteId\":\"note-a\",\"paragraphId\":\"paragraph-a\"}");
+      assertThrows(RuntimeException.class, () -> client.readResource(oversized));
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void terminalTransitionDrainsCheckpointsPublishesAndThenRevokes() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.appendOutput(new OutputAppendEvent(
+            NOTE_ID, PARAGRAPH_ID, 0, "queued", "forged-owner"));
+        return null;
+      });
+      callbackOrder.clear();
+
+      assertTrue(eventServer.prepareExecutionCompletion(execution));
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.appendOutput(new OutputAppendEvent(
+            NOTE_ID, PARAGRAPH_ID, 0, "late", OWNER));
+        return null;
+      }));
+      assertTrue(eventServer.publishTerminalAndRevoke(
+          execution, () -> callbackOrder.add("terminal")));
+
+      assertEquals(List.of("checkpoint", "terminal"), callbackOrder);
+      assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
+    }
+  }
+
+  private RemoteInterpreterEventServer.ExecutionRegistration beginExecution() throws Exception {
+    AuthenticationInfo subject = new AuthenticationInfo(
+        OWNER, new HashSet<>(Collections.singleton(READER_ROLE)), "ticket");
+    InterpreterContext context = InterpreterContext.builder()
+        .setNoteId(NOTE_ID)
+        .setParagraphId(PARAGRAPH_ID)
+        .setAuthenticationInfo(subject)
+        .build();
+    return eventServer.beginExecution(process, SESSION_ID, context);
+  }
+
+  private RemoteInterpreterEventClient executionClient(
+      RemoteInterpreterEventServer.ExecutionRegistration execution) {
+    return new RemoteInterpreterEventClient(
+        eventServer.getHost(), eventServer.getPort(), 1, GROUP_ID, execution.getToken());
+  }
+
+  @FunctionalInterface
+  private interface RawCallback {
+    void call(RemoteInterpreterEventService.Client client) throws Exception;
+  }
+
+  private static final class TestNote extends Note {
+    private final List<String> runParagraphIds = new java.util.ArrayList<>();
+    private final List<String> runUsers = new java.util.ArrayList<>();
+    private Runnable afterRun = () -> { };
+
+    @Override
+    public boolean run(String paragraphId,
+                       String interpreterGroupId,
+                       boolean blocking,
+                       String contextUser) {
+      Paragraph target = getParagraph(paragraphId);
+      if (isPersonalizedMode() && contextUser != null) {
+        target = target.getUserParagraph(contextUser);
+      }
+      runParagraphIds.add(paragraphId);
+      runUsers.add(contextUser);
+      target.setStatus(org.apache.zeppelin.scheduler.Job.Status.FINISHED);
+      afterRun.run();
+      return true;
+    }
+  }
+
+  private static final class ManualExecutor extends AbstractExecutorService {
+    private final Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean shutdown = new AtomicBoolean();
+
+    @Override
+    public void shutdown() {
+      shutdown.set(true);
+    }
+
+    @Override
+    public List<Runnable> shutdownNow() {
+      shutdown.set(true);
+      List<Runnable> remaining = new java.util.ArrayList<>(tasks);
+      tasks.clear();
+      return remaining;
+    }
+
+    @Override
+    public boolean isShutdown() {
+      return shutdown.get();
+    }
+
+    @Override
+    public boolean isTerminated() {
+      return shutdown.get() && tasks.isEmpty();
+    }
+
+    @Override
+    public boolean awaitTermination(long timeout, TimeUnit unit) {
+      return isTerminated();
+    }
+
+    @Override
+    public void execute(Runnable command) {
+      if (shutdown.get()) {
+        throw new java.util.concurrent.RejectedExecutionException();
+      }
+      tasks.add(command);
+    }
+
+    private int queuedTaskCount() {
+      return tasks.size();
+    }
+
+    private void runNext() {
+      Runnable task = tasks.poll();
+      assertNotNull(task);
+      task.run();
+    }
   }
 }

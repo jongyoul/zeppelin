@@ -19,7 +19,10 @@ package org.apache.zeppelin.resource;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Set;
+
+import org.apache.zeppelin.tabledata.TableData;
 
 /** Invokes a remote resource method through an accessible public declaration. */
 public final class ResourceResponseMethodInvoker {
@@ -30,8 +33,55 @@ public final class ResourceResponseMethodInvoker {
       Object target, String methodName, Class<?>[] parameterTypes, Object[] parameters)
       throws ReflectiveOperationException {
     Class<?>[] types = parameterTypes == null ? new Class<?>[0] : parameterTypes;
+    requireAllowedOperation(target, methodName, types);
     Method method = resolve(target.getClass(), methodName, types);
     return method.invoke(target, parameters);
+  }
+
+  private static void requireAllowedOperation(
+      Object target, String methodName, Class<?>[] parameterTypes) throws NoSuchMethodException {
+    if (target != null && target.getClass() == String.class
+        && isAllowedStringOperation(methodName, parameterTypes)) {
+      return;
+    }
+    if (target instanceof TableData && parameterTypes.length == 0
+        && ("columns".equals(methodName) || "rows".equals(methodName))) {
+      return;
+    }
+    if (target instanceof Iterator && parameterTypes.length == 0
+        && ("hasNext".equals(methodName) || "next".equals(methodName))) {
+      return;
+    }
+    throw new NoSuchMethodException("Remote resource operation is not allowed");
+  }
+
+  private static boolean isAllowedStringOperation(String methodName, Class<?>[] types) {
+    if ("length".equals(methodName)) {
+      return types.length == 0;
+    }
+    if ("substring".equals(methodName)) {
+      return matches(types, int.class) || matches(types, int.class, int.class);
+    }
+    if ("startsWith".equals(methodName)) {
+      return matches(types, String.class) || matches(types, String.class, int.class);
+    }
+    if ("indexOf".equals(methodName)) {
+      return matches(types, int.class) || matches(types, int.class, int.class)
+          || matches(types, String.class) || matches(types, String.class, int.class);
+    }
+    return false;
+  }
+
+  private static boolean matches(Class<?>[] actual, Class<?>... expected) {
+    if (actual.length != expected.length) {
+      return false;
+    }
+    for (int index = 0; index < actual.length; index++) {
+      if (actual[index] != expected[index]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static Method resolve(Class<?> targetClass, String methodName, Class<?>[] parameterTypes)

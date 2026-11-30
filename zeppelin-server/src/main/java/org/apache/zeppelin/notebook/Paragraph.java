@@ -29,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -92,7 +93,7 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
   private transient Note note;
   private transient AuthenticationInfo subject;
   // personalized
-  private transient Map<String, Paragraph> userParagraphMap = new HashMap<>();
+  private transient Map<String, Paragraph> userParagraphMap = new ConcurrentHashMap<>();
   private transient Map<String, String> localProperties = new HashMap<>();
 
   private Map<String, ParagraphRuntimeInfo> runtimeInfos = new HashMap<>();
@@ -136,7 +137,7 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
     return userParagraphMap;
   }
 
-  public Paragraph getUserParagraph(String user) {
+  public synchronized Paragraph getUserParagraph(String user) {
     if (!userParagraphMap.containsKey(user)) {
       cloneParagraphForUser(user);
     }
@@ -148,7 +149,7 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
     this.results = result;
   }
 
-  public Paragraph cloneParagraphForUser(String user) {
+  public synchronized Paragraph cloneParagraphForUser(String user) {
     Paragraph p = new Paragraph(this);
     // reset status to READY when clone Paragraph for personalization.
     p.status = Status.READY;
@@ -160,11 +161,11 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
     this.intpText = newIntptext;
   }
 
-  public void clearUserParagraphs() {
+  public synchronized void clearUserParagraphs() {
     userParagraphMap.clear();
   }
 
-  public void addUser(Paragraph p, String user) {
+  public synchronized void addUser(Paragraph p, String user) {
     userParagraphMap.put(user, p);
   }
 
@@ -383,11 +384,27 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
 
   @Override
   public void setStatus(Status status) {
-    super.setStatus(status);
+    boolean terminalHandled = false;
+    if (status.isCompleted() && interpreter instanceof RemoteInterpreter && note != null) {
+      RemoteInterpreter.TerminalPublication publication =
+          ((RemoteInterpreter) interpreter).publishTerminalStatus(
+              note.getId(), getId(), getUser(), () -> publishStatus(status));
+      terminalHandled = publication != RemoteInterpreter.TerminalPublication.NOT_FOUND;
+      if (publication == RemoteInterpreter.TerminalPublication.STALE) {
+        setStatusWithoutNotification(status);
+      }
+    }
+    if (!terminalHandled) {
+      publishStatus(status);
+    }
     // reset interpreterGroupId when paragraph is completed.
     if (status.isCompleted()) {
       this.interpreterGroupId = null;
     }
+  }
+
+  private void publishStatus(Status status) {
+    super.setStatus(status);
   }
 
   @Override
@@ -468,10 +485,10 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
           UserCredentials creds = context.getAuthenticationInfo().getUserCredentials();
           CredentialInjector credinjector = new CredentialInjector(creds);
           String code = credinjector.replaceCredentials(script);
-          ret = interpreter.interpret(code, context);
+          ret = interpretWithExactSource(interpreter, code, context);
           ret = credinjector.hidePasswords(ret);
         } else {
-          ret = interpreter.interpret(script, context);
+          ret = interpretWithExactSource(interpreter, script, context);
         }
 
         if (interpreter.getFormType() == FormType.NATIVE) {
@@ -498,6 +515,16 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
     } finally {
       localProperties.remove("isRecover");
     }
+  }
+
+  private InterpreterResult interpretWithExactSource(Interpreter interpreter,
+                                                     String script,
+                                                     InterpreterContext context)
+      throws InterpreterException {
+    if (interpreter instanceof RemoteInterpreter) {
+      return ((RemoteInterpreter) interpreter).interpret(script, context, note, this);
+    }
+    return interpreter.interpret(script, context);
   }
 
   @Override

@@ -41,18 +41,23 @@ if "%INTERPRETER_DIR%"=="" goto usage
 if "%INTP_GROUP_ID%"=="" goto usage
 
 setlocal DisableDelayedExpansion
-set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN_WAS_SET="
-if defined ZEPPELIN_INTERPRETER_EVENT_TOKEN set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN_WAS_SET=1"
-set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN=%ZEPPELIN_INTERPRETER_EVENT_TOKEN%"
+if defined ZEPPELIN_INTERPRETER_EVENT_TOKEN goto credential_error
+if defined ZEPPELIN_INTERPRETER_COMMAND_TOKEN goto credential_error
+if not defined ZEPPELIN_INTERPRETER_CREDENTIAL_FILE goto credential_error
+if not exist "%ZEPPELIN_INTERPRETER_CREDENTIAL_FILE%" goto credential_error
+set "BOOTSTRAP_CALLBACK_TOKEN="
+set "BOOTSTRAP_COMMAND_TOKEN="
+set /p BOOTSTRAP_CALLBACK_TOKEN=<"%ZEPPELIN_INTERPRETER_CREDENTIAL_FILE%"
+for /F "usebackq skip=1 delims=" %%v in ("%ZEPPELIN_INTERPRETER_CREDENTIAL_FILE%") do if not defined BOOTSTRAP_COMMAND_TOKEN set "BOOTSTRAP_COMMAND_TOKEN=%%v"
+del /f /q "%ZEPPELIN_INTERPRETER_CREDENTIAL_FILE%" >nul 2>&1
+if exist "%ZEPPELIN_INTERPRETER_CREDENTIAL_FILE%" goto credential_error
+set "ZEPPELIN_INTERPRETER_CREDENTIAL_FILE="
 call "%bin%\common.cmd"
 for /F "delims==" %%v in ('set ZEPPELIN_INTERPRETER_EVENT_TOKEN_GROUP_ 2^>nul') do set "%%v="
-if defined ZEPPELIN_LAUNCH_CALLBACK_TOKEN_WAS_SET (
-    set "ZEPPELIN_INTERPRETER_EVENT_TOKEN=%ZEPPELIN_LAUNCH_CALLBACK_TOKEN%"
-) else (
-    set "ZEPPELIN_INTERPRETER_EVENT_TOKEN="
-)
-set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN="
-set "ZEPPELIN_LAUNCH_CALLBACK_TOKEN_WAS_SET="
+for /F "delims==" %%v in ('set ZEPPELIN_INTERPRETER_COMMAND_TOKEN_GROUP_ 2^>nul') do set "%%v="
+set "ZEPPELIN_INTERPRETER_EVENT_TOKEN="
+set "ZEPPELIN_INTERPRETER_COMMAND_TOKEN="
+set "ZEPPELIN_INTERPRETER_CREDENTIAL_FILE="
 setlocal EnableDelayedExpansion
 
 if exist "%ZEPPELIN_HOME%\zeppelin-interpreter\target\classes" (
@@ -142,17 +147,67 @@ if not defined ZEPPELIN_CLASSPATH_OVERRIDES (
     set CLASSPATH=%ZEPPELIN_CLASSPATH_OVERRIDES%;%ZEPPELIN_CLASSPATH%
 )
 
+set "ZEPPELIN_SPARK_CLUSTER_MODE="
+if defined SPARK_SUBMIT (
+    set "SPARK_CLUSTER_CHECK=!SPARK_SUBMIT_OPTIONS:--deploy-mode cluster=!"
+    if not "!SPARK_CLUSTER_CHECK!"=="!SPARK_SUBMIT_OPTIONS!" (
+        set "ZEPPELIN_SPARK_CLUSTER_MODE=1"
+    )
+    set "SPARK_CLUSTER_CHECK=!SPARK_SUBMIT_OPTIONS:--deploy-mode=cluster=!"
+    if not "!SPARK_CLUSTER_CHECK!"=="!SPARK_SUBMIT_OPTIONS!" (
+        set "ZEPPELIN_SPARK_CLUSTER_MODE=1"
+    )
+)
+
+if not defined BOOTSTRAP_CALLBACK_TOKEN (
+    echo Interpreter callback credential is unavailable
+    exit /b 1
+)
+if not defined BOOTSTRAP_COMMAND_TOKEN (
+    echo Interpreter command credential is unavailable
+    exit /b 1
+)
+set "ZEPPELIN_LOCAL_CREDENTIAL_FILE=%TEMP%\zeppelin-interpreter-credential-!RANDOM!-!RANDOM!.txt"
+> "!ZEPPELIN_LOCAL_CREDENTIAL_FILE!" (
+    echo(!BOOTSTRAP_CALLBACK_TOKEN!
+    echo(!BOOTSTRAP_COMMAND_TOKEN!
+)
+icacls "!ZEPPELIN_LOCAL_CREDENTIAL_FILE!" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%:(R,W)" >nul
+if errorlevel 1 (
+    del /f /q "!ZEPPELIN_LOCAL_CREDENTIAL_FILE!" >nul 2>&1
+    echo Unable to protect interpreter credential file
+    exit /b 1
+)
+set "BOOTSTRAP_CALLBACK_TOKEN="
+set "BOOTSTRAP_COMMAND_TOKEN="
+set "ZEPPELIN_INTERPRETER_CREDENTIAL_FILE=!ZEPPELIN_LOCAL_CREDENTIAL_FILE!"
+
 if defined SPARK_SUBMIT (
     set JAVA_INTP_OPTS=%JAVA_INTP_OPTS% -Dzeppelin.log.file='%ZEPPELIN_LOGFILE%'
 
-    "%SPARK_SUBMIT%" --class %ZEPPELIN_SERVER% --jars %CLASSPATH% --driver-java-options "!JAVA_INTP_OPTS!" %SPARK_SUBMIT_OPTIONS% "%SPARK_APP_JAR%" "%CALLBACK_HOST%" %PORT% "%INTP_GROUP_ID%" "%INTP_PORT%" "%ZEPPELIN_INTERPRETER_EVENT_TOKEN%"
+    if defined ZEPPELIN_SPARK_CLUSTER_MODE (
+        set "ZEPPELIN_INTERPRETER_CREDENTIAL_FILE=zeppelin-interpreter-credential"
+        "%SPARK_SUBMIT%" --class %ZEPPELIN_SERVER% --files "!ZEPPELIN_LOCAL_CREDENTIAL_FILE!#zeppelin-interpreter-credential" --jars %CLASSPATH% --driver-java-options "!JAVA_INTP_OPTS!" %SPARK_SUBMIT_OPTIONS% "%SPARK_APP_JAR%" "%CALLBACK_HOST%" %PORT% "%INTP_GROUP_ID%" "%INTP_PORT%"
+    ) else (
+        "%SPARK_SUBMIT%" --class %ZEPPELIN_SERVER% --jars %CLASSPATH% --driver-java-options "!JAVA_INTP_OPTS!" %SPARK_SUBMIT_OPTIONS% "%SPARK_APP_JAR%" "%CALLBACK_HOST%" %PORT% "%INTP_GROUP_ID%" "%INTP_PORT%"
+    )
 ) else (
     set JAVA_INTP_OPTS=%JAVA_INTP_OPTS% -Dzeppelin.log.file="%ZEPPELIN_LOGFILE%"
 
-    "%ZEPPELIN_RUNNER%" !JAVA_INTP_OPTS! %ZEPPELIN_INTP_MEM% -cp '%ZEPPELIN_CLASSPATH_OVERRIDES%;%CLASSPATH%' %ZEPPELIN_SERVER% "%CALLBACK_HOST%" %PORT% "%INTP_GROUP_ID%" "%INTP_PORT%" "%ZEPPELIN_INTERPRETER_EVENT_TOKEN%"
+    "%ZEPPELIN_RUNNER%" !JAVA_INTP_OPTS! %ZEPPELIN_INTP_MEM% -cp '%ZEPPELIN_CLASSPATH_OVERRIDES%;%CLASSPATH%' %ZEPPELIN_SERVER% "%CALLBACK_HOST%" %PORT% "%INTP_GROUP_ID%" "%INTP_PORT%"
 )
 
+if exist "!ZEPPELIN_LOCAL_CREDENTIAL_FILE!" (
+    del /f /q "!ZEPPELIN_LOCAL_CREDENTIAL_FILE!" >nul 2>&1
+)
+set "ZEPPELIN_INTERPRETER_CREDENTIAL_FILE="
+set "ZEPPELIN_LOCAL_CREDENTIAL_FILE="
+
 exit /b
+
+:credential_error
+echo Interpreter bootstrap credential file is unavailable or invalid
+exit /b 1
 
 :usage
 echo Usage: %~n0 -c ^<callback host^> -p ^<callback port^> -i ^<interpreter group id^> -r ^<interpreter port range^> -d ^<interpreter dir to load^> -l ^<local interpreter repo dir to load^> -g ^<interpreter group name^>

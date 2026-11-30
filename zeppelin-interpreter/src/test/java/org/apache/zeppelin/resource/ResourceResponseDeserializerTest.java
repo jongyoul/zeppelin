@@ -48,7 +48,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -99,6 +98,10 @@ class ResourceResponseDeserializerTest {
         (String[]) roundTrip(new String[] {"a", "b"}));
     assertArrayEquals(new Object[] {"a", 1, true},
         (Object[]) roundTrip(new Object[] {"a", 1, true}));
+    assertEquals(List.of("a", 1, true),
+        roundTrip(new ArrayList<>(List.of("a", 1, true))));
+    assertEquals(List.of("linked", 2),
+        roundTrip(new LinkedList<>(List.of("linked", 2))));
 
     ColumnDef[] columns = new ColumnDef[] {
         new ColumnDef("name", ColumnDef.TYPE.STRING),
@@ -136,8 +139,8 @@ class ResourceResponseDeserializerTest {
   }
 
   @Test
-  void acceptsLargePrimitiveArraysWithoutCountingElementsAsObjects() throws Exception {
-    int length = ResourceResponseDeserializer.MAX_REFERENCE_ARRAY_LENGTH + 1;
+  void acceptsPrimitiveArraysAtTheUnifiedElementLimit() throws Exception {
+    int length = ResourceResponseDeserializer.MAX_REFERENCE_ARRAY_LENGTH;
     byte[] bytes = new byte[length];
     int[] integers = new int[length];
     long[] longs = new long[length];
@@ -151,12 +154,11 @@ class ResourceResponseDeserializerTest {
   }
 
   @Test
-  void preservesSharedReferencesButDefensivelyCopiesMutableValues() throws Exception {
+  void rejectsAliasesBeforeEncodingThemAsIndependentMutableValues() {
     Row shared = new Row(new Object[] {"value"});
-    Object[] copied = (Object[]) roundTrip(new Object[] {shared, shared});
-
-    assertSame(copied[0], copied[1]);
-    assertNotSame(shared, copied[0]);
+    assertThrows(IOException.class,
+        () -> ResourceResponseSerializer.serializeResourceResponse(
+            new Object[] {shared, shared}));
   }
 
   @Test
@@ -222,9 +224,26 @@ class ResourceResponseDeserializerTest {
   }
 
   @Test
-  void validatesTheActualWireValueAfterWriteReplace() throws Exception {
-    assertEquals("replacement", roundTrip(new WriteReplaceString()));
-    assertRejected(new WriteReplaceUnknown());
+  void rejectsUnknownValuesBeforeSenderSerializationHooksCanRun() {
+    WriteReplaceString.writeReplaceCalled = false;
+    assertThrows(IOException.class,
+        () -> ResourceResponseSerializer.serializeResourceResponse(new WriteReplaceString()));
+    assertFalse(WriteReplaceString.writeReplaceCalled);
+
+    WriteObjectValue.writeObjectCalled = false;
+    assertThrows(IOException.class,
+        () -> ResourceResponseSerializer.serializeResourceResponse(new WriteObjectValue()));
+    assertFalse(WriteObjectValue.writeObjectCalled);
+  }
+
+  @Test
+  void boundsTheExplicitSenderBeforeAllocatingAnUnboundedResponse() {
+    assertThrows(IOException.class,
+        () -> ResourceResponseSerializer.serializeResourceResponse(
+            new byte[ResourceResponseDeserializer.MAX_REFERENCE_ARRAY_LENGTH + 1]));
+    assertThrows(IOException.class,
+        () -> ResourceResponseSerializer.serializeResourceResponse(
+            "x".repeat(ResourceResponseDeserializer.MAX_TOTAL_STRING_BYTES + 1)));
   }
 
   @Test
@@ -469,9 +488,21 @@ class ResourceResponseDeserializerTest {
 
   private static class WriteReplaceString implements Serializable {
     private static final long serialVersionUID = 1L;
+    private static boolean writeReplaceCalled;
 
     private Object writeReplace() {
+      writeReplaceCalled = true;
       return "replacement";
+    }
+  }
+
+  private static class WriteObjectValue implements Serializable {
+    private static final long serialVersionUID = 1L;
+    private static boolean writeObjectCalled;
+
+    private void writeObject(ObjectOutputStream output) throws IOException {
+      writeObjectCalled = true;
+      output.defaultWriteObject();
     }
   }
 

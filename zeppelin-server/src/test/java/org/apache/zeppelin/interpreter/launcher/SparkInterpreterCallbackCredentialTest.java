@@ -19,6 +19,7 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.InterpreterOption;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.junit.jupiter.api.Test;
 
@@ -43,12 +44,15 @@ class SparkInterpreterCallbackCredentialTest {
           properties, new InterpreterOption(), null, "user", "group-id",
           "setting-id", "spark", "spark", 0, "host");
       context.setIntpEventCallbackToken("callback-token");
+      context.setIntpCommandToken("command-token");
       SparkInterpreterLauncher launcher = new SparkInterpreterLauncher(
           ZeppelinConfiguration.load(), null);
 
       Map<String, String> env = launcher.buildEnvFromProperties(context);
       assertEquals("true", env.get("ZEPPELIN_SPARK_CLUSTER"));
       assertEquals("callback-token", env.get("ZEPPELIN_INTERPRETER_EVENT_TOKEN"));
+      assertEquals("command-token",
+          env.get(InterpreterRpcSasl.COMMAND_TOKEN_ENV));
       assertFalse(env.containsKey(RemoteInterpreterEventClient.GROUP_TOKEN_ENV_PREFIX + "leak"));
     }
   }

@@ -30,8 +30,16 @@ import org.apache.zeppelin.interpreter.InterpreterContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.File;
 import java.io.IOException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 /**
  * Abstract class for launching java process.
@@ -51,6 +59,7 @@ public abstract class ProcessLauncher implements ExecuteResultHandler {
   private CommandLine commandLine;
   private Map<String, String> envs;
   private ExecuteWatchdog watchdog;
+  private volatile Process process;
   private ProcessLogOutputStream processOutput;
   protected String errorMessage = null;
   protected volatile State state = State.NEW;
@@ -85,7 +94,21 @@ public abstract class ProcessLauncher implements ExecuteResultHandler {
   }
 
   public void launch() {
-    DefaultExecutor executor = new DefaultExecutor();
+    DefaultExecutor executor = new DefaultExecutor() {
+      @Override
+      protected Process launch(CommandLine command,
+                               Map<String, String> environment,
+                               File workingDirectory) throws IOException {
+        Process launched = super.launch(command, environment, workingDirectory);
+        process = launched;
+        Instant start = launched.info().startInstant().orElse(null);
+        if (start == null) {
+          launched.destroyForcibly();
+          throw new IOException("Unable to establish interpreter process birth identity");
+        }
+        return launched;
+      }
+    };
     executor.setStreamHandler(new PumpStreamHandler(processOutput));
     this.watchdog = new ExecuteWatchdog(ExecuteWatchdog.INFINITE_TIMEOUT);
     executor.setWatchdog(watchdog);
@@ -160,8 +183,81 @@ public abstract class ProcessLauncher implements ExecuteResultHandler {
     return this.state == State.RUNNING;
   }
 
+  /** Returns the exact live descendant that is executing the requested interpreter main class. */
+  public String getProcessIdentity(String mainClass, String interpreterGroupId) {
+    Process root = process;
+    if (root == null || StringUtils.isAnyBlank(mainClass, interpreterGroupId)) {
+      return null;
+    }
+    List<ProcessHandle> matches = new ArrayList<>();
+    try (Stream<ProcessHandle> candidates = Stream.concat(
+        Stream.of(root.toHandle()), root.descendants())) {
+      candidates.filter(ProcessHandle::isAlive)
+          .filter(handle -> matchesInterpreter(handle.info(), mainClass, interpreterGroupId))
+          .forEach(matches::add);
+    }
+    if (matches.size() != 1) {
+      return null;
+    }
+    ProcessHandle match = matches.get(0);
+    Optional<Instant> start = match.info().startInstant();
+    return start.map(instant -> "local:" + match.pid() + ":"
+        + instant.getEpochSecond() + ":" + instant.getNano())
+        .orElse(null);
+  }
+
+  public String waitForProcessIdentity(String mainClass,
+                                       String interpreterGroupId,
+                                       long deadlineNanos) throws IOException {
+    while (System.nanoTime() < deadlineNanos && isAlive()) {
+      String identity = getProcessIdentity(mainClass, interpreterGroupId);
+      if (identity != null) {
+        return identity;
+      }
+      try {
+        TimeUnit.MILLISECONDS.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while identifying interpreter process", e);
+      }
+    }
+    throw new IOException("Unable to identify the exact interpreter process before deadline");
+  }
+
+  public boolean isProcessIdentityCurrent(String expectedIdentity,
+                                          String mainClass,
+                                          String interpreterGroupId) {
+    return expectedIdentity != null
+        && expectedIdentity.equals(getProcessIdentity(mainClass, interpreterGroupId));
+  }
+
+  private static boolean matchesInterpreter(ProcessHandle.Info info,
+                                            String mainClass,
+                                            String interpreterGroupId) {
+    Optional<String> command = info.command();
+    if (command.isEmpty()) {
+      return false;
+    }
+    String executable = new File(command.get()).getName();
+    if (!"java".equalsIgnoreCase(executable) && !"java.exe".equalsIgnoreCase(executable)) {
+      return false;
+    }
+    Optional<String[]> arguments = info.arguments();
+    if (arguments.isPresent()) {
+      List<String> values = Arrays.asList(arguments.get());
+      return values.contains(mainClass) && values.contains(interpreterGroupId);
+    }
+    return false;
+  }
+
   public void stop() {
-    if (watchdog != null && isRunning()) {
+    Process current = process;
+    if (current != null) {
+      try (Stream<ProcessHandle> descendants = current.descendants()) {
+        descendants.forEach(ProcessHandle::destroyForcibly);
+      }
+    }
+    if (watchdog != null && isAlive()) {
       watchdog.destroyProcess();
       watchdog = null;
     }

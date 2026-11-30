@@ -27,6 +27,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class ResourceResponseMethodInvokerTest {
   @Test
@@ -42,5 +43,16 @@ class ResourceResponseMethodInvokerTest {
     assertSame(row, ResourceResponseMethodInvoker.invoke(iterator, "next", null, null));
     assertEquals(Boolean.FALSE,
         ResourceResponseMethodInvoker.invoke(iterator, "hasNext", null, null));
+  }
+
+  @Test
+  void rejectsPublicMethodsOutsideTheResourceOperationAllowlist() {
+    assertThrows(NoSuchMethodException.class,
+        () -> ResourceResponseMethodInvoker.invoke(
+            "value", "getClass", new Class<?>[0], new Object[0]));
+    assertThrows(NoSuchMethodException.class,
+        () -> ResourceResponseMethodInvoker.invoke(
+            "value", "replaceAll", new Class<?>[] {String.class, String.class},
+            new Object[] {"v", "x"}));
   }
 }

@@ -27,10 +27,17 @@ public class AppendOutputBuffer {
   private String paragraphId;
   private int index;
   private String executionOwner;
+  private final String executionId;
   private String data;
 
   public AppendOutputBuffer(String noteId, String paragraphId, int index, String executionOwner,
                             String data) {
+    this(null, noteId, paragraphId, index, executionOwner, data);
+  }
+
+  public AppendOutputBuffer(String executionId, String noteId, String paragraphId, int index,
+                            String executionOwner, String data) {
+    this.executionId = executionId;
     this.noteId = noteId;
     this.paragraphId = paragraphId;
     this.index = index;
@@ -52,6 +59,10 @@ public class AppendOutputBuffer {
 
   public String getExecutionOwner() {
     return executionOwner;
+  }
+
+  public String getExecutionId() {
+    return executionId;
   }
 
   public String getData() {

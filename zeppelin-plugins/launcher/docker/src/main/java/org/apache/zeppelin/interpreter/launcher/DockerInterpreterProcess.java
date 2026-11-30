@@ -28,10 +28,13 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +49,7 @@ import com.spotify.docker.client.exceptions.DockerException;
 import com.spotify.docker.client.messages.Container;
 import com.spotify.docker.client.messages.ContainerConfig;
 import com.spotify.docker.client.messages.ContainerCreation;
+import com.spotify.docker.client.messages.ContainerInfo;
 import com.spotify.docker.client.messages.ContainerState;
 import com.spotify.docker.client.messages.ExecCreation;
 import com.spotify.docker.client.messages.HostConfig;
@@ -58,6 +62,8 @@ import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.conf.ZeppelinConfiguration.ConfVars;
 import org.apache.zeppelin.interpreter.launcher.utils.TarFileEntry;
 import org.apache.zeppelin.interpreter.launcher.utils.TarUtils;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
 import org.slf4j.Logger;
@@ -77,12 +83,15 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
   private final String containerImage;
   private final Properties properties;
   private final Map<String, String> envs;
+  private String callbackToken;
+  private String commandToken;
 
   private AtomicBoolean dockerStarted = new AtomicBoolean(false);
 
   @VisibleForTesting
   DockerClient docker;
   private final String containerName;
+  private volatile String containerId;
   private String containerHost = "";
   private int containerPort = 0;
   private static final String DOCKER_INTP_JINJA = "/jinja_templates/docker-interpreter.jinja";
@@ -129,6 +138,8 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     this.interpreterSettingName = interpreterSettingName;
     this.properties = properties;
     this.envs = new HashMap<>(envs);
+    this.callbackToken = this.envs.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
+    this.commandToken = this.envs.remove(InterpreterRpcSasl.COMMAND_TOKEN_ENV);
 
     this.zConf = zConf;
     this.containerName = interpreterGroupId.toLowerCase();
@@ -164,6 +175,10 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
   @Override
   public void start(String userName) throws IOException {
+    if (callbackToken == null || !callbackToken.matches("[A-Za-z0-9_-]{43}")
+        || commandToken == null || !commandToken.matches("[A-Za-z0-9_-]{43}")) {
+      throw new IOException("Docker interpreter bootstrap credentials are unavailable");
+    }
     docker = createDockerClient(dockerHost);
 
     removeExistContainer(containerName);
@@ -241,24 +256,37 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     try {
       final ContainerCreation containerCreation
           = docker.createContainer(containerConfig, containerName);
-      String containerId = containerCreation.id();
+      containerId = containerCreation.id();
 
       // Start container
       docker.startContainer(containerId);
 
       copyRunFileToContainer(containerId);
 
-      execInContainer(containerId, dockerCommand, false);
+      String credentialPath = copyBootstrapCredentialToContainer(containerId);
+      execInContainer(containerId,
+          InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV + "=" + credentialPath
+              + " " + dockerCommand,
+          false);
     } catch (DockerException e) {
       cleanupContainerQuietly();
+      callbackToken = null;
+      commandToken = null;
+      notifyTermination();
       throw new IOException(e);
     } catch (IOException e) {
       cleanupContainerQuietly();
+      callbackToken = null;
+      commandToken = null;
+      notifyTermination();
       throw e;
     } catch (InterruptedException e) {
       // Restore interrupted state...
       Thread.currentThread().interrupt();
       cleanupContainerQuietly();
+      callbackToken = null;
+      commandToken = null;
+      notifyTermination();
       throw new IOException("Docker preparations were interrupted.", e);
     }
 
@@ -300,6 +328,29 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
           Thread.currentThread().interrupt();
         }
       }
+    }
+  }
+
+  private String copyBootstrapCredentialToContainer(String targetContainerId)
+      throws IOException, DockerException, InterruptedException {
+    Path temporaryDirectory = org.apache.zeppelin.util.FileUtils.createOwnerOnlyTempDirectory(
+        Path.of(System.getProperty("java.io.tmpdir")), "zeppelin-docker-credential-");
+    Path credentialFile = temporaryDirectory.resolve(
+        "zeppelin-interpreter-credential-" + getIncarnationId());
+    try {
+      org.apache.zeppelin.util.FileUtils.atomicWriteToFile(
+          callbackToken + "\n" + commandToken + "\n", credentialFile.toFile(),
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+      docker.copyToContainer(credentialFile, targetContainerId, "/tmp");
+      String containerCredentialPath = "/tmp/" + credentialFile.getFileName();
+      execInContainer(targetContainerId,
+          "chmod 600 -- " + containerCredentialPath, true);
+      callbackToken = null;
+      commandToken = null;
+      return containerCredentialPath;
+    } finally {
+      Files.deleteIfExists(credentialFile);
+      Files.deleteIfExists(temporaryDirectory);
     }
   }
 
@@ -363,31 +414,37 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
   @Override
   public void stop() {
-    if (isRunning()) {
-      LOGGER.info("Kill interpreter process");
-      try {
-        callRemoteFunction(client -> {
-          client.shutdown();
-          return null;
-        });
-      } catch (Exception e) {
-        LOGGER.warn("Ignore the exception when shutting down", e);
-      }
-    }
     try {
-      // Kill container
-      docker.killContainer(containerName);
+      if (isRunning()) {
+        LOGGER.info("Kill interpreter process");
+        try {
+          callRemoteFunction(client -> {
+            client.shutdown();
+            return null;
+          });
+        } catch (Exception e) {
+          LOGGER.warn("Ignore the exception when shutting down", e);
+        }
+      }
+      try {
+        // Kill container
+        docker.killContainer(containerName);
 
-      // Remove container
-      docker.removeContainer(containerName);
-    } catch (InterruptedException e) {
-      LOGGER.error(e.getMessage(), e);
-      // Restore interrupted state...
-      Thread.currentThread().interrupt();
-    } catch (DockerException e) {
-      LOGGER.error(e.getMessage(), e);
+        // Remove container
+        docker.removeContainer(containerName);
+      } catch (InterruptedException e) {
+        LOGGER.error(e.getMessage(), e);
+        // Restore interrupted state...
+        Thread.currentThread().interrupt();
+      } catch (DockerException e) {
+        LOGGER.error(e.getMessage(), e);
+      } finally {
+        docker.close();
+      }
     } finally {
-      docker.close();
+      callbackToken = null;
+      commandToken = null;
+      notifyTermination();
     }
   }
 
@@ -473,7 +530,11 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     }
     try {
       ContainerState state = client.inspectContainer(containerName).state();
-      return Boolean.TRUE.equals(state.running()) || Boolean.TRUE.equals(state.paused());
+      boolean alive = Boolean.TRUE.equals(state.running()) || Boolean.TRUE.equals(state.paused());
+      if (!alive && dockerStarted.get()) {
+        notifyTermination();
+      }
+      return alive;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       return false;
@@ -485,10 +546,39 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
   @Override
   public boolean isRunning() {
-    if (RemoteInterpreterUtils.checkIfRemoteEndpointAccessible(getHost(), getPort())) {
-      return true;
+    boolean running = RemoteInterpreterUtils.checkIfRemoteEndpointAccessible(getHost(), getPort());
+    if (!running && dockerStarted.get() && !isAlive()) {
+      notifyTermination();
     }
-    return false;
+    return running;
+  }
+
+  @Override
+  public String getProviderIdentity() {
+    return StringUtils.isBlank(containerId) ? null : "docker:" + containerId;
+  }
+
+  @Override
+  public boolean isProviderIdentityCurrent(String expectedIdentity) {
+    if (expectedIdentity == null || !expectedIdentity.equals(getProviderIdentity())) {
+      return false;
+    }
+    DockerClient client = getDockerClient();
+    if (client == null) {
+      return false;
+    }
+    try {
+      ContainerInfo info = client.inspectContainer(containerName);
+      ContainerState state = info.state();
+      return expectedIdentity.equals("docker:" + info.id())
+          && (Boolean.TRUE.equals(state.running()) || Boolean.TRUE.equals(state.paused()))
+          && isAuthenticatedCommandEndpointCurrent();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    } catch (DockerException e) {
+      return false;
+    }
   }
 
   @Override

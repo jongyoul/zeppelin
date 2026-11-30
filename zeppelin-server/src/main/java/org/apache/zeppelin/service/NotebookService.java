@@ -675,16 +675,18 @@ public class NotebookService {
 
     notebook.processNote(noteId,
         note -> {
-          if (note == null) {
-            throw new NoteNotFoundException(noteId);
+          synchronized (authorizationService) {
+            if (note == null) {
+              throw new NoteNotFoundException(noteId);
+            }
+            if (note.getParagraph(paragraphId) == null) {
+              throw new ParagraphNotFoundException(paragraphId);
+            }
+            Paragraph p = note.removeParagraph(context.getAutheInfo().getUser(), paragraphId);
+            notebook.saveNote(note, context.getAutheInfo());
+            callback.onSuccess(p, context);
+            return null;
           }
-          if (note.getParagraph(paragraphId) == null) {
-            throw new ParagraphNotFoundException(paragraphId);
-          }
-          Paragraph p = note.removeParagraph(context.getAutheInfo().getUser(), paragraphId);
-          notebook.saveNote(note, context.getAutheInfo());
-          callback.onSuccess(p, context);
-          return null;
         });
 
   }
@@ -1254,20 +1256,22 @@ public class NotebookService {
 
     notebook.processNote(noteId,
       note -> {
-        if (note == null) {
-          callback.onFailure(new NoteNotFoundException(noteId), context);
+        synchronized (authorizationService) {
+          if (note == null) {
+            callback.onFailure(new NoteNotFoundException(noteId), context);
+            return null;
+          }
+
+          if (!checkPermission(noteId, Permission.WRITER,
+              Message.OP.UPDATE_PERSONALIZED_MODE, context, callback)) {
+            return null;
+          }
+
+          note.setPersonalizedMode(isPersonalized);
+          notebook.saveNote(note, context.getAutheInfo());
+          callback.onSuccess(note, context);
           return null;
         }
-
-        if (!checkPermission(noteId, Permission.WRITER, Message.OP.UPDATE_PERSONALIZED_MODE, context,
-            callback)) {
-          return null;
-        }
-
-        note.setPersonalizedMode(isPersonalized);
-        notebook.saveNote(note, context.getAutheInfo());
-        callback.onSuccess(note, context);
-        return null;
       });
   }
 

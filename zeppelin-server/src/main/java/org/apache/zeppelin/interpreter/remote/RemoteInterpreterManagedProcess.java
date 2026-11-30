@@ -87,6 +87,8 @@ public abstract class RemoteInterpreterManagedProcess extends RemoteInterpreterP
       super.close();
     } catch (Exception e) {
       LOGGER.warn("ignore the exception when shutting down", e);
+    } finally {
+      notifyTermination();
     }
   }
 

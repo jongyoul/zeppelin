@@ -25,14 +25,17 @@ import com.spotify.docker.client.messages.ContainerState;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.conf.ZeppelinConfiguration.ConfVars;
 import org.apache.zeppelin.interpreter.InterpreterOption;
+import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.junit.jupiter.api.Test;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -59,6 +62,11 @@ class DockerInterpreterProcessTest {
     Properties properties = new Properties();
     properties.setProperty(
         ConfVars.ZEPPELIN_INTERPRETER_CONNECT_TIMEOUT.getVarName(), "5000");
+    Map<String, String> environment = new HashMap<>();
+    environment.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV,
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
+    environment.put(InterpreterRpcSasl.COMMAND_TOKEN_ENV,
+        "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD");
     return new DockerInterpreterProcess(
         conf,
         "interpreter-container:1.0",
@@ -66,7 +74,7 @@ class DockerInterpreterProcessTest {
         "sh",
         "shell",
         properties,
-        new HashMap<>(),
+        environment,
         "zeppelin.server.hostname",
         12320,
         5000, 10);
@@ -78,6 +86,7 @@ class DockerInterpreterProcessTest {
     ContainerInfo info = mock(ContainerInfo.class);
     ContainerState state = mock(ContainerState.class);
     when(mockDocker.inspectContainer(anyString())).thenReturn(info);
+    when(info.id()).thenReturn("test-container-id");
     when(info.state()).thenReturn(state);
     return state;
   }
@@ -88,12 +97,15 @@ class DockerInterpreterProcessTest {
   void stop_alwaysClosesDockerClient_evenWhenKillContainerFails() throws Exception {
     DockerInterpreterProcess intp = newProcess();
     DockerClient mockDocker = mock(DockerClient.class);
+    AtomicInteger terminations = new AtomicInteger();
+    intp.setTerminationListener(terminations::incrementAndGet);
     intp.docker = mockDocker;
     doThrow(new RuntimeException("unexpected")).when(mockDocker).killContainer(anyString());
 
     assertThrows(RuntimeException.class, intp::stop);
 
     verify(mockDocker, times(1)).close();
+    assertEquals(1, terminations.get());
   }
 
   // #2: when start() fails after the container has been started, it must be rolled
@@ -102,6 +114,8 @@ class DockerInterpreterProcessTest {
   void start_removesContainer_whenContainerPreparationFails() throws Exception {
     DockerInterpreterProcess intp = spy(newProcess());
     DockerClient mockDocker = mock(DockerClient.class);
+    AtomicInteger terminations = new AtomicInteger();
+    intp.setTerminationListener(terminations::incrementAndGet);
     doReturn(mockDocker).when(intp).createDockerClient(anyString());
 
     when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
@@ -116,6 +130,7 @@ class DockerInterpreterProcessTest {
     verify(mockDocker).startContainer("test-container-id");
     verify(mockDocker).killContainer(anyString());
     verify(mockDocker).removeContainer(anyString());
+    assertEquals(1, terminations.get());
   }
 
   @Test
@@ -165,6 +180,26 @@ class DockerInterpreterProcessTest {
   }
 
   @Test
+  void providerIdentityRejectsAContainerRecreatedWithTheSameName() throws Exception {
+    DockerInterpreterProcess intp = spy(newProcess());
+    DockerClient mockDocker = mock(DockerClient.class);
+    ContainerInfo info = mock(ContainerInfo.class);
+    ContainerState state = mock(ContainerState.class);
+    intp.docker = mockDocker;
+    when(mockDocker.inspectContainer(anyString())).thenReturn(info);
+    when(info.state()).thenReturn(state);
+    when(state.running()).thenReturn(true);
+    when(info.id()).thenReturn("original-id", "replacement-id");
+    Field containerId = DockerInterpreterProcess.class.getDeclaredField("containerId");
+    containerId.setAccessible(true);
+    containerId.set(intp, "original-id");
+    doReturn(true).when(intp).isAuthenticatedCommandEndpointCurrent();
+
+    assertTrue(intp.isProviderIdentityCurrent("docker:original-id"));
+    assertFalse(intp.isProviderIdentityCurrent("docker:original-id"));
+  }
+
+  @Test
   void getErrorMessage_reportsOomKilled() throws Exception {
     DockerInterpreterProcess intp = newProcess();
     DockerClient mockDocker = mock(DockerClient.class);
@@ -187,14 +222,19 @@ class DockerInterpreterProcessTest {
     InterpreterLaunchContext context = new InterpreterLaunchContext(properties, option, null,
         "user1", "intpGroupId", "groupId",
         "groupName", "name", 0, "host");
-    context.setIntpEventCallbackToken("callback-token");
+    context.setIntpEventCallbackToken(
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
+    context.setIntpCommandToken(
+        "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD");
     InterpreterClient client = launcher.launch(context);
 
     assertTrue(client instanceof DockerInterpreterProcess);
     DockerInterpreterProcess interpreterProcess = (DockerInterpreterProcess) client;
     assertEquals("name", interpreterProcess.getInterpreterSettingName());
-    assertTrue(interpreterProcess.getListEnvs().contains(
-        RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV + "=callback-token"));
+    assertFalse(interpreterProcess.getListEnvs().stream().anyMatch(
+        value -> value.startsWith(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV + "=")));
+    assertFalse(interpreterProcess.getListEnvs().stream().anyMatch(
+        value -> value.startsWith(InterpreterRpcSasl.COMMAND_TOKEN_ENV + "=")));
 
     assertEquals("/opt/spark", interpreterProcess.containerSparkHome);
     assertTrue(interpreterProcess.uploadLocalLibToContainter);

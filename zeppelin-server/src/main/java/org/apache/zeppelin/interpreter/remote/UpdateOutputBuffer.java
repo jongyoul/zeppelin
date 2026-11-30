@@ -30,7 +30,12 @@ public class UpdateOutputBuffer extends AppendOutputBuffer {
 
   public UpdateOutputBuffer(String noteId, String paragraphId, int index, String executionOwner,
                             InterpreterResult.Type type, String data) {
-    super(noteId, paragraphId, index, executionOwner, data);
+    this(null, noteId, paragraphId, index, executionOwner, type, data);
+  }
+
+  public UpdateOutputBuffer(String executionId, String noteId, String paragraphId, int index,
+                            String executionOwner, InterpreterResult.Type type, String data) {
+    super(executionId, noteId, paragraphId, index, executionOwner, data);
     this.type = type;
   }
 
