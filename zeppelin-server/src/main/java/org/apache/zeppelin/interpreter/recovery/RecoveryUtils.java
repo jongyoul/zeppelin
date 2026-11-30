@@ -47,7 +47,7 @@ import java.util.concurrent.TimeUnit;
 public final class RecoveryUtils {
   private static final Logger LOGGER = LoggerFactory.getLogger(RecoveryUtils.class);
   private static final Gson GSON = new Gson();
-  private static final int FORMAT_VERSION = 7;
+  private static final int FORMAT_VERSION = 8;
 
   private RecoveryUtils() {
   }
@@ -64,6 +64,8 @@ public final class RecoveryUtils {
         String provider = InterpreterProcessLaunchIdentity.providerForLocator(providerIdentity);
         String providerAuthority = process.getProviderAuthority();
         if (StringUtils.isBlank(providerIdentity) || provider == null
+            || (InterpreterProcessLaunchIdentity.LOCAL_PROCESS.equals(provider)
+                && !providerIdentity.startsWith("local-group:"))
             || !InterpreterProcessLaunchIdentity.isValidProviderAuthority(
                 provider, providerAuthority)) {
           throw new IllegalStateException(
@@ -163,6 +165,8 @@ public final class RecoveryUtils {
         && isUuid(record.incarnationId)
         && InterpreterProcessLaunchIdentity.isValidLocator(
             record.provider, record.providerIdentity)
+        && (!InterpreterProcessLaunchIdentity.LOCAL_PROCESS.equals(record.provider)
+            || record.providerIdentity.startsWith("local-group:"))
         && InterpreterProcessLaunchIdentity.isValidProviderAuthority(
             record.provider, record.providerAuthority);
   }

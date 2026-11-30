@@ -178,13 +178,17 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
     String namespace = fields[1];
     String podName = fields[2];
     String expectedUid = fields[3];
-    requireProviderAuthority(identity, providerAuthority(client, namespace));
+    requireProviderAuthority(identity, callProviderBeforeDeadline(
+        client, deadlineNanos, "Kubernetes provider authority attestation",
+        () -> providerAuthority(client, namespace)));
     DeleteOptions options = new DeleteOptionsBuilder()
         .withPreconditions(new PreconditionsBuilder().withUid(expectedUid).build())
         .build();
     boolean deleteIssued = false;
     while (System.nanoTime() < deadlineNanos) {
-      Pod pod = client.pods().inNamespace(namespace).withName(podName).get();
+      Pod pod = callProviderBeforeDeadline(
+          client, deadlineNanos, "Kubernetes pod inspection",
+          () -> client.pods().inNamespace(namespace).withName(podName).get());
       if (pod == null) {
         return;
       }
@@ -195,7 +199,10 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
       }
       if (!deleteIssued) {
         String path = "/api/v1/namespaces/" + namespace + "/pods/" + podName;
-        client.raw(path, "DELETE", options);
+        callProviderBeforeDeadline(client, deadlineNanos, "Kubernetes pod deletion", () -> {
+          client.raw(path, "DELETE", options);
+          return null;
+        });
         deleteIssued = true;
       }
       try {
@@ -228,6 +235,19 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
         providerClient.getMasterUrl().toString(),
         namespace,
         observedNamespace.getMetadata().getUid());
+  }
+
+  static <T> T callProviderBeforeDeadline(
+      KubernetesClient providerClient,
+      long deadlineNanos,
+      String description,
+      ProviderOperationDeadline.Operation<T> operation) throws IOException {
+    int remainingMillis = ProviderOperationDeadline.remainingMillis(deadlineNanos);
+    if (providerClient.getConfiguration() != null) {
+      providerClient.getConfiguration().setConnectionTimeout(remainingMillis);
+      providerClient.getConfiguration().setRequestTimeout(remainingMillis);
+    }
+    return ProviderOperationDeadline.call(deadlineNanos, description, operation);
   }
 
 }

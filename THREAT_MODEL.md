@@ -162,11 +162,12 @@ value**, so the model is ambiguous until the PMC rules on each (see §14 wave 1)
 an exact, provider-observed process incarnation and credential isolation before launch. In this
 protocol version, interpreter user impersonation, Spark cluster deploy mode, and Flink application
 mode do not yet have adapters that can prove those properties. Their launch preflight therefore
-returns a named `COORDINATED_UPGRADE_INCOMPATIBLE` decision before plugin construction, credential
-issuance, filesystem writes, or provider submission. This is a deliberate compatibility break,
-not a reclassification of these first-class features as out of the threat model. A release must
-either ship the corresponding secure provider adapter or retain the explicit fail-closed decision;
-operators must not mix server and interpreter versions to bypass it.
+returns a named `RELEASE_BLOCKING_PRODUCT_DECISION` before plugin construction, credential
+issuance, filesystem writes, or provider submission. This is not a reclassification of these
+first-class features as out of the threat model, and the candidate is not a release-compatible
+replacement while these decisions remain open. A release must either ship each corresponding
+secure provider adapter or record a separately reviewed product decision that narrows release
+scope; operators must not mix server and interpreter versions to bypass it.
 
 **Insecure-default ruling (recorded).** The PMC has ruled that every insecure
 §5a default above is a *dev-convenience / by-design* choice, not the supported

@@ -69,6 +69,20 @@ class LocalRecoveryLedgerStoreTest {
     assertEquals("committed", java.nio.file.Files.readString(recoveryDirectory.resolve(COMMITTED)));
   }
 
+  @Test
+  void exclusivePublicationNeverReplacesAnExistingCommittedObject() throws Exception {
+    LocalRecoveryStorage.LocalLedgerStore store = storage().new LocalLedgerStore();
+    store.writeExclusive(COMMITTED, "first");
+
+    assertThrows(IOException.class, () -> store.writeExclusive(COMMITTED, "replacement"));
+
+    assertEquals("first", java.nio.file.Files.readString(recoveryDirectory.resolve(COMMITTED)));
+    try (java.util.stream.Stream<Path> files = java.nio.file.Files.list(recoveryDirectory)) {
+      assertTrue(files.noneMatch(path -> path.getFileName().toString()
+          .startsWith(".ledger-stage-")));
+    }
+  }
+
   private LocalRecoveryStorage storage() throws Exception {
     ZeppelinConfiguration configuration = ZeppelinConfiguration.load();
     configuration.setProperty(

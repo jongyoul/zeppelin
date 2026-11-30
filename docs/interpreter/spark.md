@@ -337,9 +337,10 @@ Specifying `yarn-client` & `yarn-cluster` in `spark.master` is not supported in 
 
 > **Authenticated IPC compatibility:** Spark cluster deploy mode is rejected by the secure launch
 > preflight in the current protocol version because the submitted driver incarnation cannot yet be
-> durably attested before credentials are released. This is an explicit coordinated-upgrade
-> compatibility break. Client/local modes remain eligible; cluster mode requires a secure Spark
-> provider adapter and matching server/interpreter versions.
+> durably attested before credentials are released. Spark cluster mode remains a supported
+> Zeppelin topology, so disabling it is an explicit release-blocking product decision rather than
+> a compatible remediation. A release must either provide a secure Spark provider adapter or make
+> a separately reviewed decision narrowing product scope. Client/local modes remain eligible.
 
 <table class="table-configuration">
   <tr>

@@ -23,7 +23,7 @@ public final class InterpreterLaunchCapability {
   public enum Decision {
     SUPPORTED,
     PROVIDER_ADAPTER_REQUIRED,
-    COORDINATED_UPGRADE_INCOMPATIBLE
+    RELEASE_BLOCKING_PRODUCT_DECISION
   }
 
   private final boolean supported;
@@ -54,13 +54,14 @@ public final class InterpreterLaunchCapability {
         false, null, reason, Decision.PROVIDER_ADAPTER_REQUIRED, null);
   }
 
-  /** Records a deliberate, operator-visible topology compatibility break for this protocol. */
-  public static InterpreterLaunchCapability incompatible(String feature, String reason) {
+  /** Records a supported topology that cannot be removed by a security patch alone. */
+  public static InterpreterLaunchCapability releaseBlockingDecision(
+      String feature, String reason) {
     if (feature == null || feature.isBlank()) {
       throw new IllegalArgumentException("Compatibility feature identifier is required");
     }
     return new InterpreterLaunchCapability(
-        false, null, reason, Decision.COORDINATED_UPGRADE_INCOMPATIBLE, feature);
+        false, null, reason, Decision.RELEASE_BLOCKING_PRODUCT_DECISION, feature);
   }
 
   public boolean isSupported() {
@@ -87,8 +88,8 @@ public final class InterpreterLaunchCapability {
     if (!supported) {
       String message = reason == null
           ? "Interpreter launcher does not support reserved secure launch" : reason;
-      if (decision == Decision.COORDINATED_UPGRADE_INCOMPATIBLE) {
-        message = "Coordinated-upgrade compatibility break for "
+      if (decision == Decision.RELEASE_BLOCKING_PRODUCT_DECISION) {
+        message = "Release-blocking product decision for "
             + compatibilityFeature + ": " + message;
       }
       throw new IOException(message);

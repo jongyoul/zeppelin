@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -34,8 +35,7 @@ class InterpreterProcessRetirementServiceTest {
   @Test
   void rejectsExpiredDeadlineBeforeSignallingProcess() {
     FakeProcess process = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
-    InterpreterProcessRetirementService service =
-        new InterpreterProcessRetirementService(pid -> Optional.of(process));
+    InterpreterProcessRetirementService service = service(process);
 
     assertThrows(IOException.class,
         () -> service.retire(identity(process.startInstant().orElseThrow()), System.nanoTime()));
@@ -45,13 +45,11 @@ class InterpreterProcessRetirementServiceTest {
   }
 
   @Test
-  void rejectsPidReuseWithoutSignallingReplacement() {
+  void pidReuseProvesOldGroupTerminalWithoutSignallingReplacement() throws Exception {
     FakeProcess replacement = new FakeProcess(123, Instant.ofEpochSecond(11, 20));
-    InterpreterProcessRetirementService service =
-        new InterpreterProcessRetirementService(pid -> Optional.of(replacement));
+    InterpreterProcessRetirementService service = service(replacement);
 
-    assertThrows(IOException.class, () -> service.retire(
-        identity(Instant.ofEpochSecond(10, 20)), deadline()));
+    service.retire(identity(Instant.ofEpochSecond(10, 20)), deadline());
 
     assertFalse(replacement.destroyed);
     assertFalse(replacement.destroyedForcibly);
@@ -61,8 +59,7 @@ class InterpreterProcessRetirementServiceTest {
   void gracefulAndForcedRetirementUseOneCallerDeadline() throws Exception {
     FakeProcess process = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
     process.exitOnForce = true;
-    InterpreterProcessRetirementService service =
-        new InterpreterProcessRetirementService(pid -> Optional.of(process));
+    InterpreterProcessRetirementService service = service(process);
 
     service.retire(identity(process.startInstant().orElseThrow()), deadline());
 
@@ -78,8 +75,7 @@ class InterpreterProcessRetirementServiceTest {
     root.descendants.add(child);
     root.exitOnForce = true;
     child.exitOnForce = true;
-    InterpreterProcessRetirementService service =
-        new InterpreterProcessRetirementService(pid -> Optional.of(root));
+    InterpreterProcessRetirementService service = service(root, child);
 
     service.retire(identity(root.startInstant().orElseThrow()), deadline());
 
@@ -98,8 +94,7 @@ class InterpreterProcessRetirementServiceTest {
     child.exitOnForce = true;
     delayedChild.exitOnForce = true;
     root.exitOnForce = true;
-    InterpreterProcessRetirementService service =
-        new InterpreterProcessRetirementService(pid -> Optional.of(root));
+    InterpreterProcessRetirementService service = service(root, child, delayedChild);
 
     service.retire(identity(root.startInstant().orElseThrow()), deadline());
 
@@ -112,8 +107,7 @@ class InterpreterProcessRetirementServiceTest {
     FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
     FakeProcess child = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
     root.descendants.add(child);
-    InterpreterProcessRetirementService service =
-        new InterpreterProcessRetirementService(pid -> Optional.of(root));
+    InterpreterProcessRetirementService service = service(root, child);
 
     assertThrows(IOException.class, () -> service.retire(
         identity(root.startInstant().orElseThrow()),
@@ -129,8 +123,7 @@ class InterpreterProcessRetirementServiceTest {
     FakeProcess child = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
     root.descendants.add(child);
     root.exitOnForce = true;
-    InterpreterProcessRetirementService service =
-        new InterpreterProcessRetirementService(pid -> Optional.of(root));
+    InterpreterProcessRetirementService service = service(root, child);
     InterpreterProcessRetirementService.PreparedRetirement retirement = service.prepare(
         identity(root.startInstant().orElseThrow()), deadline());
 
@@ -142,10 +135,73 @@ class InterpreterProcessRetirementServiceTest {
     assertFalse(child.destroyedForcibly);
   }
 
+  @Test
+  void reparentedDoubleForkChildIsRetiredFromDurableProcessGroup() throws Exception {
+    FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
+    FakeProcess reparentedChild = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
+    root.exitOnForce = true;
+    reparentedChild.exitOnForce = true;
+    InterpreterProcessRetirementService service = service(root, reparentedChild);
+
+    service.retire(identity(root.startInstant().orElseThrow()), deadline());
+
+    assertTrue(reparentedChild.destroyedForcibly);
+    assertFalse(reparentedChild.alive);
+  }
+
+  @Test
+  void absentLeaderStillRetiresReparentedDoubleForkChild() throws Exception {
+    FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
+    FakeProcess reparentedChild = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
+    root.alive = false;
+    reparentedChild.exitOnForce = true;
+    InterpreterProcessRetirementService service = service(root, reparentedChild);
+
+    service.retire(identity(root.startInstant().orElseThrow()), deadline());
+
+    assertTrue(reparentedChild.destroyedForcibly);
+    assertFalse(reparentedChild.alive);
+  }
+
+  @Test
+  void emptyDurableProcessGroupProvesTerminalAfterLeaderExit() throws Exception {
+    FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
+    root.alive = false;
+    InterpreterProcessRetirementService service = service(root);
+
+    service.retire(identity(root.startInstant().orElseThrow()), deadline());
+
+    assertFalse(root.destroyed);
+    assertFalse(root.destroyedForcibly);
+  }
+
+  private static InterpreterProcessRetirementService service(FakeProcess... processes) {
+    Map<Long, FakeProcess> byPid = new java.util.HashMap<>();
+    List<Long> groupMembers = new ArrayList<>();
+    for (FakeProcess process : processes) {
+      byPid.put(process.processId(), process);
+      if (process.isAlive()) {
+        groupMembers.add(process.processId());
+      }
+    }
+    return new InterpreterProcessRetirementService(
+        pid -> Optional.ofNullable(byPid.get(pid)),
+        (groupId, absoluteDeadlineNanos) -> {
+          List<Long> live = new ArrayList<>();
+          for (Long pid : groupMembers) {
+            FakeProcess process = byPid.get(pid);
+            if (process != null && process.isAlive()) {
+              live.add(pid);
+            }
+          }
+          return live;
+        });
+  }
+
   private static InterpreterProcessLaunchIdentity identity(Instant start) {
     return new InterpreterProcessLaunchIdentity(
         InterpreterProcessLaunchIdentity.LOCAL_PROCESS, "group", "incarnation",
-        "local:123:" + start.getEpochSecond() + ":" + start.getNano());
+        "local-group:123:" + start.getEpochSecond() + ":" + start.getNano() + ":123");
   }
 
   private static long deadline() {

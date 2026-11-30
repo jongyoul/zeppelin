@@ -99,43 +99,47 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
       return;
     }
     String containerId = identity.getLocator().substring("docker:".length());
-    DockerClient client = createDockerClient();
+    DockerClient client = createDockerClient(deadlineNanos);
     try {
-      requireProviderAuthority(identity, providerAuthority(client, zConf));
+      requireProviderAuthority(identity, ProviderOperationDeadline.call(
+          deadlineNanos, "Docker provider authority attestation",
+          () -> providerAuthority(client, zConf)));
       IOException lastFailure = null;
       while (System.nanoTime() < deadlineNanos) {
         try {
-          ContainerInfo info = client.inspectContainer(containerId);
+          ContainerInfo info = ProviderOperationDeadline.call(
+              deadlineNanos, "Docker container inspection",
+              () -> client.inspectContainer(containerId));
           if (!containerId.equals(info.id())) {
             throw new IOException("Docker interpreter identity was replaced");
           }
-        } catch (ContainerNotFoundException e) {
-          return;
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new IOException("Interrupted while retiring Docker interpreter", e);
-        } catch (DockerException e) {
-          lastFailure = new IOException("Docker interpreter inspection failed", e);
+        } catch (IOException e) {
+          if (causedByContainerNotFound(e)) {
+            return;
+          }
+          lastFailure = e;
         }
         try {
-          client.killContainer(containerId);
-        } catch (ContainerNotFoundException e) {
-          return;
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new IOException("Interrupted while killing Docker interpreter", e);
-        } catch (DockerException e) {
-          lastFailure = new IOException("Docker interpreter kill failed", e);
+          ProviderOperationDeadline.run(deadlineNanos, "Docker container kill", () -> {
+            client.killContainer(containerId);
+            return null;
+          });
+        } catch (IOException e) {
+          if (causedByContainerNotFound(e)) {
+            return;
+          }
+          lastFailure = e;
         }
         try {
-          client.removeContainer(containerId);
-        } catch (ContainerNotFoundException e) {
-          return;
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new IOException("Interrupted while removing Docker interpreter", e);
-        } catch (DockerException e) {
-          lastFailure = new IOException("Docker interpreter removal failed", e);
+          ProviderOperationDeadline.run(deadlineNanos, "Docker container removal", () -> {
+            client.removeContainer(containerId);
+            return null;
+          });
+        } catch (IOException e) {
+          if (causedByContainerNotFound(e)) {
+            return;
+          }
+          lastFailure = e;
         }
         try {
           Thread.sleep(Math.min(250, Math.max(1, TimeUnit.NANOSECONDS.toMillis(
@@ -157,6 +161,27 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
     return DefaultDockerClient.builder()
         .uri(URI.create(zConf.getString(
             ZeppelinConfiguration.ConfVars.ZEPPELIN_DOCKER_HOST))).build();
+  }
+
+  DockerClient createDockerClient(long deadlineNanos) throws IOException {
+    int timeoutMillis = ProviderOperationDeadline.remainingMillis(deadlineNanos);
+    return DefaultDockerClient.builder()
+        .uri(URI.create(zConf.getString(
+            ZeppelinConfiguration.ConfVars.ZEPPELIN_DOCKER_HOST)))
+        .connectTimeoutMillis(timeoutMillis)
+        .readTimeoutMillis(timeoutMillis)
+        .build();
+  }
+
+  private static boolean causedByContainerNotFound(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof ContainerNotFoundException) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
   }
 
   static String providerAuthority(DockerClient client, ZeppelinConfiguration configuration)

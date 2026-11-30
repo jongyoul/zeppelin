@@ -182,11 +182,12 @@ The authenticated interpreter IPC protocol does not persist callback or command 
 does not reconnect an interpreter process to a new Zeppelin server incarnation. Configure
 `zeppelin.recovery.storage.class` as
 `org.apache.zeppelin.interpreter.recovery.FileSystemRecoveryStorage` (or another implementation)
-to persist non-secret, provider-observed process identities. On server startup Zeppelin uses those
-records to retire every exact surviving local process, container, pod, or application before it
-admits a replacement. `zeppelin.recovery.dir` selects the metadata location. The default
-`org.apache.zeppelin.interpreter.recovery.NullRecoveryStorage` does not provide durable retirement
-reconciliation.
+for a shared durable ledger. On server startup Zeppelin uses those records to retire every exact
+surviving local process, container, pod, or application before it admits a replacement.
+`zeppelin.recovery.dir` selects the metadata location. Despite its historical name, the default
+`org.apache.zeppelin.interpreter.recovery.NullRecoveryStorage` disables process reconnection but
+delegates security retirement metadata to the owner-only local ledger in
+`zeppelin.recovery.dir`; it is durable on that host but is not a shared multi-server ledger.
 
 This is an explicit coordinated-restart and coordinated-upgrade contract. Stop all Zeppelin
 servers and interpreter processes, upgrade the server and interpreter shaded JARs together, then

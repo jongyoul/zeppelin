@@ -113,6 +113,67 @@ BOOTSTRAP_COMMAND_TOKEN=""
 BOOTSTRAP_CREDENTIAL_INPUT="${ZEPPELIN_INTERPRETER_CREDENTIAL_FILE-}"
 YARN_REMOTE_CREDENTIAL_DIR=""
 
+function establishDurableProcessGroup() {
+  local process_group_file=${ZEPPELIN_INTERPRETER_PROCESS_GROUP_FILE-}
+  if [[ -z "${process_group_file}" ]]; then
+    return
+  fi
+  if [[ "${ZEPPELIN_INTERPRETER_PROCESS_GROUP_MEMBER-}" == "1" ]]; then
+    unset ZEPPELIN_INTERPRETER_PROCESS_GROUP_MEMBER
+    unset ZEPPELIN_INTERPRETER_PROCESS_GROUP_FILE
+    return
+  fi
+  local parent_input parent metadata previous_umask group_leader observed_group status
+  parent_input=$(dirname "${process_group_file}")
+  if [[ -L "${parent_input}" || -e "${process_group_file}" || -L "${process_group_file}" ]]; then
+    echo "Interpreter process-group record is invalid"
+    exit 1
+  fi
+  parent=$(cd "${parent_input}" 2>/dev/null && pwd -P) || {
+    echo "Interpreter process-group directory is unavailable"
+    exit 1
+  }
+  metadata=$(launchGateObjectMetadata "${parent}") || {
+    echo "Unable to verify interpreter process-group directory"
+    exit 1
+  }
+  if [[ "${metadata}" != "$(id -u):700" ]]; then
+    echo "Interpreter process-group directory is not owner-only"
+    exit 1
+  fi
+
+  # Non-interactive Bash job control creates a new process group for the background child. The
+  # child is held behind the admission gate and becomes the durable group leader before any
+  # credential is read, downloader is run, or provider submission is made.
+  set -m
+  ZEPPELIN_INTERPRETER_PROCESS_GROUP_MEMBER=1 "${BASH_SOURCE[0]}" "$@" &
+  group_leader=$!
+  set +m
+  observed_group=$(ps -o pgid= -p "${group_leader}" 2>/dev/null | tr -d '[:space:]')
+  if [[ "${observed_group}" != "${group_leader}" ]]; then
+    kill -TERM -- "-${group_leader}" 2>/dev/null || true
+    wait "${group_leader}" 2>/dev/null || true
+    echo "Unable to establish interpreter process group"
+    exit 1
+  fi
+  previous_umask=$(umask)
+  umask 077
+  if ! (set -o noclobber; printf '%s:%s\n' "${group_leader}" "${group_leader}" \
+      > "${process_group_file}"); then
+    umask "${previous_umask}"
+    kill -TERM -- "-${group_leader}" 2>/dev/null || true
+    wait "${group_leader}" 2>/dev/null || true
+    echo "Unable to publish interpreter process-group record"
+    exit 1
+  fi
+  chmod 600 "${process_group_file}"
+  umask "${previous_umask}"
+  trap 'kill -TERM -- "-'"${group_leader}"'" 2>/dev/null || true' TERM INT HUP
+  wait "${group_leader}"
+  status=$?
+  exit "${status}"
+}
+
 function launchGateObjectMetadata() {
   local target=$1
   if stat -f '%u:%Lp' "${target}" >/dev/null 2>&1; then
@@ -197,8 +258,10 @@ function awaitDurableLaunchAdmission() {
   unset ZEPPELIN_INTERPRETER_LAUNCH_GATE_DEADLINE_EPOCH_MILLIS
 }
 
-# No bootstrap credential, downloader, provider submission, or callback is reachable until the
-# server has durably recorded this exact PID and birth time. The final exec below preserves both.
+# Establish the durable OS process group before waiting for admission. No bootstrap credential,
+# downloader, provider submission, or callback is reachable until the server has durably recorded
+# its exact leader birth identity and process-group ID.
+establishDurableProcessGroup "$@"
 awaitDurableLaunchAdmission
 
 if [[ "${ZEPPELIN_INTERPRETER_LAUNCHER-}" == "yarn" \

@@ -103,6 +103,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private volatile String providerIdentity;
   private final String providerAuthority;
   private volatile long launchDeadlineNanos;
+  private volatile long launchAdmissionDeadlineNanos;
   private Path stagingDir;
   private Path remoteCredentialPath;
   private Path remoteCredentialReadyPath;
@@ -135,16 +136,31 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     this.hadoopConf = YarnInterpreterProviderAuthority.configuration(properties);
     this.providerAuthority = YarnInterpreterProviderAuthority.authority(
         (YarnConfiguration) this.hadoopConf);
-
+    this.launchDeadlineNanos = deadlineAfterMillis(connectTimeout);
+    long nowNanos = System.nanoTime();
+    long remainingNanos = Math.max(1, launchDeadlineNanos - nowNanos);
+    long retirementReserveNanos = Math.min(
+        TimeUnit.MILLISECONDS.toNanos(500), Math.max(1, remainingNanos / 4));
+    this.launchAdmissionDeadlineNanos = Math.max(
+        nowNanos + 1, launchDeadlineNanos - retirementReserveNanos);
+    int providerTimeoutMillis = ProviderOperationDeadline.remainingMillis(
+        launchAdmissionDeadlineNanos);
+    this.hadoopConf.setInt("ipc.client.connect.timeout", providerTimeoutMillis);
+    this.hadoopConf.setInt("ipc.client.rpc-timeout.ms", providerTimeoutMillis);
+    this.hadoopConf.setInt("ipc.client.connect.max.retries.on.timeouts", 0);
+    this.hadoopConf.setInt("yarn.client.failover-retries-on-socket-timeouts", 0);
     yarnClient = YarnClient.createYarnClient();
     yarnClient.init(this.hadoopConf);
-    yarnClient.start();
-    try {
-      this.fs = FileSystem.get(hadoopConf);
-      this.localFs = FileSystem.getLocal(hadoopConf);
-    } catch (IOException e) {
-      throw new RuntimeException("Fail to create FileSystem", e);
-    }
+    ProviderOperationDeadline.run(launchAdmissionDeadlineNanos, "YARN client startup", () -> {
+      yarnClient.start();
+      return null;
+    });
+    this.fs = ProviderOperationDeadline.call(
+        launchAdmissionDeadlineNanos, "YARN filesystem connection",
+        () -> FileSystem.get(hadoopConf));
+    this.localFs = ProviderOperationDeadline.call(
+        launchAdmissionDeadlineNanos, "YARN local filesystem connection",
+        () -> FileSystem.getLocal(hadoopConf));
   }
 
   @Override
@@ -174,38 +190,55 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         || commandToken == null || !commandToken.matches("[A-Za-z0-9_-]{43}")) {
       throw new IOException("Yarn interpreter bootstrap credentials are unavailable");
     }
-    launchDeadlineNanos = deadlineAfterMillis(getConnectTimeout());
     try {
       LOGGER.info("Submitting zeppelin-interpreter app to yarn");
-      final YarnClientApplication yarnApplication = yarnClient.createApplication();
+      final YarnClientApplication yarnApplication = ProviderOperationDeadline.call(
+          launchAdmissionDeadlineNanos, "YARN application allocation",
+          () -> yarnClient.createApplication());
       final GetNewApplicationResponse appResponse = yarnApplication.getNewApplicationResponse();
       this.appId = appResponse.getApplicationId();
       ApplicationSubmissionContext appContext = yarnApplication.getApplicationSubmissionContext();
-      appContext = createApplicationSubmissionContext(appContext);
+      ApplicationSubmissionContext initialContext = appContext;
+      appContext = ProviderOperationDeadline.call(
+          launchAdmissionDeadlineNanos, "YARN application staging",
+          () -> createApplicationSubmissionContext(initialContext));
       String YARN_NODE_LABEL_EXPRESSION = "zeppelin.interpreter.yarn.node.label.expression";
       if(StringUtils.isNotEmpty(properties.getProperty(YARN_NODE_LABEL_EXPRESSION,""))) {
         appContext.setNodeLabelExpression(properties.getProperty(YARN_NODE_LABEL_EXPRESSION));
       }
-      yarnClient.submitApplication(appContext);
+      ApplicationSubmissionContext submittedContext = appContext;
+      ProviderOperationDeadline.run(
+          launchAdmissionDeadlineNanos, "YARN application submission", () -> {
+            yarnClient.submitApplication(submittedContext);
+            return null;
+          });
 
-      ApplicationReport appReport = getApplicationReport(appId);
+      ApplicationReport appReport = ProviderOperationDeadline.call(
+          launchAdmissionDeadlineNanos, "YARN application startup inspection",
+          () -> getApplicationReport(appId));
       while (appReport.getYarnApplicationState() != YarnApplicationState.FAILED &&
               appReport.getYarnApplicationState() != YarnApplicationState.FINISHED &&
               appReport.getYarnApplicationState() != YarnApplicationState.KILLED &&
               appReport.getYarnApplicationState() != YarnApplicationState.RUNNING) {
         LOGGER.info("Wait for zeppelin interpreter yarn app to be started");
-        if (System.nanoTime() >= launchDeadlineNanos) {
-          yarnClient.killApplication(this.appId);
+        if (System.nanoTime() >= launchAdmissionDeadlineNanos) {
+          ProviderOperationDeadline.run(
+              launchDeadlineNanos, "Timed-out YARN application kill", () -> {
+                yarnClient.killApplication(this.appId);
+                return null;
+              });
           throw new IOException("Launching zeppelin interpreter in yarn is time out, kill it now");
         }
         try {
           TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.SECONDS.toNanos(2),
-              Math.max(1, launchDeadlineNanos - System.nanoTime())));
+              Math.max(1, launchAdmissionDeadlineNanos - System.nanoTime())));
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
           throw new IOException("Interrupted while waiting for YARN application startup", e);
         }
-        appReport = getApplicationReport(appId);
+        appReport = ProviderOperationDeadline.call(
+            launchAdmissionDeadlineNanos, "YARN application startup inspection",
+            () -> getApplicationReport(appId));
       }
 
       if (appReport.getYarnApplicationState() != YarnApplicationState.RUNNING) {
@@ -222,15 +255,24 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       isYarnAppRunning.set(true);
       // Persist the exact non-secret app/attempt locator before credential staging is removed.
       // Only after this succeeds may the waiting container receive its bootstrap credential.
+      markProviderIdentityRetirementPending();
       setProviderAuthority(providerAuthority);
       admitProviderIdentity();
-      publishBootstrapCredential();
-      awaitBootstrapCredentialConsumption(launchDeadlineNanos);
+      ProviderOperationDeadline.run(
+          launchAdmissionDeadlineNanos, "YARN bootstrap credential publication", () -> {
+            publishBootstrapCredential();
+            return null;
+          });
+      awaitBootstrapCredentialConsumption(launchAdmissionDeadlineNanos);
     } catch (Exception e) {
       LOGGER.error("Fail to launch yarn interpreter process", e);
       if (appId != null) {
         try {
-          yarnClient.killApplication(appId);
+          ProviderOperationDeadline.run(
+              launchDeadlineNanos, "Failed YARN application kill", () -> {
+                yarnClient.killApplication(appId);
+                return null;
+              });
         } catch (Exception cleanupFailure) {
           e.addSuppressed(cleanupFailure);
         }
@@ -242,7 +284,10 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     } finally {
       if (stagingDir != null) {
         try {
-          if (!this.fs.delete(stagingDir, true)) {
+          boolean deleted = ProviderOperationDeadline.call(
+              launchDeadlineNanos, "YARN staging revocation",
+              () -> this.fs.delete(stagingDir, true));
+          if (!deleted) {
             throw new IOException(
                 "YARN credential staging was not durably revoked; application killed");
           }
@@ -254,21 +299,21 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     }
   }
 
-  private void killSubmittedApplication() throws IOException {
+  private void killSubmittedApplication(long deadlineNanos) throws IOException {
     if (appId == null) {
       return;
     }
-    try {
+    ProviderOperationDeadline.run(
+        deadlineNanos, "YARN pre-identity application kill", () -> {
       yarnClient.killApplication(appId);
-      isYarnAppRunning.set(false);
-    } catch (YarnException e) {
-      throw new IOException("Unable to revoke submitted YARN application " + appId, e);
-    }
+      return null;
+    });
+    isYarnAppRunning.set(false);
   }
 
   private void revokeSubmittedApplication(long deadlineNanos) throws IOException {
     if (providerIdentity == null) {
-      killSubmittedApplication();
+      killSubmittedApplication(deadlineNanos);
     } else {
       retireExactApplication(deadlineNanos);
       isYarnAppRunning.set(false);
@@ -736,7 +781,13 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
 
   private void awaitBootstrapCredentialConsumption(long deadlineNanos) throws IOException {
     while (System.nanoTime() < deadlineNanos) {
-      if (!fs.exists(remoteCredentialPath) && !fs.exists(remoteCredentialReadyPath)) {
+      boolean credentialExists = ProviderOperationDeadline.call(
+          deadlineNanos, "YARN bootstrap credential inspection",
+          () -> fs.exists(remoteCredentialPath));
+      boolean readyExists = ProviderOperationDeadline.call(
+          deadlineNanos, "YARN bootstrap readiness inspection",
+          () -> fs.exists(remoteCredentialReadyPath));
+      if (!credentialExists && !readyExists) {
         return;
       }
       try {
@@ -840,7 +891,9 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     IOException lastFailure = null;
     while (System.nanoTime() < deadlineNanos) {
       try {
-        ApplicationReport report = getApplicationReport(appId);
+        ApplicationReport report = ProviderOperationDeadline.call(
+            deadlineNanos, "YARN application retirement inspection",
+            () -> getApplicationReport(appId));
         YarnApplicationState state = report.getYarnApplicationState();
         if (state == YarnApplicationState.FAILED || state == YarnApplicationState.FINISHED
             || state == YarnApplicationState.KILLED) {
@@ -850,13 +903,17 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         if (!StringUtils.equals(providerIdentity, observed)) {
           throw new IOException("YARN application attempt identity was replaced");
         }
-        yarnClient.killApplication(appId);
-      } catch (ApplicationNotFoundException e) {
-        throw new IOException(
-            "YARN provider did not supply authoritative terminal proof", e);
-      } catch (YarnException | IOException e) {
-        lastFailure = e instanceof IOException
-            ? (IOException) e : new IOException("YARN ResourceManager retirement failed", e);
+        ProviderOperationDeadline.run(
+            deadlineNanos, "YARN application retirement kill", () -> {
+              yarnClient.killApplication(appId);
+              return null;
+            });
+      } catch (IOException e) {
+        if (causedByApplicationNotFound(e)) {
+          throw new IOException(
+              "YARN provider did not supply authoritative terminal proof", e);
+        }
+        lastFailure = e;
       }
       try {
         Thread.sleep(Math.min(250, Math.max(1, TimeUnit.NANOSECONDS.toMillis(
@@ -875,6 +932,17 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     long now = System.nanoTime();
     long deadline = now + TimeUnit.MILLISECONDS.toNanos(Math.max(1, timeoutMillis));
     return deadline < now ? Long.MAX_VALUE : deadline;
+  }
+
+  private static boolean causedByApplicationNotFound(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof ApplicationNotFoundException) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
   }
 
   @Override

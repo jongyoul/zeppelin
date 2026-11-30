@@ -185,7 +185,7 @@ public final class InterpreterProcessLaunchIdentity {
     if (locator == null) {
       return null;
     }
-    if (locator.startsWith("local:")) {
+    if (locator.startsWith("local:") || locator.startsWith("local-group:")) {
       return LOCAL_PROCESS;
     }
     if (locator.startsWith("docker:")) {
@@ -215,15 +215,24 @@ public final class InterpreterProcessLaunchIdentity {
       return locator.matches(
           "yarn:application_[0-9]+_[0-9]+:appattempt_[0-9]+_[0-9]+_[0-9]+");
     }
-    if (!LOCAL_PROCESS.equals(provider)
-        || !locator.matches("local:[1-9][0-9]*:[1-9][0-9]*:[0-9]{1,9}")) {
+    if (!LOCAL_PROCESS.equals(provider)) {
       return false;
     }
     String[] parts = locator.split(":", -1);
     try {
-      int nano = Integer.parseInt(parts[3]);
-      return parts.length == 4 && Long.parseLong(parts[1]) > 0
-          && Long.parseLong(parts[2]) > 0 && nano >= 0 && nano <= 999_999_999;
+      if (parts.length == 4 && "local".equals(parts[0])) {
+        int nano = Integer.parseInt(parts[3]);
+        return Long.parseLong(parts[1]) > 0 && Long.parseLong(parts[2]) > 0
+            && nano >= 0 && nano <= 999_999_999;
+      }
+      if (parts.length == 5 && "local-group".equals(parts[0])) {
+        long leaderPid = Long.parseLong(parts[1]);
+        int nano = Integer.parseInt(parts[3]);
+        long processGroupId = Long.parseLong(parts[4]);
+        return leaderPid > 0 && Long.parseLong(parts[2]) > 0
+            && nano >= 0 && nano <= 999_999_999 && processGroupId == leaderPid;
+      }
+      return false;
     } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
       return false;
     }

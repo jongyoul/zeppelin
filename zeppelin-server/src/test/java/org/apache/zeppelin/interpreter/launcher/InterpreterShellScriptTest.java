@@ -306,6 +306,7 @@ class InterpreterShellScriptTest {
     Files.setPosixFilePermissions(credentialFile,
         EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
     Path gateFile = launchDirectory.resolve("release");
+    Path processGroupFile = launchDirectory.resolve("process-group");
 
     ProcessBuilder processBuilder = new ProcessBuilder(
         zeppelinHome.resolve("bin/interpreter.sh").toString(),
@@ -324,14 +325,23 @@ class InterpreterShellScriptTest {
     environment.put("ZEPPELIN_INTERPRETER_LAUNCH_GATE_FILE", gateFile.toString());
     environment.put("ZEPPELIN_INTERPRETER_LAUNCH_GATE_DEADLINE_EPOCH_MILLIS",
         Long.toString(System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(30)));
+    environment.put("ZEPPELIN_INTERPRETER_PROCESS_GROUP_FILE",
+        processGroupFile.toString());
     environment.put("CAPTURE_FILE", captureFile.toString());
     environment.remove("ZEPPELIN_INTERPRETER_EVENT_TOKEN");
     environment.remove("ZEPPELIN_INTERPRETER_COMMAND_TOKEN");
 
     Process process = processBuilder.start();
-    Thread.sleep(200);
+    long groupRecordDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!Files.exists(processGroupFile) && process.isAlive()
+        && System.nanoTime() < groupRecordDeadline) {
+      Thread.sleep(10);
+    }
     assertTrue(process.isAlive());
     assertTrue(Files.exists(credentialFile));
+    assertTrue(Files.exists(processGroupFile));
+    assertTrue(Files.readString(processGroupFile, StandardCharsets.UTF_8)
+        .matches("([1-9][0-9]*):\\1\\n"));
     assertFalse(Files.exists(captureFile));
 
     Path pendingGate = launchDirectory.resolve("release.pending");
@@ -367,5 +377,18 @@ class InterpreterShellScriptTest {
             || line.contains("\"%ZEPPELIN_RUNNER%\""))
         .noneMatch(line -> line.contains("ZEPPELIN_INTERPRETER_EVENT_TOKEN")
             || line.contains("ZEPPELIN_INTERPRETER_COMMAND_TOKEN")));
+  }
+
+  @Test
+  void unixReservedLaunchPublishesProcessGroupBeforeAdmissionGate() throws Exception {
+    Path script = Paths.get("../bin/interpreter.sh").toAbsolutePath().normalize();
+    String source = Files.readString(script, StandardCharsets.UTF_8);
+
+    int processGroup = source.indexOf("establishDurableProcessGroup \"$@\"");
+    int admissionGate = source.indexOf("awaitDurableLaunchAdmission", processGroup);
+    assertTrue(processGroup > 0 && admissionGate > processGroup);
+    assertTrue(source.contains("set -m"));
+    assertTrue(source.contains("ps -o pgid= -p \"${group_leader}\""));
+    assertTrue(source.contains("set -o noclobber; printf '%s:%s\\n'"));
   }
 }

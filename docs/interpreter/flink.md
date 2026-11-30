@@ -378,9 +378,10 @@ In this mode Flink interpreter runs in the JobManager which is in yarn container
 
 > **Authenticated IPC compatibility:** application mode is rejected by the secure launch preflight
 > in the current protocol version because the JobManager interpreter incarnation cannot yet be
-> durably attested before credentials are released. This is an explicit coordinated-upgrade
-> compatibility break. Local and remote modes remain eligible; application mode requires a secure
-> Flink provider adapter and matching server/interpreter versions.
+> durably attested before credentials are released. Flink application mode remains a supported
+> Zeppelin topology, so disabling it is an explicit release-blocking product decision rather than
+> a compatible remediation. A release must either provide a secure Flink provider adapter or make
+> a separately reviewed decision narrowing product scope. Local and remote modes remain eligible.
 
 In order to run Flink in yarn application mode, you need to make the following settings:
 

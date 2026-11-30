@@ -43,7 +43,6 @@ import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
 import org.apache.zeppelin.interpreter.launcher.InterpreterLauncher;
 import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchIdentity;
 import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchReservation;
-import org.apache.zeppelin.interpreter.launcher.InterpreterProcessRetirementService;
 import org.apache.zeppelin.interpreter.recovery.NullRecoveryStorage;
 import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
 import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
@@ -822,7 +821,7 @@ public class InterpreterSetting {
           "Existing interpreter processes do not support reserved secure launch");
     }
     if (option.isUserImpersonate()) {
-      return InterpreterLaunchCapability.incompatible(
+      return InterpreterLaunchCapability.releaseBlockingDecision(
           "interpreter-user-impersonation",
           "Interpreter impersonation does not support reserved secure launch");
     }
@@ -851,7 +850,7 @@ public class InterpreterSetting {
       String master = properties.getProperty("spark.master", "local[*]");
       String deployMode = properties.getProperty("spark.submit.deployMode", "client");
       if ("cluster".equalsIgnoreCase(deployMode)) {
-        return InterpreterLaunchCapability.incompatible(
+        return InterpreterLaunchCapability.releaseBlockingDecision(
             "spark-cluster-deploy-mode",
             "Spark cluster deploy mode does not support reserved secure launch");
       }
@@ -863,7 +862,7 @@ public class InterpreterSetting {
     if ("flink".equals(group)) {
       String mode = properties.getProperty("flink.execution.mode");
       if (mode != null && mode.toLowerCase(java.util.Locale.ROOT).contains("application")) {
-        return InterpreterLaunchCapability.incompatible(
+        return InterpreterLaunchCapability.releaseBlockingDecision(
             "flink-application-mode",
             "Flink application mode does not support reserved secure launch");
       }
@@ -889,7 +888,7 @@ public class InterpreterSetting {
           InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
     }
     if (option.isUserImpersonate()) {
-      return InterpreterLaunchCapability.incompatible(
+      return InterpreterLaunchCapability.releaseBlockingDecision(
           "interpreter-user-impersonation",
           "Interpreter impersonation lacks an attested child-process identity adapter");
     }
@@ -915,7 +914,7 @@ public class InterpreterSetting {
           .toLowerCase(java.util.Locale.ROOT);
       String deployMode = properties.getProperty("spark.submit.deployMode", "client");
       if ("cluster".equalsIgnoreCase(deployMode)) {
-        return InterpreterLaunchCapability.incompatible(
+        return InterpreterLaunchCapability.releaseBlockingDecision(
             "spark-cluster-deploy-mode",
             "Spark cluster mode requires an explicit secure provider adapter");
       }
@@ -929,7 +928,7 @@ public class InterpreterSetting {
     if ("FlinkInterpreterLauncher".equals(launcherPlugin)) {
       String mode = properties.getProperty("flink.execution.mode", "local");
       if (!"local".equalsIgnoreCase(mode) && !"remote".equalsIgnoreCase(mode)) {
-        return InterpreterLaunchCapability.incompatible(
+        return InterpreterLaunchCapability.releaseBlockingDecision(
             "flink-application-mode",
             "Flink application mode requires an explicit secure provider adapter");
       }
@@ -1050,8 +1049,7 @@ public class InterpreterSetting {
             aborted = true;
             interpreterEventServer.revokeCallbackToken(interpreterGroupId, callbackToken);
             try {
-              new InterpreterProcessRetirementService().retire(
-                  identity, reservation.getAbsoluteDeadlineNanos());
+              reservation.abort();
             } catch (IOException retirementFailure) {
               e.addSuppressed(retirementFailure);
             }

@@ -41,6 +41,13 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(ManagedInterpreterGroup.class);
 
+  private enum ProcessState {
+    EMPTY,
+    STARTING,
+    ACTIVE,
+    RETIREMENT_PENDING
+  }
+
   private InterpreterSetting interpreterSetting;
   private volatile RemoteInterpreterProcess remoteInterpreterProcess;
   private Object interpreterProcessCreationLock = new Object();
@@ -48,6 +55,7 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
   private volatile long lastUsedTimeInMillis = System.currentTimeMillis();
   private volatile boolean launchingInterpreterProcess;
   private boolean providerRetirementAttempted;
+  private ProcessState processState = ProcessState.EMPTY;
 
   /**
    * Create InterpreterGroup with given id and interpreterSetting, used in ZeppelinServer
@@ -70,32 +78,66 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
       throws IOException {
     synchronized (interpreterProcessCreationLock) {
       try {
+        if (remoteInterpreterProcess != null
+            && processState == ProcessState.RETIREMENT_PENDING) {
+          if (remoteInterpreterProcess.isProviderRetirementPending()) {
+            throw new IOException(
+                "Previous interpreter launch retirement remains pending");
+          }
+          // A later authoritative provider notification may complete retirement. Persist that
+          // terminal snapshot before allowing the next launch attempt; never return the dead
+          // failed candidate from the process cache.
+          interpreterSetting.getRecoveryStorage()
+              .onInterpreterClientStop(remoteInterpreterProcess);
+          remoteInterpreterProcess = null;
+          processState = ProcessState.EMPTY;
+          providerRetirementAttempted = false;
+        }
         if (remoteInterpreterProcess == null) {
           launchingInterpreterProcess = true;
+          processState = ProcessState.STARTING;
           LOGGER.info("Create InterpreterProcess for InterpreterGroup: {}", getId());
           RemoteInterpreterEventServer eventServer = interpreterSetting.getInterpreterSettingManager()
               .getInterpreterEventServer();
           try {
             remoteInterpreterProcess = interpreterSetting.createInterpreterProcess(id, userName,
                     properties);
-            remoteInterpreterProcess.start(userName);
-            remoteInterpreterProcess.init(zConf, id,
-                IdleInterpreterReclaimer.processConfigurationOverrides(zConf,
-                    interpreterSetting));
-            getInterpreterSetting().getRecoveryStorage()
-                    .onInterpreterClientStart(remoteInterpreterProcess);
+            boolean startCompleted = false;
+            try {
+              remoteInterpreterProcess.start(userName);
+              startCompleted = true;
+              remoteInterpreterProcess.init(zConf, id,
+                  IdleInterpreterReclaimer.processConfigurationOverrides(zConf,
+                      interpreterSetting));
+              getInterpreterSetting().getRecoveryStorage()
+                      .onInterpreterClientStart(remoteInterpreterProcess);
+              processState = ProcessState.ACTIVE;
+            } catch (IOException | RuntimeException e) {
+              if (startCompleted && remoteInterpreterProcess.isProviderRetirementPending()) {
+                try {
+                  // A post-admission init/checkpoint failure owns exactly one cleanup attempt.
+                  // A start() failure is cleaned by the provider's own launch state machine and
+                  // is deliberately not stopped a second time here.
+                  remoteInterpreterProcess.stop();
+                } catch (RuntimeException retirementFailure) {
+                  e.addSuppressed(retirementFailure);
+                }
+              }
+              throw e;
+            }
           } catch (IOException | RuntimeException e) {
             String callbackToken = eventServer.getCallbackToken(id);
             eventServer.revokeCallbackToken(id, callbackToken);
             if (remoteInterpreterProcess != null) {
-              try {
-                remoteInterpreterProcess.stop();
-              } catch (RuntimeException retirementFailure) {
-                e.addSuppressed(retirementFailure);
-              }
               if (!remoteInterpreterProcess.isProviderRetirementPending()) {
                 remoteInterpreterProcess = null;
+                processState = ProcessState.EMPTY;
+              } else {
+                processState = ProcessState.RETIREMENT_PENDING;
+                providerRetirementAttempted = true;
               }
+            } else {
+              processState = ProcessState.EMPTY;
             }
             throw e;
           }
@@ -215,6 +257,7 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
           return;
         }
         remoteInterpreterProcess = null;
+        processState = ProcessState.EMPTY;
         interpreterSetting.removeInterpreterGroup(id, this);
       }
     }

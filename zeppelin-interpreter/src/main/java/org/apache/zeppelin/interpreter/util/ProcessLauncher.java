@@ -32,9 +32,14 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -47,6 +52,8 @@ import java.util.stream.Stream;
 public abstract class ProcessLauncher implements ExecuteResultHandler {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(ProcessLauncher.class);
+  public static final String PROCESS_GROUP_FILE_ENV =
+      "ZEPPELIN_INTERPRETER_PROCESS_GROUP_FILE";
 
   public enum State {
     NEW,
@@ -202,9 +209,91 @@ public abstract class ProcessLauncher implements ExecuteResultHandler {
         .orElse(null);
   }
 
+  /**
+   * Waits for the gated runner to publish the child process group that exists before admission.
+   * The supervisor launched by Commons Exec is deliberately not the durable authority: its child
+   * is a process-group leader, so re-parented and double-forked descendants remain discoverable
+   * after either the supervisor or the group leader exits.
+   */
+  public String waitForLaunchedProcessGroupIdentity(long deadlineNanos) throws IOException {
+    String groupFileName = envs.get(PROCESS_GROUP_FILE_ENV);
+    if (StringUtils.isBlank(groupFileName)) {
+      throw new IOException("Interpreter process-group record is unavailable");
+    }
+    Path groupFile = Path.of(groupFileName);
+    while (System.nanoTime() < deadlineNanos && isAlive()) {
+      if (Files.exists(groupFile) && !Files.isSymbolicLink(groupFile)) {
+        org.apache.zeppelin.util.FileUtils.verifyOwnerOnlyFile(
+            groupFile,
+            EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+        if (Files.size(groupFile) > 128) {
+          throw new IOException("Interpreter process-group record is invalid");
+        }
+        String[] fields = Files.readString(groupFile, StandardCharsets.UTF_8)
+            .trim().split(":", -1);
+        try {
+          if (fields.length != 2) {
+            throw new NumberFormatException("wrong field count");
+          }
+          long leaderPid = Long.parseLong(fields[0]);
+          long processGroupId = Long.parseLong(fields[1]);
+          if (leaderPid < 1 || processGroupId != leaderPid) {
+            throw new NumberFormatException("invalid process-group leader");
+          }
+          Optional<ProcessHandle> leader = ProcessHandle.of(leaderPid);
+          Optional<Instant> start = leader.flatMap(handle -> handle.info().startInstant());
+          if (leader.map(ProcessHandle::isAlive).orElse(false)
+              && start.isPresent() && isDescendantOfLaunchedProcess(leaderPid)) {
+            return "local-group:" + leaderPid + ":" + start.get().getEpochSecond()
+                + ":" + start.get().getNano() + ":" + processGroupId;
+          }
+        } catch (NumberFormatException e) {
+          throw new IOException("Interpreter process-group record is invalid", e);
+        }
+      }
+      try {
+        TimeUnit.MILLISECONDS.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while identifying interpreter process group", e);
+      }
+    }
+    throw new IOException("Unable to identify interpreter process group before deadline");
+  }
+
   /** Returns true only while the originally launched PID and birth time are still current. */
   public boolean isLaunchedProcessIdentityCurrent(String expectedIdentity) {
-    return expectedIdentity != null && expectedIdentity.equals(getLaunchedProcessIdentity());
+    if (expectedIdentity == null || !expectedIdentity.startsWith("local-group:")) {
+      return expectedIdentity != null && expectedIdentity.equals(getLaunchedProcessIdentity());
+    }
+    String[] fields = expectedIdentity.split(":", -1);
+    try {
+      if (fields.length != 5) {
+        return false;
+      }
+      long leaderPid = Long.parseLong(fields[1]);
+      Instant expectedStart = Instant.ofEpochSecond(
+          Long.parseLong(fields[2]), Integer.parseInt(fields[3]));
+      long processGroupId = Long.parseLong(fields[4]);
+      Optional<ProcessHandle> leader = ProcessHandle.of(leaderPid);
+      return leaderPid == processGroupId
+          && leader.map(ProcessHandle::isAlive).orElse(false)
+          && leader.flatMap(handle -> handle.info().startInstant())
+              .map(expectedStart::equals).orElse(false)
+          && isDescendantOfLaunchedProcess(leaderPid);
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  private boolean isDescendantOfLaunchedProcess(long processId) {
+    Process launched = process;
+    if (launched == null || !launched.isAlive()) {
+      return false;
+    }
+    try (Stream<ProcessHandle> descendants = launched.descendants()) {
+      return descendants.anyMatch(handle -> handle.pid() == processId);
+    }
   }
 
   /** Returns the exact live descendant that is executing the requested interpreter main class. */
@@ -284,6 +373,22 @@ public abstract class ProcessLauncher implements ExecuteResultHandler {
     if (watchdog != null && isAlive()) {
       watchdog.destroyProcess();
       watchdog = null;
+    }
+  }
+
+  /** Waits for the retained pre-identity process without creating another timeout budget. */
+  public void waitForTerminationUntil(long absoluteDeadlineNanos) throws IOException {
+    Process current = process;
+    while (current != null && current.isAlive() && System.nanoTime() < absoluteDeadlineNanos) {
+      try {
+        TimeUnit.MILLISECONDS.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while retiring interpreter launcher", e);
+      }
+    }
+    if (current != null && current.isAlive()) {
+      throw new IOException("Interpreter launcher did not stop before deadline");
     }
   }
 

@@ -105,6 +105,23 @@ Start zeppelin on Kubernetes cluster,
 kubectl apply -f zeppelin-server.yaml
 ```
 
+The stock Deployment uses the `Recreate` strategy intentionally. Authenticated interpreter IPC
+does not support overlapping Zeppelin server versions. For an upgrade, first scale the existing
+Deployment to zero and wait until the server Pod and every interpreter Pod have terminated. Then
+apply the new server and interpreter artifacts together and scale back to one replica:
+
+```sh
+kubectl scale deployment zeppelin-server --replicas=0
+kubectl wait --for=delete pod -l app.kubernetes.io/name=zeppelin-server --timeout=300s
+kubectl wait --for=delete pod -l interpreterGroupId --all-namespaces --timeout=300s
+kubectl apply -f zeppelin-server.yaml
+kubectl scale deployment zeppelin-server --replicas=1
+```
+
+Do not change this Deployment to `RollingUpdate`. If provider terminal state cannot be proved,
+restore access to the original provider and complete reconciliation before starting a replacement
+server; deleting the recovery ledger is not a safe upgrade procedure.
+
 Port forward Zeppelin server port,
 
 ```sh

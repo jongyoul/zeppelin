@@ -211,6 +211,11 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     return providerRetirementPending;
   }
 
+  /** Marks a provider-created incarnation pending before its durable admission callback. */
+  protected final void markProviderIdentityRetirementPending() {
+    providerRetirementPending = true;
+  }
+
   /** Called only after the exact provider incarnation is observed terminal. */
   protected final void markProviderIdentityTerminal() {
     providerRetirementPending = false;

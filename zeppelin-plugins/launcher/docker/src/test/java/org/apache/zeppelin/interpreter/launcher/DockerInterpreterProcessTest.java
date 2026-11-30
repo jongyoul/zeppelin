@@ -45,6 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -125,7 +126,7 @@ class DockerInterpreterProcessTest {
   void providerIdentityMustBePersistedBeforeContainerIsStarted() throws Exception {
     DockerInterpreterProcess intp = spy(newProcess());
     DockerClient mockDocker = mock(DockerClient.class);
-    doReturn(mockDocker).when(intp).createDockerClient(anyString());
+    doReturn(mockDocker).when(intp).createDockerClient(anyString(), anyLong());
     stubDaemonIdentity(mockDocker);
     when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
@@ -149,7 +150,7 @@ class DockerInterpreterProcessTest {
     DockerClient mockDocker = mock(DockerClient.class);
     AtomicInteger terminations = new AtomicInteger();
     intp.setTerminationListener(terminations::incrementAndGet);
-    doReturn(mockDocker).when(intp).createDockerClient(anyString());
+    doReturn(mockDocker).when(intp).createDockerClient(anyString(), anyLong());
     stubDaemonIdentity(mockDocker);
 
     when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
@@ -171,7 +172,7 @@ class DockerInterpreterProcessTest {
   void start_removesContainer_evenWhenKillFailsDuringCleanup() throws Exception {
     DockerInterpreterProcess intp = spy(newProcess());
     DockerClient mockDocker = mock(DockerClient.class);
-    doReturn(mockDocker).when(intp).createDockerClient(anyString());
+    doReturn(mockDocker).when(intp).createDockerClient(anyString(), anyLong());
     stubDaemonIdentity(mockDocker);
 
     when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
@@ -261,7 +262,7 @@ class DockerInterpreterProcessTest {
     when(observedInfo.id()).thenReturn("daemon-b");
     when(persistedClient.info()).thenReturn(persistedInfo);
     when(observedClient.info()).thenReturn(observedInfo);
-    doReturn(observedClient).when(launcher).createDockerClient();
+    doReturn(observedClient).when(launcher).createDockerClient(anyLong());
     InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
         InterpreterProcessLaunchIdentity.DOCKER_CONTAINER,
         "group",
@@ -270,7 +271,7 @@ class DockerInterpreterProcessTest {
         DockerInterpreterLauncher.providerAuthority(persistedClient, zConf));
 
     assertThrows(IOException.class, () -> launcher.retireRecoveredProcess(
-        identity, System.nanoTime() + 1_000_000));
+        identity, System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(1)));
 
     verify(observedClient, never()).inspectContainer(anyString());
   }

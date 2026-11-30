@@ -26,10 +26,12 @@ User impersonation enables to run zeppelin interpreter process as a web frontend
 > **Authenticated IPC compatibility:** the current authenticated interpreter IPC protocol fails
 > closed before launch when `User Impersonate` is enabled because the SSH/sudo child topology does
 > not yet provide an attested child-process incarnation and isolated launch credential contract.
-> This is an explicit coordinated-upgrade compatibility break, not a weakening of the
-> impersonation confinement guarantee. Keep the server and interpreter artifacts on the same
-> version; do not enable this topology until the deployment includes a secure impersonation
-> provider adapter.
+> User impersonation remains a supported Zeppelin topology, so disabling it is not a
+> release-compatible security fix. This is an explicit release-blocking product decision: either
+> ship a secure impersonation provider adapter with attested child identity and isolated launch
+> credentials, or make a separately reviewed compatibility decision that narrows the release
+> scope. Keep the server and interpreter artifacts on the same version; this candidate must not be
+> released as a compatible replacement while the decision remains unresolved.
 
 ## Setup
 

@@ -49,7 +49,7 @@ class InterpreterReservedLaunchCapabilityTest {
   }
 
   @Test
-  void classifiesImpersonationAsAnExplicitCompatibilityDecisionBeforeSideEffects() {
+  void classifiesImpersonationAsAReleaseBlockingProductDecisionBeforeSideEffects() {
     PluginManager pluginManager = mock(PluginManager.class);
     RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
     InterpreterOption option = new InterpreterOption();
@@ -58,7 +58,7 @@ class InterpreterReservedLaunchCapabilityTest {
     InterpreterLaunchCapability capability =
         setting.getSecureLaunchCapability(new Properties());
 
-    assertEquals(InterpreterLaunchCapability.Decision.COORDINATED_UPGRADE_INCOMPATIBLE,
+    assertEquals(InterpreterLaunchCapability.Decision.RELEASE_BLOCKING_PRODUCT_DECISION,
         capability.getDecision());
     assertEquals("interpreter-user-impersonation", capability.getCompatibilityFeature());
     IOException failure = assertThrows(IOException.class,
@@ -79,7 +79,7 @@ class InterpreterReservedLaunchCapabilityTest {
 
     InterpreterLaunchCapability yarnCapability = spark.getReservedLaunchCapability(yarn);
     assertFalse(yarnCapability.isSupported());
-    assertEquals(InterpreterLaunchCapability.Decision.COORDINATED_UPGRADE_INCOMPATIBLE,
+    assertEquals(InterpreterLaunchCapability.Decision.RELEASE_BLOCKING_PRODUCT_DECISION,
         yarnCapability.getDecision());
     assertEquals("spark-cluster-deploy-mode", yarnCapability.getCompatibilityFeature());
     IOException sparkFailure = assertThrows(IOException.class,
@@ -103,7 +103,7 @@ class InterpreterReservedLaunchCapabilityTest {
 
     InterpreterLaunchCapability capability = flink.getReservedLaunchCapability(properties);
     assertFalse(capability.isSupported());
-    assertEquals(InterpreterLaunchCapability.Decision.COORDINATED_UPGRADE_INCOMPATIBLE,
+    assertEquals(InterpreterLaunchCapability.Decision.RELEASE_BLOCKING_PRODUCT_DECISION,
         capability.getDecision());
     assertEquals("flink-application-mode", capability.getCompatibilityFeature());
     IOException flinkFailure = assertThrows(IOException.class,

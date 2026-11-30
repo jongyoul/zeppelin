@@ -74,7 +74,7 @@ class RecoveryUtilsTest {
 
     assertTrue(RecoveryUtils.restoreFromRecoveryData(
         document(record("group-a", "11111111-1111-1111-1111-111111111111",
-            "local:1234:5678:900")),
+            "local-group:1234:5678:900:1234")),
         "setting", fixture.manager, fixture.conf,
         (identity, deadline) -> retired.add(identity)).isEmpty());
 
@@ -82,7 +82,7 @@ class RecoveryUtilsTest {
     assertEquals("group-a", retired.get(0).getInterpreterGroupId());
     assertEquals("11111111-1111-1111-1111-111111111111",
         retired.get(0).getIncarnationId());
-    assertEquals("local:1234:5678:900", retired.get(0).getLocator());
+    assertEquals("local-group:1234:5678:900:1234", retired.get(0).getLocator());
   }
 
   @Test
@@ -91,9 +91,9 @@ class RecoveryUtilsTest {
     List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
     String recovery = document(
         record("valid", "11111111-1111-1111-1111-111111111111",
-            "local:1234:5678:900"),
+            "local-group:1234:5678:900:1234"),
         record("valid", "22222222-2222-2222-2222-222222222222",
-            "local:1235:5679:901"),
+            "local-group:1235:5679:901:1235"),
         record("invalid", "not-a-uuid", "docker:replacement"),
         record("short", "33333333-3333-3333-3333-333333333333", "local:1"));
 
@@ -134,9 +134,9 @@ class RecoveryUtilsTest {
     List<String> attempts = new ArrayList<>();
     String recovery = document(
         record("first", "11111111-1111-1111-1111-111111111111",
-            "local:1234:5678:900"),
+            "local-group:1234:5678:900:1234"),
         record("second", "22222222-2222-2222-2222-222222222222",
-            "local:1235:5679:901"));
+            "local-group:1235:5679:901:1235"));
 
     assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
         recovery, "setting", fixture.manager, fixture.conf,
@@ -157,6 +157,23 @@ class RecoveryUtilsTest {
 
     assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
         "{\"version\":6,\"records\":[]}", "setting", fixture.manager, fixture.conf,
+        (identity, deadline) -> retired.add(identity)));
+    assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
+        "{\"version\":7,\"records\":[]}", "setting", fixture.manager, fixture.conf,
+        (identity, deadline) -> retired.add(identity)));
+
+    assertTrue(retired.isEmpty());
+  }
+
+  @Test
+  void rootOnlyLocalLocatorCannotDeleteLedgerWithoutDescendantProof() {
+    Fixture fixture = new Fixture();
+    List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
+
+    assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
+        document(record("legacy-local", "11111111-1111-1111-1111-111111111111",
+            "local:1234:5678:900")),
+        "setting", fixture.manager, fixture.conf,
         (identity, deadline) -> retired.add(identity)));
 
     assertTrue(retired.isEmpty());
@@ -181,11 +198,11 @@ class RecoveryUtilsTest {
   void missingOrWrongProviderAuthorityFailsBeforeProviderRetirement() {
     Fixture fixture = new Fixture();
     List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
-    String missing = "{\"version\":7,\"records\":[{"
+    String missing = "{\"version\":8,\"records\":[{"
         + "\"interpreterGroupId\":\"group-a\","
         + "\"incarnationId\":\"11111111-1111-1111-1111-111111111111\","
         + "\"provider\":\"local-process\","
-        + "\"providerIdentity\":\"local:1234:5678:900\"}]}";
+        + "\"providerIdentity\":\"local-group:1234:5678:900:1234\"}]}";
     String wrong = missing.replace("}]}",
         ",\"providerAuthority\":\"authority-v1:docker-container:"
             + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}");
@@ -201,7 +218,7 @@ class RecoveryUtilsTest {
   }
 
   private static String document(String... records) {
-    return "{\"version\":7,\"records\":[" + String.join(",", records) + "]}";
+    return "{\"version\":8,\"records\":[" + String.join(",", records) + "]}";
   }
 
   private static String record(String groupId,

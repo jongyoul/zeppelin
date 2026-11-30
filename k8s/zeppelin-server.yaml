@@ -99,7 +99,9 @@ spec:
     matchLabels:
       app.kubernetes.io/name: zeppelin-server
   strategy:
-    type: RollingUpdate
+    # Authenticated interpreter credentials and durable retirement records are bound to one
+    # Zeppelin server incarnation. Never overlap old and new server Pods during an upgrade.
+    type: Recreate
   template:
     metadata:
       labels:

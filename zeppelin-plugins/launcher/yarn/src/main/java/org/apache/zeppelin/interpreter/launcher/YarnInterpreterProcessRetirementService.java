@@ -25,7 +25,6 @@ import org.apache.hadoop.yarn.api.records.YarnApplicationState;
 import org.apache.hadoop.yarn.client.api.YarnClient;
 import org.apache.hadoop.yarn.conf.YarnConfiguration;
 import org.apache.hadoop.yarn.exceptions.ApplicationNotFoundException;
-import org.apache.hadoop.yarn.exceptions.YarnException;
 import org.apache.hadoop.yarn.util.ConverterUtils;
 
 /** Reconciles one exact YARN application attempt to a terminal state. */
@@ -71,15 +70,25 @@ public final class YarnInterpreterProcessRetirementService {
       throw new IOException("YARN interpreter retirement locator is invalid", e);
     }
 
+    YarnConfiguration boundedConfiguration = new YarnConfiguration(configuration);
+    int remainingMillis = ProviderOperationDeadline.remainingMillis(deadlineNanos);
+    boundedConfiguration.setInt("ipc.client.connect.timeout", remainingMillis);
+    boundedConfiguration.setInt("ipc.client.rpc-timeout.ms", remainingMillis);
+    boundedConfiguration.setInt("ipc.client.connect.max.retries.on.timeouts", 0);
+    boundedConfiguration.setInt("yarn.client.failover-retries-on-socket-timeouts", 0);
     YarnClient client = clientFactory.create();
-    client.init(configuration);
-    client.start();
+    client.init(boundedConfiguration);
+    ProviderOperationDeadline.run(deadlineNanos, "YARN client startup", () -> {
+      client.start();
+      return null;
+    });
     IOException lastFailure = null;
     try {
       while (System.nanoTime() < deadlineNanos) {
         try {
-          ApplicationReport report = client.getApplicationReport(
-              expectedAttempt.getApplicationId());
+          ApplicationReport report = ProviderOperationDeadline.call(
+              deadlineNanos, "YARN application inspection",
+              () -> client.getApplicationReport(expectedAttempt.getApplicationId()));
           YarnApplicationState state = report.getYarnApplicationState();
           if (state == YarnApplicationState.FAILED || state == YarnApplicationState.FINISHED
               || state == YarnApplicationState.KILLED) {
@@ -88,13 +97,16 @@ public final class YarnInterpreterProcessRetirementService {
           if (!expectedAttempt.equals(report.getCurrentApplicationAttemptId())) {
             throw new IOException("YARN interpreter application attempt was replaced");
           }
-          client.killApplication(expectedAttempt.getApplicationId());
-        } catch (ApplicationNotFoundException e) {
-          throw new IOException(
-              "YARN provider did not supply authoritative terminal proof", e);
-        } catch (YarnException | IOException e) {
-          lastFailure = e instanceof IOException
-              ? (IOException) e : new IOException("YARN retirement request failed", e);
+          ProviderOperationDeadline.run(deadlineNanos, "YARN application kill", () -> {
+            client.killApplication(expectedAttempt.getApplicationId());
+            return null;
+          });
+        } catch (IOException e) {
+          if (causedByApplicationNotFound(e)) {
+            throw new IOException(
+                "YARN provider did not supply authoritative terminal proof", e);
+          }
+          lastFailure = e;
         }
         try {
           Thread.sleep(Math.min(250, Math.max(1, TimeUnit.NANOSECONDS.toMillis(
@@ -109,5 +121,16 @@ public final class YarnInterpreterProcessRetirementService {
     }
     throw lastFailure == null
         ? new IOException("YARN interpreter did not terminate before deadline") : lastFailure;
+  }
+
+  private static boolean causedByApplicationNotFound(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof ApplicationNotFoundException) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
   }
 }

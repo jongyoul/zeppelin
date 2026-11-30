@@ -112,6 +112,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
   private volatile String bootstrapProviderIdentity;
   private volatile String observedProviderAuthority;
   private volatile long bootstrapBindingDeadlineNanos;
+  private volatile long bootstrapAdmissionDeadlineNanos;
 
   public K8sRemoteInterpreterProcess(
           KubernetesClient client,
@@ -199,23 +200,37 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     bootstrapSecretBound = false;
     bootstrapPodUid = null;
     bootstrapProviderIdentity = null;
-    observedProviderAuthority = K8sStandardInterpreterLauncher.providerAuthority(
-        client, interpreterNamespace);
     long nowNanos = System.nanoTime();
     long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1, getConnectTimeout()));
     bootstrapBindingDeadlineNanos = nowNanos + timeoutNanos;
     if (bootstrapBindingDeadlineNanos < nowNanos) {
       bootstrapBindingDeadlineNanos = Long.MAX_VALUE;
     }
+    long remainingNanos = Math.max(1, bootstrapBindingDeadlineNanos - nowNanos);
+    long retirementReserveNanos = Math.min(
+        TimeUnit.MILLISECONDS.toNanos(500), Math.max(1, remainingNanos / 4));
+    bootstrapAdmissionDeadlineNanos = Math.max(
+        nowNanos + 1, bootstrapBindingDeadlineNanos - retirementReserveNanos);
+    observedProviderAuthority = K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+        client, bootstrapAdmissionDeadlineNanos, "Kubernetes provider authority attestation",
+        () -> K8sStandardInterpreterLauncher.providerAuthority(client, interpreterNamespace));
     try {
       // The Pod references a deliberately absent Secret and therefore cannot run its bootstrap
       // init container until the Secret is created for this exact provider-assigned Pod UID.
-      apply(specTemplates, false, templateProperties);
+      K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+          client, bootstrapAdmissionDeadlineNanos, "Kubernetes interpreter manifest apply", () -> {
+            apply(specTemplates, false, templateProperties);
+            return null;
+          });
       if (!bootstrapPodConfigured) {
         throw new IOException(
             "Kubernetes interpreter template did not define the expected interpreter pod");
       }
-      createBootstrapSecretForPod();
+      K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+          client, bootstrapAdmissionDeadlineNanos, "Kubernetes bootstrap secret creation", () -> {
+            createBootstrapSecretForPod();
+            return null;
+          });
     } catch (IOException | RuntimeException e) {
       try {
         retireStartupPod(bootstrapBindingDeadlineNanos);
@@ -223,7 +238,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       } catch (IOException | RuntimeException cleanupFailure) {
         e.addSuppressed(cleanupFailure);
       }
-      deleteBootstrapSecret();
+      deleteBootstrapSecret(bootstrapBindingDeadlineNanos);
       callbackToken = null;
       commandToken = null;
       processStopped("Kubernetes interpreter startup failed: " + e.getMessage());
@@ -235,35 +250,69 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       // WATCH
       PodPhaseWatcher podWatcher = new PodPhaseWatcher(
           phase -> StringUtils.equalsAnyIgnoreCase(phase, "Succeeded", "Failed", "Running"));
-      try (Watch watch = client.pods().inNamespace(interpreterNamespace).withName(podName).watch(podWatcher)) {
-        podWatcher.getCountDownLatch().await();
-      } catch (InterruptedException e) {
-        LOGGER.error("Interrupt received during waiting for Running phase. Try to stop the interpreter and interrupt the current thread.", e);
-        processStopped("Start process was interrupted during waiting for Running phase");
-        stop();
-        Thread.currentThread().interrupt();
+      try {
+        K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+            client, bootstrapAdmissionDeadlineNanos, "Kubernetes interpreter pod watch", () -> {
+              try (Watch watch = client.pods().inNamespace(interpreterNamespace)
+                  .withName(podName).watch(podWatcher)) {
+                podWatcher.getCountDownLatch().await();
+              }
+              return null;
+            });
+      } catch (IOException e) {
+        try {
+          retireStartupPod(bootstrapBindingDeadlineNanos);
+          markProviderIdentityTerminal();
+        } catch (IOException cleanupFailure) {
+          e.addSuppressed(cleanupFailure);
+        }
+        deleteBootstrapSecret(bootstrapBindingDeadlineNanos);
+        callbackToken = null;
+        commandToken = null;
+        processStopped("Kubernetes interpreter pod watch failed: " + e.getMessage());
+        throw e;
       }
     }
-
-    long startTime = System.currentTimeMillis();
-    long timeoutTime = startTime + getConnectTimeout();
 
     // wait until interpreter send started message through thrift rpc
     synchronized (started) {
       while (!started.get() && !Thread.currentThread().isInterrupted()) {
-        long timeToTimeout = timeoutTime - System.currentTimeMillis();
-        if (timeToTimeout <= 0) {
-          processStopped("The start process was aborted while waiting for the interpreter to start. PodPhase before stop: " + getPodPhase());
-          stop();
-          throw new IOException("Launching zeppelin interpreter on kubernetes is time out, kill it now");
+        long admissionRemainingNanos = bootstrapAdmissionDeadlineNanos - System.nanoTime();
+        if (admissionRemainingNanos <= 0) {
+          processStopped("The start process exceeded its absolute provider deadline");
+          IOException timeout = new IOException(
+              "Launching zeppelin interpreter on Kubernetes exceeded its admission deadline");
+          try {
+            retireStartupPod(bootstrapBindingDeadlineNanos);
+            markProviderIdentityTerminal();
+          } catch (IOException cleanupFailure) {
+            timeout.addSuppressed(cleanupFailure);
+          }
+          deleteBootstrapSecret(bootstrapBindingDeadlineNanos);
+          callbackToken = null;
+          commandToken = null;
+          throw timeout;
         }
         try {
-          started.wait(timeToTimeout);
+          long waitMillis = TimeUnit.NANOSECONDS.toMillis(admissionRemainingNanos);
+          int waitNanos = (int) (admissionRemainingNanos
+              - TimeUnit.MILLISECONDS.toNanos(waitMillis));
+          started.wait(waitMillis, waitNanos);
         } catch (InterruptedException e) {
-          LOGGER.error("Interrupt received during started wait. Try to stop the interpreter and interrupt the current thread.", e);
-          processStopped("The start process was interrupted while waiting for the interpreter to start. PodPhase before stop: " + getPodPhase());
-          stop();
           Thread.currentThread().interrupt();
+          processStopped("The Kubernetes interpreter start was interrupted");
+          IOException interrupted = new IOException(
+              "Interrupted while waiting for the Kubernetes interpreter to start", e);
+          try {
+            retireStartupPod(bootstrapBindingDeadlineNanos);
+            markProviderIdentityTerminal();
+          } catch (IOException cleanupFailure) {
+            interrupted.addSuppressed(cleanupFailure);
+          }
+          deleteBootstrapSecret(bootstrapBindingDeadlineNanos);
+          callbackToken = null;
+          commandToken = null;
+          throw interrupted;
         }
       }
     }
@@ -287,7 +336,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     } catch (IOException | RuntimeException e) {
       LOGGER.warn("Kubernetes interpreter remains pending durable retirement", e);
     } finally {
-      deleteBootstrapSecret();
+      deleteBootstrapSecret(retirementDeadlineNanos);
       callbackToken = null;
       commandToken = null;
     }
@@ -320,7 +369,9 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     while (System.nanoTime() < deadlineNanos) {
       Pod pod;
       try {
-        pod = client.pods().inNamespace(interpreterNamespace).withName(podName).get();
+        pod = K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+            client, deadlineNanos, "Kubernetes pod retirement inspection",
+            () -> client.pods().inNamespace(interpreterNamespace).withName(podName).get());
       } catch (RuntimeException e) {
         throw new IOException("Unable to observe Kubernetes interpreter retirement", e);
       }
@@ -331,7 +382,11 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       if (!deleteIssued) {
         String path = "/api/v1/namespaces/" + interpreterNamespace + "/pods/" + podName;
         try {
-          client.raw(path, "DELETE", options);
+          K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+              client, deadlineNanos, "Kubernetes pod retirement deletion", () -> {
+                client.raw(path, "DELETE", options);
+                return null;
+              });
         } catch (RuntimeException e) {
           throw new IOException("Unable to delete exact Kubernetes interpreter pod", e);
         }
@@ -352,7 +407,9 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     if (StringUtils.isBlank(bootstrapPodUid)) {
       Pod pod;
       try {
-        pod = client.pods().inNamespace(interpreterNamespace).withName(podName).get();
+        pod = K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+            client, deadlineNanos, "Failed Kubernetes launch inspection",
+            () -> client.pods().inNamespace(interpreterNamespace).withName(podName).get());
       } catch (RuntimeException e) {
         throw new IOException("Unable to observe failed Kubernetes interpreter launch", e);
       }
@@ -527,6 +584,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     secret.getMetadata().setOwnerReferences(java.util.Collections.singletonList(owner));
     bootstrapPodUid = podUid;
     bootstrapProviderIdentity = providerIdentity;
+    markProviderIdentityRetirementPending();
     setProviderAuthority(observedProviderAuthority);
     admitProviderIdentity();
     try {
@@ -642,6 +700,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
   void confirmBootstrapBindingForTesting() {
     synchronized (started) {
       bootstrapBindingDeadlineNanos = Long.MAX_VALUE;
+      bootstrapAdmissionDeadlineNanos = Long.MAX_VALUE;
       bootstrapSecretBound = true;
       started.notifyAll();
     }
@@ -652,10 +711,12 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     bootstrapProviderIdentity = providerIdentity;
   }
 
-  private void deleteBootstrapSecret() {
+  private void deleteBootstrapSecret(long deadlineNanos) {
     try {
-      Secret secret = client.secrets().inNamespace(interpreterNamespace)
-          .withName(getBootstrapSecretName()).get();
+      Secret secret = K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+          client, deadlineNanos, "Kubernetes bootstrap secret inspection",
+          () -> client.secrets().inNamespace(interpreterNamespace)
+              .withName(getBootstrapSecretName()).get());
       if (secret == null) {
         return;
       }
@@ -668,9 +729,13 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
         LOGGER.error("Refusing to delete a Kubernetes bootstrap secret with an unexpected owner");
         return;
       }
-      client.secrets().inNamespace(interpreterNamespace)
-          .withName(getBootstrapSecretName()).delete();
-    } catch (RuntimeException e) {
+      K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+          client, deadlineNanos, "Kubernetes bootstrap secret deletion", () -> {
+            client.secrets().inNamespace(interpreterNamespace)
+                .withName(getBootstrapSecretName()).delete();
+            return null;
+          });
+    } catch (IOException | RuntimeException e) {
       LOGGER.warn("Unable to delete one-time Kubernetes bootstrap secret", e);
     }
   }
@@ -895,8 +960,11 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       int localForwardedPodPort =
           RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces();
       try {
-        localPortForward = client.pods().inNamespace(interpreterNamespace).withName(podName)
-            .portForward(K8S_INTERPRETER_SERVICE_PORT, localForwardedPodPort);
+        localPortForward = K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+            client, bootstrapAdmissionDeadlineNanos,
+            "Kubernetes interpreter port forwarding", () ->
+                client.pods().inNamespace(interpreterNamespace).withName(podName)
+                    .portForward(K8S_INTERPRETER_SERVICE_PORT, localForwardedPodPort));
         observeRegistrationEndpoint("localhost", localForwardedPodPort);
       } catch (IOException | RuntimeException e) {
         abortRegistrationEndpointPreparation();
@@ -931,7 +999,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     }
     synchronized (started) {
       while (!bootstrapSecretBound && !Thread.currentThread().isInterrupted()) {
-        long remainingNanos = bootstrapBindingDeadlineNanos - System.nanoTime();
+        long remainingNanos = bootstrapAdmissionDeadlineNanos - System.nanoTime();
         if (remainingNanos <= 0) {
           throw new IllegalStateException(
               "Kubernetes bootstrap secret was not bound to the pod identity");
@@ -945,11 +1013,19 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
         }
       }
     }
-    deleteBootstrapSecret();
-    if (client.secrets().inNamespace(interpreterNamespace)
-        .withName(getBootstrapSecretName()).get() != null) {
+    deleteBootstrapSecret(bootstrapBindingDeadlineNanos);
+    try {
+      Secret remainingSecret = K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+          client, bootstrapBindingDeadlineNanos, "Kubernetes bootstrap revocation check",
+          () -> client.secrets().inNamespace(interpreterNamespace)
+              .withName(getBootstrapSecretName()).get());
+      if (remainingSecret != null) {
+        throw new IllegalStateException(
+            "One-time Kubernetes bootstrap secret remained after authenticated registration");
+      }
+    } catch (IOException e) {
       throw new IllegalStateException(
-          "One-time Kubernetes bootstrap secret remained after authenticated registration");
+          "Unable to prove Kubernetes bootstrap credential revocation", e);
     }
     super.processStarted(preparedPort, preparedHost);
     LOGGER.info("Interpreter pod created {}:{}", getHost(), getPort());

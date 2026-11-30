@@ -50,14 +50,26 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   private static final Pattern YARN_APP_PATTER = Pattern.compile("Submitted application (\\w+)");
   private static final long RETIREMENT_RESERVE_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
 
+  private enum LaunchState {
+    NEW,
+    PREPARED,
+    RELEASED,
+    RETIREMENT_PENDING,
+    TERMINAL
+  }
+
   private final String interpreterRunner;
   private InterpreterProcessLauncher interpreterProcessLauncher;
   private volatile org.apache.hadoop.yarn.api.records.ApplicationId yarnApplicationId;
   private Path launchCredentialDirectory;
   private Path reservedLaunchGate;
+  private Path reservedProcessGroupFile;
   private long reservedLaunchDeadlineNanos;
   private long reservedAdmissionDeadlineNanos;
   private InterpreterProcessLaunchIdentity reservedLaunchIdentity;
+  private volatile LaunchState launchState = LaunchState.NEW;
+  private boolean launcherCleanupPerformed;
+  private IOException launchRetirementFailure;
 
   public ExecRemoteInterpreterProcess(
       int intpEventServerPort,
@@ -114,15 +126,15 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     addReservedLaunchGate(reservedEnvironment);
     try {
       launch(userName, reservedEnvironment);
-      String locator = interpreterProcessLauncher.getLaunchedProcessIdentity();
-      if (locator == null) {
-        throw new IOException("Unable to identify the gated interpreter process incarnation");
-      }
+      String locator = interpreterProcessLauncher.waitForLaunchedProcessGroupIdentity(
+          reservedAdmissionDeadlineNanos);
       reservedLaunchIdentity = new InterpreterProcessLaunchIdentity(
           InterpreterProcessLaunchIdentity.LOCAL_PROCESS,
           getInterpreterGroupId(), getIncarnationId(), locator,
           InterpreterProcessLaunchIdentity.localProviderAuthority());
       setProviderAuthority(reservedLaunchIdentity.getProviderAuthority());
+      markProviderIdentityRetirementPending();
+      launchState = LaunchState.PREPARED;
       return reservedLaunchIdentity;
     } catch (IOException | RuntimeException e) {
       try {
@@ -165,13 +177,15 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
           EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
       interpreterProcessLauncher.waitForReadyUntil(reservedAdmissionDeadlineNanos);
       validateReadyProcess();
-      if (!interpreterProcessLauncher.isProcessIdentityCurrent(
-          reservedLaunchIdentity.getLocator(), RemoteInterpreterServer.class.getName(),
-          getInterpreterGroupId())) {
+      interpreterProcessLauncher.waitForProcessIdentity(
+          RemoteInterpreterServer.class.getName(), getInterpreterGroupId(),
+          reservedAdmissionDeadlineNanos);
+      if (!isPreparedLaunchIdentityCurrent(reservedLaunchIdentity.getLocator())) {
         throw new IOException(
-            "Registered interpreter JVM did not preserve the admitted process incarnation");
+            "Registered interpreter JVM left the admitted process group");
       }
       detectAndMonitorYarnApplication();
+      launchState = LaunchState.RELEASED;
     } catch (IOException | RuntimeException e) {
       try {
         abortPreparedStart();
@@ -186,20 +200,54 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   /** Aborts a prepared launch without creating a new timeout budget. */
   public synchronized void abortPreparedStart() throws IOException {
+    if (launchState == LaunchState.TERMINAL) {
+      return;
+    }
+    if (launchState == LaunchState.RETIREMENT_PENDING) {
+      throw new IOException(
+          "Interpreter launch retirement remains pending", launchRetirementFailure);
+    }
     InterpreterProcessLauncher launcher = interpreterProcessLauncher;
     IOException failure = null;
     if (reservedLaunchIdentity != null && reservedLaunchDeadlineNanos != 0) {
       try {
         new InterpreterProcessRetirementService().retire(
             reservedLaunchIdentity, reservedLaunchDeadlineNanos);
+        launchState = LaunchState.TERMINAL;
+        interpreterProcessLauncher = null;
+        if (isProviderRetirementPending()) {
+          markProviderIdentityTerminal();
+        }
       } catch (IOException e) {
+        launchState = LaunchState.RETIREMENT_PENDING;
+        launchRetirementFailure = e;
         failure = e;
       }
-    } else if (launcher != null && (reservedLaunchDeadlineNanos == 0
-        || System.nanoTime() < reservedLaunchDeadlineNanos)) {
-      // Before an exact child identity exists, the retained Process object is the only non-ABA
-      // authority available. Stop it only inside the original launch budget.
-      launcher.stop();
+    } else if (launcher != null && !launcherCleanupPerformed) {
+      if (reservedLaunchDeadlineNanos != 0
+          && System.nanoTime() >= reservedLaunchDeadlineNanos) {
+        markProviderIdentityRetirementPending();
+        launchState = LaunchState.RETIREMENT_PENDING;
+        launchRetirementFailure = new IOException(
+            "Interpreter launch deadline expired before pre-identity cleanup");
+        failure = launchRetirementFailure;
+      } else {
+        // Before an exact child identity exists, the retained Process object is the only non-ABA
+        // authority available. Stop it only inside the original launch budget.
+        launcherCleanupPerformed = true;
+        launcher.stop();
+        try {
+          launcher.waitForTerminationUntil(reservedLaunchDeadlineNanos == 0
+              ? deadlineAfterMillis(getConnectTimeout()) : reservedLaunchDeadlineNanos);
+          launchState = LaunchState.TERMINAL;
+          interpreterProcessLauncher = null;
+        } catch (IOException e) {
+          markProviderIdentityRetirementPending();
+          launchState = LaunchState.RETIREMENT_PENDING;
+          launchRetirementFailure = e;
+          failure = e;
+        }
+      }
     }
     cleanupLaunchFiles();
     if (failure != null) {
@@ -313,7 +361,10 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   private void addReservedLaunchGate(Map<String, String> environment) {
     reservedLaunchGate = launchCredentialDirectory.resolve("release");
+    reservedProcessGroupFile = launchCredentialDirectory.resolve("process-group");
     environment.put(InterpreterRpcSasl.LAUNCH_GATE_ENV, reservedLaunchGate.toString());
+    environment.put(org.apache.zeppelin.interpreter.util.ProcessLauncher.PROCESS_GROUP_FILE_ENV,
+        reservedProcessGroupFile.toString());
     long remainingNanos = Math.max(1, reservedAdmissionDeadlineNanos - System.nanoTime());
     long remainingMillis = Math.max(1,
         TimeUnit.NANOSECONDS.toMillis(remainingNanos - 1) + 1);
@@ -333,6 +384,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     }
     try {
       Files.deleteIfExists(directory.resolve("release"));
+      Files.deleteIfExists(directory.resolve("process-group"));
       Files.deleteIfExists(directory.resolve("credential"));
       Files.deleteIfExists(directory);
     } catch (IOException e) {
@@ -340,6 +392,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     }
     launchCredentialDirectory = null;
     reservedLaunchGate = null;
+    reservedProcessGroupFile = null;
   }
 
   private static long deadlineAfterMillis(long timeoutMillis) {
@@ -376,8 +429,10 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   public void stop() {
     boolean terminal = false;
     InterpreterProcessLauncher launcher = interpreterProcessLauncher;
-    long retirementDeadline = deadlineAfterMillis(Math.max(
-        getConnectTimeout(), RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500L));
+    long retirementDeadline = launchState == LaunchState.RETIREMENT_PENDING
+        ? reservedLaunchDeadlineNanos
+        : deadlineAfterMillis(Math.max(
+            getConnectTimeout(), RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500L));
     try {
       super.close();
       if (launcher == null) {
@@ -392,12 +447,9 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
       }
       InterpreterProcessRetirementService.PreparedRetirement retirement =
           new InterpreterProcessRetirementService().prepare(identity, retirementDeadline);
-      if (!retirement.hasObservedRoot()) {
-        throw new IOException(
-            "Interpreter root exited before its descendant tree could be pinned");
-      }
       retirement.retire(retirementDeadline);
       interpreterProcessLauncher = null;
+      launchState = LaunchState.TERMINAL;
       terminal = true;
       LOGGER.info("Remote exec process tree of interpreter group: {} is terminated",
           getInterpreterGroupId());

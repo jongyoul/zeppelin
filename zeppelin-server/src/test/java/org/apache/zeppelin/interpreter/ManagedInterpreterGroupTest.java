@@ -36,6 +36,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.doThrow;
@@ -244,6 +245,88 @@ class ManagedInterpreterGroupTest {
 
     verify(setting, never()).removeInterpreterGroup("terminal", group);
     assertEquals(process, group.getInterpreterProcess());
+  }
+
+  @Test
+  void failedStartOwnsCleanupAndDeadPendingCandidateIsNeverReturned() throws Exception {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
+    RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
+    Properties properties = new Properties();
+    when(setting.getInterpreterSettingManager()).thenReturn(manager);
+    when(manager.getInterpreterEventServer()).thenReturn(eventServer);
+    when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
+    when(setting.createInterpreterProcess("failed", "user", properties)).thenReturn(process);
+    doThrow(new IOException("simulated provider start failure"))
+        .when(process).start("user");
+    when(process.isProviderRetirementPending()).thenReturn(true);
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("failed", setting, zConf);
+
+    assertThrows(IOException.class,
+        () -> group.getOrCreateInterpreterProcess("user", properties));
+    assertThrows(IOException.class,
+        () -> group.getOrCreateInterpreterProcess("user", properties));
+
+    verify(process, never()).stop();
+    verify(setting, times(1)).createInterpreterProcess("failed", "user", properties);
+    assertEquals(process, group.getInterpreterProcess());
+  }
+
+  @Test
+  void postAdmissionFailureRunsProviderCleanupExactlyOnce() throws Exception {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
+    RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
+    Properties properties = new Properties();
+    when(setting.getInterpreterSettingManager()).thenReturn(manager);
+    when(manager.getInterpreterEventServer()).thenReturn(eventServer);
+    when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
+    when(setting.createInterpreterProcess("failed", "user", properties)).thenReturn(process);
+    when(process.isProviderRetirementPending()).thenReturn(true);
+    doThrow(new IOException("simulated durable post-init checkpoint failure"))
+        .when(recoveryStorage).onInterpreterClientStart(process);
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("failed", setting, zConf);
+
+    assertThrows(IOException.class,
+        () -> group.getOrCreateInterpreterProcess("user", properties));
+    group.close();
+
+    verify(process, times(1)).stop();
+    assertEquals(process, group.getInterpreterProcess());
+  }
+
+  @Test
+  void terminalProofMakesFailedLaunchStateRetryableWithoutReturningDeadProcess()
+      throws Exception {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
+    RemoteInterpreterProcess failed = mock(RemoteInterpreterProcess.class);
+    RemoteInterpreterProcess replacement = mock(RemoteInterpreterProcess.class);
+    Properties properties = new Properties();
+    when(setting.getInterpreterSettingManager()).thenReturn(manager);
+    when(manager.getInterpreterEventServer()).thenReturn(eventServer);
+    when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
+    when(setting.createInterpreterProcess("retry", "user", properties))
+        .thenReturn(failed, replacement);
+    doThrow(new IOException("simulated provider start failure"))
+        .when(failed).start("user");
+    when(failed.isProviderRetirementPending()).thenReturn(true, false);
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("retry", setting, zConf);
+
+    assertThrows(IOException.class,
+        () -> group.getOrCreateInterpreterProcess("user", properties));
+    RemoteInterpreterProcess observed =
+        group.getOrCreateInterpreterProcess("user", properties);
+
+    assertEquals(replacement, observed);
+    verify(recoveryStorage).onInterpreterClientStop(failed);
+    verify(setting, times(2)).createInterpreterProcess("retry", "user", properties);
   }
 
   private static void installProcess(ManagedInterpreterGroup group,

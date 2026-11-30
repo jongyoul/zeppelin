@@ -32,6 +32,7 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
@@ -174,17 +175,34 @@ public class LocalRecoveryStorage extends RecoveryStorage {
 
     @Override
     public void writeExclusive(String name, String content) throws IOException {
-      File file = new File(recoveryDir, name);
-      if (file.exists()) {
-        throw new IOException("Recovery ledger object already exists");
+      byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+      if (bytes.length > MAX_LEDGER_OBJECT_BYTES) {
+        throw new IOException("Recovery ledger object exceeds its size limit");
       }
-      org.apache.zeppelin.util.FileUtils.atomicWriteToFile(content, file,
+      Path staging = Files.createTempFile(
+          recoveryDir.toPath(), ".ledger-stage-", ".pending");
+      Files.setPosixFilePermissions(staging,
           EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-      try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.WRITE)) {
-        channel.force(true);
+      Path destination = recoveryDir.toPath().resolve(name);
+      try {
+        Files.write(staging, bytes, StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING);
+        try (FileChannel channel = FileChannel.open(staging, StandardOpenOption.WRITE)) {
+          channel.force(true);
+        }
+        // Publishing a hard link is one atomic no-replace filesystem operation. A backend that
+        // cannot provide this contract fails before admission instead of falling back to an
+        // exists-then-REPLACE_EXISTING race.
+        Files.createLink(destination, staging);
+        syncDirectory();
+        verify(destination.toFile());
+      } catch (FileAlreadyExistsException e) {
+        throw new IOException("Recovery ledger object already exists", e);
+      } finally {
+        if (Files.deleteIfExists(staging)) {
+          syncDirectory();
+        }
       }
-      syncDirectory();
-      verify(file);
     }
 
     @Override

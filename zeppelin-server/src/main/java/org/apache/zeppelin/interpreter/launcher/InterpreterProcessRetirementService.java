@@ -17,8 +17,13 @@
 package org.apache.zeppelin.interpreter.launcher;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,14 +57,26 @@ public final class InterpreterProcessRetirementService {
     }
   }
 
+  interface ProcessGroupAccess {
+    List<Long> members(long processGroupId, long absoluteDeadlineNanos) throws IOException;
+  }
+
   private final ProcessAccess processAccess;
+  private final ProcessGroupAccess processGroupAccess;
 
   public InterpreterProcessRetirementService() {
-    this(processId -> ProcessHandle.of(processId).map(JvmProcessReference::new));
+    this(processId -> ProcessHandle.of(processId).map(JvmProcessReference::new),
+        new PsProcessGroupAccess());
   }
 
   InterpreterProcessRetirementService(ProcessAccess processAccess) {
+    this(processAccess, new PsProcessGroupAccess());
+  }
+
+  InterpreterProcessRetirementService(ProcessAccess processAccess,
+                                      ProcessGroupAccess processGroupAccess) {
     this.processAccess = processAccess;
+    this.processGroupAccess = processGroupAccess;
   }
 
   /**
@@ -72,25 +89,44 @@ public final class InterpreterProcessRetirementService {
   }
 
   /**
-   * Pins the exact root and every currently observable descendant before any shutdown signal is
-   * sent. The returned reservation keeps those native process handles even if the root exits and
-   * the descendants are subsequently re-parented by the operating system.
+   * Pins the exact group leader when present and every currently observable group member before
+   * any shutdown signal is sent. The returned reservation keeps those native process handles even
+   * if the leader exits and the descendants are subsequently re-parented by the operating system.
    */
   public PreparedRetirement prepare(
       InterpreterProcessLaunchIdentity identity, long absoluteDeadlineNanos) throws IOException {
     requireRemainingBudget(absoluteDeadlineNanos);
     LocalProcessLocator locator = validateLocalIdentity(identity);
+    List<Long> groupMembers = processGroupAccess.members(
+        locator.processGroupId, absoluteDeadlineNanos);
     Optional<ProcessReference> candidate = processAccess.find(locator.processId);
     if (candidate.isEmpty() || !candidate.get().isAlive()) {
-      return new PreparedRetirement(null);
+      if (groupMembers.isEmpty()) {
+        return new PreparedRetirement(
+            null, locator.processGroupId, true, processAccess, processGroupAccess);
+      }
+      // The PGID cannot be reused while any member of the old group remains. Pin and retire those
+      // re-parented members even though the original leader has already exited.
+      PreparedRetirement retirement = new PreparedRetirement(
+          null, locator.processGroupId, false, processAccess, processGroupAccess);
+      retirement.captureProcesses(absoluteDeadlineNanos);
+      return retirement;
     }
     ProcessReference process = candidate.get();
     Optional<Instant> observedStart = process.startInstant();
     if (observedStart.isEmpty() || !locator.startInstant.equals(observedStart.get())) {
-      throw new IOException("Interpreter process identity no longer matches");
+      // A PGID cannot be reused until its former group is empty. A different birth identity for
+      // the process-group leader therefore proves the recorded group terminal; never signal the
+      // replacement incarnation.
+      return new PreparedRetirement(
+          null, locator.processGroupId, true, processAccess, processGroupAccess);
     }
-    PreparedRetirement retirement = new PreparedRetirement(process);
-    retirement.captureDescendants(absoluteDeadlineNanos);
+    if (!groupMembers.contains(locator.processId)) {
+      throw new IOException("Interpreter process-group leader left its recorded group");
+    }
+    PreparedRetirement retirement = new PreparedRetirement(
+        process, locator.processGroupId, false, processAccess, processGroupAccess);
+    retirement.captureProcesses(absoluteDeadlineNanos);
     return retirement;
   }
 
@@ -98,10 +134,22 @@ public final class InterpreterProcessRetirementService {
   public static final class PreparedRetirement {
     private final ProcessReference root;
     private final ProcessIdentity rootIdentity;
+    private final long processGroupId;
+    private final boolean terminalWithoutSignal;
+    private final ProcessAccess processAccess;
+    private final ProcessGroupAccess processGroupAccess;
     private final Map<ProcessIdentity, ProcessReference> processes = new LinkedHashMap<>();
 
-    private PreparedRetirement(ProcessReference root) throws IOException {
+    private PreparedRetirement(ProcessReference root,
+                               long processGroupId,
+                               boolean terminalWithoutSignal,
+                               ProcessAccess processAccess,
+                               ProcessGroupAccess processGroupAccess) throws IOException {
       this.root = root;
+      this.processGroupId = processGroupId;
+      this.terminalWithoutSignal = terminalWithoutSignal;
+      this.processAccess = processAccess;
+      this.processGroupAccess = processGroupAccess;
       ProcessIdentity observedRoot = root == null ? null : remember(root);
       if (root != null && observedRoot == null) {
         throw new IOException("Interpreter root exited before its process tree was pinned");
@@ -120,13 +168,13 @@ public final class InterpreterProcessRetirementService {
      */
     public void retire(long absoluteDeadlineNanos) throws IOException {
       requireRemainingBudget(absoluteDeadlineNanos);
-      if (root == null) {
+      if (root == null && terminalWithoutSignal) {
         return;
       }
       // An exec keeps the admitted PID and birth time while replacing the gated shell with the
       // interpreter JVM (and may briefly pass through spark-submit). The exact birth identity is
       // the authority; command-line reconstruction would create an unretirable crash window.
-      captureDescendants(absoluteDeadlineNanos);
+      captureProcesses(absoluteDeadlineNanos);
       long gracefulDeadline = Math.min(
           absoluteDeadlineNanos, saturatingAdd(System.nanoTime(), MAX_GRACEFUL_NANOS));
       if (!retireDescendants(false, gracefulDeadline, absoluteDeadlineNanos)) {
@@ -134,9 +182,9 @@ public final class InterpreterProcessRetirementService {
           throw new IOException("Interpreter descendants did not stop before deadline");
         }
       }
-      // Keep the root alive as the durable process-tree anchor until every known descendant is
-      // terminal. Force the root last so a resistant child can never outlive the only locator in
-      // the recovery ledger.
+      // When present, keep the root alive as the durable process-tree anchor until every known
+      // descendant is terminal. When it already exited, the still-live PGID is the anchor. Force
+      // the root last and require a final empty-group observation before deleting the ledger.
       if (!forceTreeUntilExit(absoluteDeadlineNanos)) {
         throw new IOException("Interpreter process tree did not stop before deadline");
       }
@@ -145,7 +193,7 @@ public final class InterpreterProcessRetirementService {
     private boolean retireDescendants(
         boolean force, long phaseDeadlineNanos, long absoluteDeadlineNanos) throws IOException {
       while (System.nanoTime() < phaseDeadlineNanos) {
-        captureDescendants(absoluteDeadlineNanos);
+        captureProcesses(absoluteDeadlineNanos);
         boolean live = false;
         List<Map.Entry<ProcessIdentity, ProcessReference>> snapshot =
             new ArrayList<>(processes.entrySet());
@@ -161,7 +209,7 @@ public final class InterpreterProcessRetirementService {
           } else {
             tracked.getValue().destroy();
           }
-          captureDescendants(absoluteDeadlineNanos);
+          captureProcesses(absoluteDeadlineNanos);
         }
         if (!live || !hasLiveDescendants()) {
           return true;
@@ -180,7 +228,7 @@ public final class InterpreterProcessRetirementService {
 
     private boolean forceTreeUntilExit(long absoluteDeadlineNanos) throws IOException {
       while (System.nanoTime() < absoluteDeadlineNanos) {
-        captureDescendants(absoluteDeadlineNanos);
+        captureProcesses(absoluteDeadlineNanos);
         List<Map.Entry<ProcessIdentity, ProcessReference>> snapshot =
             new ArrayList<>(processes.entrySet());
         boolean live = false;
@@ -194,7 +242,11 @@ public final class InterpreterProcessRetirementService {
           }
         }
         if (!live || !hasLiveTree()) {
-          return true;
+          captureProcesses(absoluteDeadlineNanos);
+          if (!hasLiveTree() && processGroupAccess.members(
+              processGroupId, absoluteDeadlineNanos).isEmpty()) {
+            return true;
+          }
         }
         long remaining = absoluteDeadlineNanos - System.nanoTime();
         if (remaining <= 0) {
@@ -227,14 +279,32 @@ public final class InterpreterProcessRetirementService {
       return false;
     }
 
-    private void captureDescendants(long absoluteDeadlineNanos) throws IOException {
-      if (root == null) {
-        return;
-      }
+    private void captureProcesses(long absoluteDeadlineNanos) throws IOException {
       int previousSize;
       do {
         requireRemainingBudget(absoluteDeadlineNanos);
         previousSize = processes.size();
+        List<Long> observedMembers = processGroupAccess.members(
+            processGroupId, absoluteDeadlineNanos);
+        Map<Long, ProcessReference> candidates = new LinkedHashMap<>();
+        for (Long memberPid : observedMembers) {
+          processAccess.find(memberPid).ifPresent(member -> candidates.put(memberPid, member));
+        }
+        // Re-read membership after pinning ProcessHandles. This prevents signalling a PID that
+        // exited and was reused in another process group between ps(1) and ProcessHandle.of().
+        List<Long> confirmedMembers = processGroupAccess.members(
+            processGroupId, absoluteDeadlineNanos);
+        for (Long confirmedPid : confirmedMembers) {
+          if (!candidates.containsKey(confirmedPid)) {
+            throw new IOException(
+                "Interpreter process-group member could not be pinned");
+          }
+        }
+        for (Map.Entry<Long, ProcessReference> candidate : candidates.entrySet()) {
+          if (confirmedMembers.contains(candidate.getKey())) {
+            remember(candidate.getValue());
+          }
+        }
         for (Map.Entry<ProcessIdentity, ProcessReference> tracked :
             new ArrayList<>(processes.entrySet())) {
           ProcessReference process = tracked.getValue();
@@ -284,17 +354,20 @@ public final class InterpreterProcessRetirementService {
       throw new IOException("Unsupported or missing interpreter retirement provider");
     }
     String[] fields = identity.getLocator().split(":", -1);
-    if (fields.length != 4 || !"local".equals(fields[0])) {
+    if (fields.length != 5 || !"local-group".equals(fields[0])) {
       throw new IOException("Interpreter process locator is invalid");
     }
     try {
       long processId = Long.parseLong(fields[1]);
       long epochSecond = Long.parseLong(fields[2]);
       int nano = Integer.parseInt(fields[3]);
-      if (processId < 1 || nano < 0 || nano > 999_999_999) {
+      long processGroupId = Long.parseLong(fields[4]);
+      if (processId < 1 || processGroupId != processId
+          || nano < 0 || nano > 999_999_999) {
         throw new NumberFormatException("out of range");
       }
-      return new LocalProcessLocator(processId, Instant.ofEpochSecond(epochSecond, nano));
+      return new LocalProcessLocator(
+          processId, Instant.ofEpochSecond(epochSecond, nano), processGroupId);
     } catch (RuntimeException e) {
       throw new IOException("Interpreter process locator is invalid", e);
     }
@@ -314,10 +387,12 @@ public final class InterpreterProcessRetirementService {
   private static final class LocalProcessLocator {
     private final long processId;
     private final Instant startInstant;
+    private final long processGroupId;
 
-    private LocalProcessLocator(long processId, Instant startInstant) {
+    private LocalProcessLocator(long processId, Instant startInstant, long processGroupId) {
       this.processId = processId;
       this.startInstant = startInstant;
+      this.processGroupId = processGroupId;
     }
   }
 
@@ -383,6 +458,64 @@ public final class InterpreterProcessRetirementService {
         List<ProcessReference> references = new ArrayList<>();
         descendants.map(JvmProcessReference::new).forEach(references::add);
         return references;
+      }
+    }
+  }
+
+  /** Bounded, read-only enumeration of native Unix process-group membership. */
+  private static final class PsProcessGroupAccess implements ProcessGroupAccess {
+    private static final long MAX_PS_OUTPUT_BYTES = 4L * 1024L * 1024L;
+
+    @Override
+    public List<Long> members(long processGroupId, long absoluteDeadlineNanos)
+        throws IOException {
+      requireRemainingBudget(absoluteDeadlineNanos);
+      Path output = Files.createTempFile("zeppelin-process-groups-", ".txt");
+      Files.setPosixFilePermissions(output,
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+      Process ps = null;
+      try {
+        Path executable = Path.of("/bin/ps");
+        if (!Files.isExecutable(executable)) {
+          throw new IOException("Unable to enumerate native process groups");
+        }
+        ps = new ProcessBuilder(executable.toString(), "-axo", "pid=,pgid=")
+            .redirectErrorStream(true)
+            .redirectOutput(output.toFile())
+            .start();
+        long remaining = absoluteDeadlineNanos - System.nanoTime();
+        if (remaining <= 0 || !ps.waitFor(remaining, TimeUnit.NANOSECONDS)) {
+          ps.destroyForcibly();
+          throw new IOException("Native process-group enumeration exceeded deadline");
+        }
+        if (ps.exitValue() != 0 || Files.size(output) > MAX_PS_OUTPUT_BYTES) {
+          throw new IOException("Unable to enumerate native process groups");
+        }
+        List<Long> members = new ArrayList<>();
+        for (String line : Files.readAllLines(output, StandardCharsets.UTF_8)) {
+          String[] fields = line.trim().split("\\s+", -1);
+          if (fields.length != 2) {
+            continue;
+          }
+          try {
+            long pid = Long.parseLong(fields[0]);
+            long observedGroup = Long.parseLong(fields[1]);
+            if (pid > 0 && observedGroup == processGroupId) {
+              members.add(pid);
+            }
+          } catch (NumberFormatException e) {
+            throw new IOException("Native process-group enumeration is malformed", e);
+          }
+        }
+        return members;
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while enumerating native process groups", e);
+      } finally {
+        if (ps != null && ps.isAlive()) {
+          ps.destroyForcibly();
+        }
+        Files.deleteIfExists(output);
       }
     }
   }

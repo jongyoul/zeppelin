@@ -39,6 +39,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.spotify.docker.client.DefaultDockerClient;
@@ -174,17 +175,39 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     return DefaultDockerClient.builder().uri(URI.create(dockerHost)).build();
   }
 
+  @VisibleForTesting
+  DockerClient createDockerClient(String dockerHost, long deadlineNanos) throws IOException {
+    int timeoutMillis = ProviderOperationDeadline.remainingMillis(deadlineNanos);
+    return DefaultDockerClient.builder()
+        .uri(URI.create(dockerHost))
+        .connectTimeoutMillis(timeoutMillis)
+        .readTimeoutMillis(timeoutMillis)
+        .build();
+  }
+
   @Override
   public void start(String userName) throws IOException {
     if (callbackToken == null || !callbackToken.matches("[A-Za-z0-9_-]{43}")
         || commandToken == null || !commandToken.matches("[A-Za-z0-9_-]{43}")) {
       throw new IOException("Docker interpreter bootstrap credentials are unavailable");
     }
-    docker = createDockerClient(dockerHost);
-    String observedProviderAuthority =
-        DockerInterpreterLauncher.providerAuthority(docker, zConf);
+    long launchDeadlineNanos = deadlineAfterMillis(getConnectTimeout());
+    long nowNanos = System.nanoTime();
+    long remainingNanos = Math.max(1, launchDeadlineNanos - nowNanos);
+    long retirementReserveNanos = Math.min(
+        TimeUnit.MILLISECONDS.toNanos(500), Math.max(1, remainingNanos / 4));
+    long launchAdmissionDeadlineNanos = Math.max(
+        nowNanos + 1, launchDeadlineNanos - retirementReserveNanos);
+    docker = createDockerClient(dockerHost, launchAdmissionDeadlineNanos);
+    String observedProviderAuthority = ProviderOperationDeadline.call(
+        launchAdmissionDeadlineNanos, "Docker provider authority attestation",
+        () -> DockerInterpreterLauncher.providerAuthority(docker, zConf));
 
-    removeExistContainer(containerName);
+    ProviderOperationDeadline.run(
+        launchAdmissionDeadlineNanos, "Docker stale container reconciliation", () -> {
+          removeExistContainer(containerName);
+          return null;
+        });
 
     final Map<String, List<PortBinding>> portBindings = new HashMap<>();
 
@@ -238,101 +261,120 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
     try {
       LOGGER.info("wait docker pull image {} ...", containerImage);
-      docker.pull(containerImage, new ProgressHandler() {
-        @Override
-        public void progress(ProgressMessage message) throws DockerException {
-          if (null != message.error()) {
-            LOGGER.error(message.toString());
+      ProviderOperationDeadline.run(launchAdmissionDeadlineNanos, "Docker image pull", () -> {
+        docker.pull(containerImage, new ProgressHandler() {
+          @Override
+          public void progress(ProgressMessage message) throws DockerException {
+            if (null != message.error()) {
+              LOGGER.error(message.toString());
+            }
           }
-        }
+        });
+        return null;
       });
-    } catch (DockerException e) {
-      throw new IOException(e);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new IOException("Docker preparations were interrupted.", e);
+    } catch (IOException e) {
+      throw e;
     }
 
     // Create, start and prepare the container. If anything fails after the
     // container has been created/started, roll it back so we don't leak an
     // orphaned container holding resources until the next launch reuses the name.
     try {
-      final ContainerCreation containerCreation
-          = docker.createContainer(containerConfig, containerName);
+      final ContainerCreation containerCreation = ProviderOperationDeadline.call(
+          launchAdmissionDeadlineNanos, "Docker container creation",
+          () -> docker.createContainer(containerConfig, containerName));
       containerId = containerCreation.id();
+      markProviderIdentityRetirementPending();
       setProviderAuthority(observedProviderAuthority);
       admitProviderIdentity();
 
       // Start container
-      docker.startContainer(containerId);
+      ProviderOperationDeadline.run(
+          launchAdmissionDeadlineNanos, "Docker container start", () -> {
+            docker.startContainer(containerId);
+            return null;
+          });
 
-      copyRunFileToContainer(containerId);
+      ProviderOperationDeadline.run(
+          launchAdmissionDeadlineNanos, "Docker bootstrap file copy", () -> {
+            copyRunFileToContainer(containerId);
+            return null;
+          });
 
-      String credentialPath = copyBootstrapCredentialToContainer(containerId);
-      execInContainer(containerId,
-          InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV + "=" + credentialPath
-              + " " + dockerCommand,
-          false);
-    } catch (DockerException e) {
-      cleanupContainerQuietly();
-      callbackToken = null;
-      commandToken = null;
-      notifyTermination();
-      throw new IOException(e);
+      String credentialPath = ProviderOperationDeadline.call(
+          launchAdmissionDeadlineNanos, "Docker bootstrap credential copy",
+          () -> copyBootstrapCredentialToContainer(containerId));
+      ProviderOperationDeadline.run(
+          launchAdmissionDeadlineNanos, "Docker interpreter bootstrap execution", () -> {
+            execInContainer(containerId,
+                InterpreterRpcSasl.BOOTSTRAP_CREDENTIAL_FILE_ENV + "=" + credentialPath
+                    + " " + dockerCommand,
+                false);
+            return null;
+          });
     } catch (IOException e) {
-      cleanupContainerQuietly();
+      cleanupContainerQuietly(launchDeadlineNanos);
       callbackToken = null;
       commandToken = null;
       notifyTermination();
       throw e;
-    } catch (InterruptedException e) {
-      // Restore interrupted state...
-      Thread.currentThread().interrupt();
-      cleanupContainerQuietly();
+    } catch (RuntimeException e) {
+      cleanupContainerQuietly(launchDeadlineNanos);
       callbackToken = null;
       commandToken = null;
       notifyTermination();
-      throw new IOException("Docker preparations were interrupted.", e);
+      throw e;
     }
 
-    long startTime = System.currentTimeMillis();
-    long timeoutTime = startTime + getConnectTimeout();
     // wait until interpreter send dockerStarted message through thrift rpc
     synchronized (dockerStarted) {
       LOGGER.info("Waiting for interpreter container to be ready");
       while (!dockerStarted.get() && !Thread.currentThread().isInterrupted()) {
-        long timeToTimeout = timeoutTime - System.currentTimeMillis();
-        if (timeToTimeout <= 0) {
+        long admissionRemainingNanos = launchAdmissionDeadlineNanos - System.nanoTime();
+        if (admissionRemainingNanos <= 0) {
           LOGGER.info("Interpreter docker creation is time out in {} seconds",
               getConnectTimeout() / 1000);
-          stop();
+          cleanupContainerQuietly(launchDeadlineNanos);
           throw new IOException(
               "Launching zeppelin interpreter on docker is time out, kill it now");
         }
         try {
-          dockerStarted.wait(timeToTimeout);
+          long waitMillis = TimeUnit.NANOSECONDS.toMillis(admissionRemainingNanos);
+          int waitNanos = (int) (admissionRemainingNanos
+              - TimeUnit.MILLISECONDS.toNanos(waitMillis));
+          dockerStarted.wait(waitMillis, waitNanos);
         } catch (InterruptedException e) {
           // Restore interrupted state...
           Thread.currentThread().interrupt();
-          stop();
+          cleanupContainerQuietly(launchDeadlineNanos);
           throw new IOException("Remote interpreter is not accessible", e);
         }
       }
     }
 
     // waits for interpreter thrift rpc server ready
-    while (System.currentTimeMillis() - startTime < getConnectTimeout()) {
+    boolean endpointReady = false;
+    while (System.nanoTime() < launchAdmissionDeadlineNanos) {
       if (RemoteInterpreterUtils.checkIfRemoteEndpointAccessible(getHost(), getPort())) {
+        endpointReady = true;
         break;
       } else {
         try {
-          Thread.sleep(1000);
+          long remainingMillis = Math.max(1, TimeUnit.NANOSECONDS.toMillis(
+              launchAdmissionDeadlineNanos - System.nanoTime()));
+          Thread.sleep(Math.min(1_000, remainingMillis));
         } catch (InterruptedException e) {
           LOGGER.error(e.getMessage(), e);
           // Restore interrupted state...
           Thread.currentThread().interrupt();
+          cleanupContainerQuietly(launchDeadlineNanos);
+          throw new IOException("Interrupted while verifying Docker interpreter endpoint", e);
         }
       }
+    }
+    if (!endpointReady) {
+      cleanupContainerQuietly(launchDeadlineNanos);
+      throw new IOException("Docker interpreter endpoint was not ready before deadline");
     }
   }
 
@@ -420,6 +462,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
   @Override
   public void stop() {
     boolean terminal = false;
+    long retirementDeadlineNanos = deadlineAfterMillis(getConnectTimeout());
     try {
       if (isRunning()) {
         LOGGER.info("Kill interpreter process");
@@ -434,19 +477,28 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       }
       try {
         String retirementTarget = StringUtils.isBlank(containerId) ? containerName : containerId;
-        // Kill container
-        docker.killContainer(retirementTarget);
-
-        // Remove container
-        docker.removeContainer(retirementTarget);
+        boolean existed = ProviderOperationDeadline.call(
+            retirementDeadlineNanos, "Docker interpreter container kill", () -> {
+              try {
+                docker.killContainer(retirementTarget);
+                return true;
+              } catch (ContainerNotFoundException e) {
+                return false;
+              }
+            });
+        if (existed) {
+          ProviderOperationDeadline.call(
+              retirementDeadlineNanos, "Docker interpreter container removal", () -> {
+                try {
+                  docker.removeContainer(retirementTarget);
+                  return true;
+                } catch (ContainerNotFoundException e) {
+                  return false;
+                }
+              });
+        }
         terminal = true;
-      } catch (ContainerNotFoundException e) {
-        terminal = true;
-      } catch (InterruptedException e) {
-        LOGGER.error(e.getMessage(), e);
-        // Restore interrupted state...
-        Thread.currentThread().interrupt();
-      } catch (DockerException e) {
+      } catch (IOException e) {
         LOGGER.error(e.getMessage(), e);
       } finally {
         docker.close();
@@ -461,30 +513,42 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     }
   }
 
+  private static long deadlineAfterMillis(long timeoutMillis) {
+    long now = System.nanoTime();
+    long deadline = now + TimeUnit.MILLISECONDS.toNanos(Math.max(1, timeoutMillis));
+    return deadline < now ? Long.MAX_VALUE : deadline;
+  }
+
   // Best-effort removal of a container that was (partially) created during start().
-  private void cleanupContainerQuietly() {
+  private void cleanupContainerQuietly(long deadlineNanos) {
     String retirementTarget = StringUtils.isBlank(containerId) ? containerName : containerId;
     boolean terminal = false;
     try {
-      docker.killContainer(retirementTarget);
-    } catch (ContainerNotFoundException e) {
-      terminal = true;
-    } catch (InterruptedException e) {
-      LOGGER.warn("Interrupted while killing container {} during cleanup", containerName, e);
-      Thread.currentThread().interrupt();
-    } catch (DockerException e) {
+      terminal = !ProviderOperationDeadline.call(
+          deadlineNanos, "Failed Docker launch kill", () -> {
+            try {
+              docker.killContainer(retirementTarget);
+              return true;
+            } catch (ContainerNotFoundException e) {
+              return false;
+            }
+          });
+    } catch (IOException e) {
       LOGGER.warn("Failed to kill container {} during cleanup", containerName, e);
     }
 
     try {
-      docker.removeContainer(retirementTarget);
+      ProviderOperationDeadline.call(
+          deadlineNanos, "Failed Docker launch removal", () -> {
+            try {
+              docker.removeContainer(retirementTarget);
+              return true;
+            } catch (ContainerNotFoundException e) {
+              return false;
+            }
+          });
       terminal = true;
-    } catch (ContainerNotFoundException e) {
-      terminal = true;
-    } catch (InterruptedException e) {
-      LOGGER.warn("Interrupted while removing container {} during cleanup", containerName, e);
-      Thread.currentThread().interrupt();
-    } catch (DockerException e) {
+    } catch (IOException e) {
       LOGGER.warn("Failed to remove container {} during cleanup", containerName, e);
     }
     if (terminal) {
