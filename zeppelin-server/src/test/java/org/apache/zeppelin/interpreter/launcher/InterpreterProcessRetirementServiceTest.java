@@ -120,6 +120,25 @@ class InterpreterProcessRetirementServiceTest {
     assertTrue(child.alive);
   }
 
+  @Test
+  void descendantPidReuseIsNeverSignalledAsPartOfTheOldTree() throws Exception {
+    FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
+    FakeProcess child = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
+    root.descendants.add(child);
+    root.exitOnGraceful = true;
+    InterpreterProcessRetirementService service =
+        new InterpreterProcessRetirementService(pid -> Optional.of(root));
+    InterpreterProcessRetirementService.PreparedRetirement retirement = service.prepare(
+        identity(root.startInstant().orElseThrow()), deadline());
+
+    root.descendants.clear();
+    child.start = Instant.ofEpochSecond(11, 21);
+    retirement.retire(deadline());
+
+    assertFalse(child.destroyed);
+    assertFalse(child.destroyedForcibly);
+  }
+
   private static InterpreterProcessLaunchIdentity identity(Instant start) {
     return new InterpreterProcessLaunchIdentity(
         InterpreterProcessLaunchIdentity.LOCAL_PROCESS, "group", "incarnation",
@@ -133,7 +152,7 @@ class InterpreterProcessRetirementServiceTest {
   private static final class FakeProcess
       implements InterpreterProcessRetirementService.ProcessReference {
     private final long processId;
-    private final Instant start;
+    private Instant start;
     private final List<InterpreterProcessRetirementService.ProcessReference> descendants =
         new ArrayList<>();
     private boolean alive = true;

@@ -142,12 +142,14 @@ public final class InterpreterProcessRetirementService {
 
     private void signal(boolean force, long absoluteDeadlineNanos) throws IOException {
       captureDescendants(absoluteDeadlineNanos);
-      List<ProcessReference> snapshot = new ArrayList<>(processes.values());
+      List<Map.Entry<ProcessIdentity, ProcessReference>> snapshot =
+          new ArrayList<>(processes.entrySet());
       // Children first prevents a cooperative root from exiting and re-parenting live descendants
       // before they have been pinned and signalled.
       for (int index = snapshot.size() - 1; index >= 0; index--) {
-        ProcessReference process = snapshot.get(index);
-        if (process.isAlive()) {
+        Map.Entry<ProcessIdentity, ProcessReference> tracked = snapshot.get(index);
+        ProcessReference process = tracked.getValue();
+        if (isExactAlive(tracked.getKey(), process)) {
           if (force) {
             process.destroyForcibly();
           } else {
@@ -162,8 +164,8 @@ public final class InterpreterProcessRetirementService {
       while (true) {
         captureDescendants(deadlineNanos);
         boolean live = false;
-        for (ProcessReference process : processes.values()) {
-          live |= process.isAlive();
+        for (Map.Entry<ProcessIdentity, ProcessReference> tracked : processes.entrySet()) {
+          live |= isExactAlive(tracked.getKey(), tracked.getValue());
         }
         if (!live) {
           return true;
@@ -187,8 +189,10 @@ public final class InterpreterProcessRetirementService {
       do {
         requireRemainingBudget(absoluteDeadlineNanos);
         previousSize = processes.size();
-        for (ProcessReference process : new ArrayList<>(processes.values())) {
-          if (process.isAlive()) {
+        for (Map.Entry<ProcessIdentity, ProcessReference> tracked :
+            new ArrayList<>(processes.entrySet())) {
+          ProcessReference process = tracked.getValue();
+          if (isExactAlive(tracked.getKey(), process)) {
             for (ProcessReference descendant : process.descendants()) {
               remember(descendant);
             }
@@ -209,6 +213,19 @@ public final class InterpreterProcessRetirementService {
         throw new IOException("Interpreter descendant birth identity is unavailable");
       }
       processes.putIfAbsent(new ProcessIdentity(process.processId(), start.get()), process);
+    }
+
+    private boolean isExactAlive(ProcessIdentity identity, ProcessReference process)
+        throws IOException {
+      if (!process.isAlive()) {
+        return false;
+      }
+      Optional<Instant> observedStart = process.startInstant();
+      if (observedStart.isEmpty()) {
+        throw new IOException("Interpreter process birth identity became unavailable");
+      }
+      // The admitted process is terminal if its PID has been reused. Never signal the replacement.
+      return identity.startInstant.equals(observedStart.get());
     }
   }
 
