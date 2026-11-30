@@ -128,11 +128,33 @@ public abstract class InterpreterLauncher {
   public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
                                      long deadlineNanos) throws IOException {
     if (InterpreterProcessLaunchIdentity.LOCAL_PROCESS.equals(identity.getProvider())) {
+      requireProviderAuthority(
+          identity, InterpreterProcessLaunchIdentity.localProviderAuthority());
       new InterpreterProcessRetirementService().retire(identity, deadlineNanos);
       return;
     }
     throw new IOException("Interpreter launcher has no recovery retirement adapter for "
         + identity.getProvider());
+  }
+
+  /**
+   * Reconciles with the exact setting configuration used to identify a remote provider. External
+   * launchers retain the older overload, while provider-aware launchers can fail closed here.
+   */
+  public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
+                                     long deadlineNanos,
+                                     Properties properties) throws IOException {
+    retireRecoveredProcess(identity, deadlineNanos);
+  }
+
+  protected final void requireProviderAuthority(InterpreterProcessLaunchIdentity identity,
+                                                String observedAuthority)
+      throws IOException {
+    if (identity == null || !identity.hasProviderAuthority()
+        || !identity.getProviderAuthority().equals(observedAuthority)) {
+      throw new IOException(
+          "Interpreter provider authority is unknown; durable retirement remains pending");
+    }
   }
 
 }

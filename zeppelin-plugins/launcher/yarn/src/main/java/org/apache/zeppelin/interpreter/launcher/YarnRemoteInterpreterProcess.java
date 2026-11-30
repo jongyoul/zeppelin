@@ -59,7 +59,6 @@ import org.slf4j.LoggerFactory;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Files;
@@ -102,6 +101,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private YarnClient yarnClient;
   private ApplicationId appId;
   private volatile String providerIdentity;
+  private final String providerAuthority;
   private volatile long launchDeadlineNanos;
   private Path stagingDir;
   private Path remoteCredentialPath;
@@ -121,7 +121,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
           Map<String, String> envs,
           int connectTimeout,
           int connectionPoolSize,
-          ZeppelinConfiguration zConf) {
+          ZeppelinConfiguration zConf) throws IOException {
     super(connectTimeout,
             connectionPoolSize,
             launchContext.getIntpEventServerHost(),
@@ -132,31 +132,9 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     this.envs = new HashMap<>(envs);
     this.callbackToken = this.envs.remove(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV);
     this.commandToken = this.envs.remove(InterpreterRpcSasl.COMMAND_TOKEN_ENV);
-    this.hadoopConf = new YarnConfiguration();
-    // Add core-site.xml and yarn-site.xml. This is for integration test where using MiniHadoopCluster.
-    if (properties.containsKey("HADOOP_CONF_DIR") &&
-            !StringUtils.isBlank(properties.getProperty("HADOOP_CONF_DIR"))) {
-      File hadoopConfDir = new File(properties.getProperty("HADOOP_CONF_DIR"));
-      if (hadoopConfDir.exists() && hadoopConfDir.isDirectory()) {
-        File coreSite = new File(hadoopConfDir, "core-site.xml");
-        try {
-          LOGGER.info("Adding resource: {}", coreSite.getAbsolutePath());
-          this.hadoopConf.addResource(coreSite.toURI().toURL());
-        } catch (MalformedURLException e) {
-          LOGGER.warn("Fail to add core-site.xml: {}", coreSite.getAbsolutePath(), e);
-        }
-        File yarnSite = new File(hadoopConfDir, "yarn-site.xml");
-        try {
-          LOGGER.info("Adding resource: {}", yarnSite.getAbsolutePath());
-          this.hadoopConf.addResource(yarnSite.toURI().toURL());
-        } catch (MalformedURLException e) {
-          LOGGER.warn("Fail to add yarn-site.xml: {}", yarnSite.getAbsolutePath(), e);
-        }
-      } else {
-        throw new RuntimeException("HADOOP_CONF_DIR: " + hadoopConfDir.getAbsolutePath() +
-                " doesn't exist or is not a directory");
-      }
-    }
+    this.hadoopConf = YarnInterpreterProviderAuthority.configuration(properties);
+    this.providerAuthority = YarnInterpreterProviderAuthority.authority(
+        (YarnConfiguration) this.hadoopConf);
 
     yarnClient = YarnClient.createYarnClient();
     yarnClient.init(this.hadoopConf);
@@ -244,6 +222,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       isYarnAppRunning.set(true);
       // Persist the exact non-secret app/attempt locator before credential staging is removed.
       // Only after this succeeds may the waiting container receive its bootstrap credential.
+      setProviderAuthority(providerAuthority);
       admitProviderIdentity();
       publishBootstrapCredential();
       awaitBootstrapCredentialConsumption(launchDeadlineNanos);
@@ -873,7 +852,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         }
         yarnClient.killApplication(appId);
       } catch (ApplicationNotFoundException e) {
-        return;
+        throw new IOException(
+            "YARN provider did not supply authoritative terminal proof", e);
       } catch (YarnException | IOException e) {
         lastFailure = e instanceof IOException
             ? (IOException) e : new IOException("YARN ResourceManager retirement failed", e);

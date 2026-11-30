@@ -28,13 +28,17 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 
 /**
- * RecoveryStorage implementation based on java native local file system.
+ * RecoveryStorage implementation based on an immutable local-file ledger.
  */
 public class LocalRecoveryStorage extends RecoveryStorage {
 
@@ -42,6 +46,8 @@ public class LocalRecoveryStorage extends RecoveryStorage {
 
   private InterpreterSettingManager interpreterSettingManager;
   private File recoveryDir;
+  private VersionedRecoveryLedger ledger;
+  private static final int MAX_LEDGER_OBJECT_BYTES = 8 * 1024 * 1024;
 
   public LocalRecoveryStorage(ZeppelinConfiguration zConf) {
     super(zConf);
@@ -62,6 +68,7 @@ public class LocalRecoveryStorage extends RecoveryStorage {
     org.apache.zeppelin.util.FileUtils.ensureOwnerOnlyDirectory(
         this.recoveryDir.toPath());
     this.interpreterSettingManager = interpreterSettingManager;
+    this.ledger = new VersionedRecoveryLedger(new LocalLedgerStore());
   }
 
   @Override
@@ -77,47 +84,89 @@ public class LocalRecoveryStorage extends RecoveryStorage {
   @Override
   public Map<String, InterpreterClient> restore() throws IOException {
     Map<String, InterpreterClient> clients = new HashMap<>();
-    File[] recoveryFiles = recoveryDir.listFiles(file -> file.getName().endsWith(".recovery"));
-    if (recoveryFiles == null) {
-      throw new IOException("Unable to enumerate interpreter recovery metadata");
-    }
-    for (File recoveryFile : recoveryFiles) {
-      org.apache.zeppelin.util.FileUtils.verifyOwnerOnlyFile(
-          recoveryFile.toPath(),
-          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-      String fileName = recoveryFile.getName();
-      String interpreterSettingName = fileName.substring(0,
-              fileName.length() - ".recovery".length());
-      String recoveryData = org.apache.zeppelin.util.FileUtils.readFromFile(recoveryFile);
+    for (VersionedRecoveryLedger.Snapshot snapshot : ledger.latest()) {
       try {
         clients.putAll(RecoveryUtils.restoreFromRecoveryData(
-                recoveryData, interpreterSettingName, interpreterSettingManager, zConf));
+            snapshot.getContent(), snapshot.getSettingName(), interpreterSettingManager, zConf));
       } catch (RuntimeException e) {
         throw new IOException(
             "Interpreter recovery reconciliation did not reach terminal state", e);
       }
-      if (!recoveryFile.delete() && recoveryFile.exists()) {
-        throw new IOException("Unable to remove reconciled interpreter recovery metadata");
-      }
+      ledger.deleteAll(snapshot.getSettingName());
     }
 
     return clients;
   }
 
-  private void save(String interpreterSettingName) throws IOException {
+  private synchronized void save(String interpreterSettingName) throws IOException {
     InterpreterSetting interpreterSetting =
             interpreterSettingManager.getInterpreterSettingByName(interpreterSettingName);
     String recoveryData = RecoveryUtils.getRecoveryData(interpreterSetting);
     LOGGER.debug("Updating recovery data of {} with {} bytes",
         interpreterSettingName, recoveryData.length());
-    File recoveryFile = new File(recoveryDir, interpreterSettingName + ".recovery");
-    if (RecoveryUtils.isEmptyRecoveryData(recoveryData)) {
-      if (!recoveryFile.delete() && recoveryFile.exists()) {
-        throw new IOException("Unable to remove terminal interpreter recovery metadata");
+    ledger.commit(interpreterSettingName, recoveryData);
+  }
+
+  private final class LocalLedgerStore implements VersionedRecoveryLedger.Store {
+    @Override
+    public java.util.List<String> list() throws IOException {
+      File[] files = recoveryDir.listFiles(file -> file.getName().contains(".recovery"));
+      if (files == null) {
+        throw new IOException("Unable to enumerate interpreter recovery metadata");
       }
-      return;
+      java.util.List<String> names = new ArrayList<>();
+      for (File file : files) {
+        verify(file);
+        names.add(file.getName());
+      }
+      return names;
     }
-    org.apache.zeppelin.util.FileUtils.atomicWriteToFile(recoveryData, recoveryFile,
-        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+
+    @Override
+    public void writeExclusive(String name, String content) throws IOException {
+      File file = new File(recoveryDir, name);
+      if (file.exists()) {
+        throw new IOException("Recovery ledger object already exists");
+      }
+      org.apache.zeppelin.util.FileUtils.atomicWriteToFile(content, file,
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+      try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.WRITE)) {
+        channel.force(true);
+      }
+      syncDirectory();
+      verify(file);
+    }
+
+    @Override
+    public String read(String name) throws IOException {
+      File file = new File(recoveryDir, name);
+      verify(file);
+      return java.nio.file.Files.readString(file.toPath(), StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public void delete(String name) throws IOException {
+      File file = new File(recoveryDir, name);
+      if (!file.delete() && file.exists()) {
+        throw new IOException("Unable to remove superseded recovery metadata");
+      }
+      syncDirectory();
+    }
+
+    private void verify(File file) throws IOException {
+      org.apache.zeppelin.util.FileUtils.verifyOwnerOnlyFile(
+          file.toPath(),
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+      if (file.length() < 0 || file.length() > MAX_LEDGER_OBJECT_BYTES) {
+        throw new IOException("Recovery ledger object exceeds its size limit");
+      }
+    }
+
+    private void syncDirectory() throws IOException {
+      try (FileChannel directory = FileChannel.open(
+          recoveryDir.toPath(), StandardOpenOption.READ)) {
+        directory.force(true);
+      }
+    }
   }
 }

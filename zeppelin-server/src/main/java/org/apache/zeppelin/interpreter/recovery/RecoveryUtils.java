@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit;
 public final class RecoveryUtils {
   private static final Logger LOGGER = LoggerFactory.getLogger(RecoveryUtils.class);
   private static final Gson GSON = new Gson();
-  private static final int FORMAT_VERSION = 6;
+  private static final int FORMAT_VERSION = 7;
 
   private RecoveryUtils() {
   }
@@ -61,15 +61,19 @@ public final class RecoveryUtils {
         }
         String providerIdentity = process.getProviderIdentity();
         String provider = InterpreterProcessLaunchIdentity.providerForLocator(providerIdentity);
-        if (StringUtils.isBlank(providerIdentity) || provider == null) {
+        String providerAuthority = process.getProviderAuthority();
+        if (StringUtils.isBlank(providerIdentity) || provider == null
+            || !InterpreterProcessLaunchIdentity.isValidProviderAuthority(
+                provider, providerAuthority)) {
           throw new IllegalStateException(
-              "Running interpreter lacks a provider retirement identity");
+              "Running interpreter lacks a provider retirement authority");
         }
         RecoveryRecord record = new RecoveryRecord();
         record.interpreterGroupId = group.getId();
         record.incarnationId = process.getIncarnationId();
         record.provider = provider;
         record.providerIdentity = providerIdentity;
+        record.providerAuthority = providerAuthority;
         document.records.add(record);
       }
     }
@@ -129,7 +133,7 @@ public final class RecoveryUtils {
       try {
         InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
             record.provider, record.interpreterGroupId,
-            record.incarnationId, record.providerIdentity);
+            record.incarnationId, record.providerIdentity, record.providerAuthority);
         long deadline = deadlineAfterMillis(timeoutMillis);
         if (retirement == null) {
           setting.retireRecoveredProcess(identity, deadline);
@@ -157,7 +161,9 @@ public final class RecoveryUtils {
         && isIdentifier(record.interpreterGroupId)
         && isUuid(record.incarnationId)
         && InterpreterProcessLaunchIdentity.isValidLocator(
-            record.provider, record.providerIdentity);
+            record.provider, record.providerIdentity)
+        && InterpreterProcessLaunchIdentity.isValidProviderAuthority(
+            record.provider, record.providerAuthority);
   }
 
   private static boolean isIdentifier(String value) {
@@ -201,5 +207,6 @@ public final class RecoveryUtils {
     private String incarnationId;
     private String provider;
     private String providerIdentity;
+    private String providerAuthority;
   }
 }

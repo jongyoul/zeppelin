@@ -30,12 +30,31 @@ import org.apache.hadoop.yarn.util.ConverterUtils;
 
 /** Reconciles one exact YARN application attempt to a terminal state. */
 public final class YarnInterpreterProcessRetirementService {
+  @FunctionalInterface
+  interface YarnClientFactory {
+    YarnClient create();
+  }
 
-  public void retire(InterpreterProcessLaunchIdentity identity, long deadlineNanos)
+  private final YarnClientFactory clientFactory;
+
+  public YarnInterpreterProcessRetirementService() {
+    this(YarnClient::createYarnClient);
+  }
+
+  YarnInterpreterProcessRetirementService(YarnClientFactory clientFactory) {
+    this.clientFactory = clientFactory;
+  }
+
+  public void retire(InterpreterProcessLaunchIdentity identity, long deadlineNanos,
+                     YarnConfiguration configuration, String observedAuthority)
       throws IOException {
     if (identity == null || !InterpreterProcessLaunchIdentity.YARN_APPLICATION.equals(
         identity.getProvider())) {
       throw new IOException("YARN interpreter retirement identity is missing");
+    }
+    if (!identity.hasProviderAuthority()
+        || !identity.getProviderAuthority().equals(observedAuthority)) {
+      throw new IOException("YARN provider authority is unknown; retirement remains pending");
     }
     String[] fields = identity.getLocator().split(":", -1);
     if (fields.length != 3 || !"yarn".equals(fields[0])) {
@@ -52,8 +71,8 @@ public final class YarnInterpreterProcessRetirementService {
       throw new IOException("YARN interpreter retirement locator is invalid", e);
     }
 
-    YarnClient client = YarnClient.createYarnClient();
-    client.init(new YarnConfiguration());
+    YarnClient client = clientFactory.create();
+    client.init(configuration);
     client.start();
     IOException lastFailure = null;
     try {
@@ -71,7 +90,8 @@ public final class YarnInterpreterProcessRetirementService {
           }
           client.killApplication(expectedAttempt.getApplicationId());
         } catch (ApplicationNotFoundException e) {
-          return;
+          throw new IOException(
+              "YARN provider did not supply authoritative terminal proof", e);
         } catch (YarnException | IOException e) {
           lastFailure = e instanceof IOException
               ? (IOException) e : new IOException("YARN retirement request failed", e);

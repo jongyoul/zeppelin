@@ -21,6 +21,7 @@ import com.spotify.docker.client.DockerClient;
 import com.spotify.docker.client.exceptions.ContainerNotFoundException;
 import com.spotify.docker.client.exceptions.DockerException;
 import com.spotify.docker.client.messages.ContainerInfo;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
 import org.slf4j.Logger;
@@ -98,10 +99,9 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
       return;
     }
     String containerId = identity.getLocator().substring("docker:".length());
-    DockerClient client = DefaultDockerClient.builder()
-        .uri(URI.create(zConf.getString(
-            ZeppelinConfiguration.ConfVars.ZEPPELIN_DOCKER_HOST))).build();
+    DockerClient client = createDockerClient();
     try {
+      requireProviderAuthority(identity, providerAuthority(client, zConf));
       IOException lastFailure = null;
       while (System.nanoTime() < deadlineNanos) {
         try {
@@ -151,5 +151,35 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
     } finally {
       client.close();
     }
+  }
+
+  DockerClient createDockerClient() {
+    return DefaultDockerClient.builder()
+        .uri(URI.create(zConf.getString(
+            ZeppelinConfiguration.ConfVars.ZEPPELIN_DOCKER_HOST))).build();
+  }
+
+  static String providerAuthority(DockerClient client, ZeppelinConfiguration configuration)
+      throws IOException {
+    String dockerHost = configuration.getString(
+        ZeppelinConfiguration.ConfVars.ZEPPELIN_DOCKER_HOST);
+    URI normalized = URI.create(dockerHost).normalize();
+    String hostComponent = "unix".equalsIgnoreCase(normalized.getScheme())
+        ? InterpreterProcessLaunchIdentity.localProviderAuthority()
+        : normalized.toString();
+    String daemonId;
+    try {
+      daemonId = client.info().id();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Interrupted while attesting Docker provider authority", e);
+    } catch (DockerException e) {
+      throw new IOException("Unable to attest Docker provider authority", e);
+    }
+    if (StringUtils.isBlank(daemonId)) {
+      throw new IOException("Docker daemon identity is unavailable");
+    }
+    return InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.DOCKER_CONTAINER, hostComponent, daemonId);
   }
 }

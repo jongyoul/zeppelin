@@ -90,7 +90,7 @@ class FileSystemRecoveryStorageTest extends AbstractInterpreterTest {
     assertEquals(1, recoveryFileCount());
 
     interpreterSetting.close();
-    assertEquals(0, recoveryFileCount());
+    assertEquals(1, recoveryFileCount());
   }
 
   @Test
@@ -123,11 +123,12 @@ class FileSystemRecoveryStorageTest extends AbstractInterpreterTest {
     assertEquals(1, recoveryFileCount());
 
     interpreterSetting.close();
-    assertEquals(0, recoveryFileCount());
+    assertEquals(1, recoveryFileCount());
   }
 
   private int recoveryFileCount() {
-    File[] files = recoveryDir.listFiles(file -> file.getName().endsWith(".recovery"));
+    File[] files = recoveryDir.listFiles(file -> file.getName().endsWith(".data")
+        && file.getName().contains(".recovery."));
     return files == null ? 0 : files.length;
   }
 

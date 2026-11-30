@@ -305,7 +305,8 @@ public class InterpreterSetting {
 
   public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
                                      long deadlineNanos) throws IOException {
-    createLauncher(getJavaProperties()).retireRecoveredProcess(identity, deadlineNanos);
+    Properties javaProperties = getJavaProperties();
+    createLauncher(javaProperties).retireRecoveredProcess(identity, deadlineNanos, javaProperties);
   }
 
   public AngularObjectRegistryListener getAngularObjectRegistryListener() {
@@ -542,21 +543,17 @@ public class InterpreterSetting {
     if (interpreterGroup != null) {
       String sessionId = getInterpreterSessionId(executionContext);
       interpreterGroup.close(sessionId);
-      if (interpreterGroup.isEmpty()) {
-        interpreterGroups.remove(interpreterGroup.getId());
-      }
     }
   }
 
   public void close() {
     LOGGER.info("Close InterpreterSetting: {}", name);
-    List<Thread> closeThreads = interpreterGroups.values().stream()
+    List<Thread> closeThreads = new ArrayList<>(interpreterGroups.values()).stream()
             .map(g -> new Thread(g::close, name + "-close"))
             .peek(t -> t.setUncaughtExceptionHandler((th, e) ->
                     LOGGER.error("InterpreterSetting close error", e)))
             .peek(Thread::start)
             .collect(Collectors.toList());
-    interpreterGroups.clear();
     for (Thread t : closeThreads) {
       try {
         t.join();
@@ -989,14 +986,8 @@ public class InterpreterSetting {
         throw new IOException("Reserved interpreter provider identity is inconsistent");
       }
       interpreterEventServer.bindCallbackCredential(interpreterGroupId, callbackToken, process);
-      process.setTerminationListener(() -> {
-        interpreterEventServer.revokeCallbackCredential(interpreterGroupId, process);
-        try {
-          recoveryStorage.onInterpreterClientStop(process);
-        } catch (IOException e) {
-          LOGGER.warn("Fail to remove terminated interpreter process from recovery storage", e);
-        }
-      });
+      process.setTerminationListener(
+          () -> onInterpreterProcessTermination(interpreterGroupId, process));
       InterpreterProcessLaunchReservation reservation = providerReservation;
       return new InterpreterProcessLaunchReservation() {
         private boolean released;
@@ -1204,16 +1195,12 @@ public class InterpreterSetting {
           admitted -> recoveryStorage.onInterpreterClientStart(admitted));
       if (existingProviderIdentity != null) {
         process.restoreProviderIdentity(existingProviderIdentity);
+        process.setProviderAuthority(
+            InterpreterProcessLaunchIdentity.localProviderAuthority());
       }
       interpreterEventServer.bindCallbackCredential(interpreterGroupId, callbackToken, process);
-      process.setTerminationListener(() -> {
-        interpreterEventServer.revokeCallbackCredential(interpreterGroupId, process);
-        try {
-          recoveryStorage.onInterpreterClientStop(process);
-        } catch (IOException e) {
-          LOGGER.warn("Fail to remove terminated interpreter process from recovery storage", e);
-        }
-      });
+      process.setTerminationListener(
+          () -> onInterpreterProcessTermination(interpreterGroupId, process));
       return process;
     } catch (IOException | RuntimeException e) {
       if (installedLaunchCredential) {
@@ -1225,6 +1212,26 @@ public class InterpreterSetting {
 
   List<Interpreter> getOrCreateSession(String user, String noteId) {
     return getOrCreateSession(getExecutionContext(user, noteId));
+  }
+
+  void onInterpreterProcessTermination(String interpreterGroupId,
+                                       RemoteInterpreterProcess process) {
+    interpreterEventServer.revokeCallbackCredential(interpreterGroupId, process);
+    if (process.isProviderRetirementPending()) {
+      LOGGER.warn("Preserve recovery record for interpreter {} without terminal proof",
+          interpreterGroupId);
+      return;
+    }
+    try {
+      recoveryStorage.onInterpreterClientStop(process);
+    } catch (IOException | RuntimeException e) {
+      LOGGER.warn("Fail to persist terminal interpreter recovery tombstone", e);
+      return;
+    }
+    ManagedInterpreterGroup group = interpreterGroups.get(interpreterGroupId);
+    if (group != null && group.getInterpreterProcess() == process) {
+      removeInterpreterGroup(interpreterGroupId, group);
+    }
   }
 
   List<Interpreter> getOrCreateSession(ExecutionContext executionContext) {

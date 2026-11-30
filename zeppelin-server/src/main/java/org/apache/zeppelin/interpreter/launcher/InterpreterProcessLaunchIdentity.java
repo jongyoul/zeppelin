@@ -16,6 +16,19 @@
  */
 package org.apache.zeppelin.interpreter.launcher;
 
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.List;
+
 import org.apache.commons.lang3.StringUtils;
 
 /** Durable, non-secret identity of one exact provider-observed interpreter incarnation. */
@@ -31,11 +44,24 @@ public final class InterpreterProcessLaunchIdentity {
   private final String interpreterGroupId;
   private final String incarnationId;
   private final String locator;
+  private final String providerAuthority;
 
+  /**
+   * Source-compatible constructor for external callers. An unbound identity can be inspected but
+   * is deliberately ineligible for durable admission or authoritative restart reconciliation.
+   */
   public InterpreterProcessLaunchIdentity(String provider,
                                           String interpreterGroupId,
                                           String incarnationId,
                                           String locator) {
+    this(provider, interpreterGroupId, incarnationId, locator, null);
+  }
+
+  public InterpreterProcessLaunchIdentity(String provider,
+                                          String interpreterGroupId,
+                                          String incarnationId,
+                                          String locator,
+                                          String providerAuthority) {
     if (StringUtils.isAnyBlank(provider, interpreterGroupId, incarnationId, locator)
         || provider.length() > 128 || interpreterGroupId.length() > 512
         || incarnationId.length() > 512 || locator.length() > 2048
@@ -47,6 +73,7 @@ public final class InterpreterProcessLaunchIdentity {
     this.interpreterGroupId = interpreterGroupId;
     this.incarnationId = incarnationId;
     this.locator = locator;
+    this.providerAuthority = providerAuthority;
   }
 
   private static boolean containsControl(String value) {
@@ -67,6 +94,91 @@ public final class InterpreterProcessLaunchIdentity {
 
   public String getLocator() {
     return locator;
+  }
+
+  public String getProviderAuthority() {
+    return providerAuthority;
+  }
+
+  public boolean hasProviderAuthority() {
+    return isValidProviderAuthority(provider, providerAuthority);
+  }
+
+  public static boolean isValidProviderAuthority(String provider, String authority) {
+    return StringUtils.isNotBlank(provider) && authority != null
+        && authority.matches("authority-v1:" + java.util.regex.Pattern.quote(provider)
+            + ":[A-Za-z0-9_-]{43}");
+  }
+
+  /** Creates a non-secret digest binding a locator to one configured provider authority. */
+  public static String providerAuthority(String provider, String... components) {
+    if (StringUtils.isBlank(provider) || components == null || components.length == 0) {
+      throw new IllegalArgumentException("Interpreter provider authority is incomplete");
+    }
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      digest.update("zeppelin-interpreter-provider-authority-v1".getBytes(
+          StandardCharsets.UTF_8));
+      digest.update((byte) 0);
+      digest.update(provider.getBytes(StandardCharsets.UTF_8));
+      for (String component : components) {
+        if (StringUtils.isBlank(component) || containsControl(component)) {
+          throw new IllegalArgumentException("Interpreter provider authority is incomplete");
+        }
+        digest.update((byte) 0);
+        digest.update(component.getBytes(StandardCharsets.UTF_8));
+      }
+      return "authority-v1:" + provider + ":"
+          + Base64.getUrlEncoder().withoutPadding().encodeToString(digest.digest());
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 is unavailable", e);
+    }
+  }
+
+  /** Stable non-secret authority for local PIDs on this host. */
+  public static String localProviderAuthority() {
+    List<String> hostComponents = new ArrayList<>();
+    try {
+      InetAddress local = InetAddress.getLocalHost();
+      hostComponents.add(local.getCanonicalHostName());
+      boolean machineIdentityFound = false;
+      for (String candidate : new String[] {"/etc/machine-id", "/var/lib/dbus/machine-id"}) {
+        Path path = Path.of(candidate);
+        if (Files.isRegularFile(path) && Files.size(path) <= 256) {
+          String machineId = Files.readString(path, StandardCharsets.UTF_8).trim();
+          if (machineId.matches("[A-Za-z0-9_-]{8,128}")) {
+            hostComponents.add("machine-id:" + machineId);
+            machineIdentityFound = true;
+            break;
+          }
+        }
+      }
+      Enumeration<NetworkInterface> interfaces = machineIdentityFound
+          ? null : NetworkInterface.getNetworkInterfaces();
+      if (interfaces != null) {
+        while (interfaces.hasMoreElements()) {
+          NetworkInterface network = interfaces.nextElement();
+          if (network.isLoopback() || network.isVirtual()) {
+            continue;
+          }
+          byte[] address = network.getHardwareAddress();
+          if (address != null && address.length > 0) {
+            StringBuilder encoded = new StringBuilder();
+            for (byte value : address) {
+              encoded.append(String.format("%02x", value & 0xff));
+            }
+            hostComponents.add(encoded.toString());
+          }
+        }
+      }
+    } catch (Exception e) {
+      throw new IllegalStateException("Local provider authority is unavailable", e);
+    }
+    Collections.sort(hostComponents);
+    if (hostComponents.isEmpty()) {
+      throw new IllegalStateException("Local provider authority is unavailable");
+    }
+    return providerAuthority(LOCAL_PROCESS, String.join("|", hostComponents));
   }
 
   public static String providerForLocator(String locator) {

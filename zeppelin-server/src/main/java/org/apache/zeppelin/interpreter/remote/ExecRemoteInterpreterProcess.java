@@ -119,7 +119,9 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
       }
       reservedLaunchIdentity = new InterpreterProcessLaunchIdentity(
           InterpreterProcessLaunchIdentity.LOCAL_PROCESS,
-          getInterpreterGroupId(), getIncarnationId(), locator);
+          getInterpreterGroupId(), getIncarnationId(), locator,
+          InterpreterProcessLaunchIdentity.localProviderAuthority());
+      setProviderAuthority(reservedLaunchIdentity.getProviderAuthority());
       return reservedLaunchIdentity;
     } catch (IOException | RuntimeException e) {
       try {

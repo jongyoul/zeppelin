@@ -22,6 +22,7 @@ import com.spotify.docker.client.messages.ContainerConfig;
 import com.spotify.docker.client.messages.ContainerCreation;
 import com.spotify.docker.client.messages.ContainerInfo;
 import com.spotify.docker.client.messages.ContainerState;
+import com.spotify.docker.client.messages.Info;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.conf.ZeppelinConfiguration.ConfVars;
 import org.apache.zeppelin.interpreter.InterpreterOption;
@@ -97,6 +98,12 @@ class DockerInterpreterProcessTest {
     return state;
   }
 
+  private void stubDaemonIdentity(DockerClient mockDocker) throws Exception {
+    Info info = mock(Info.class);
+    when(info.id()).thenReturn("daemon-a");
+    when(mockDocker.info()).thenReturn(info);
+  }
+
   // #1: stop() must always close the DockerClient, even when killing the container
   // fails, so the underlying HTTP socket / file descriptors are never leaked.
   @Test
@@ -119,6 +126,7 @@ class DockerInterpreterProcessTest {
     DockerInterpreterProcess intp = spy(newProcess());
     DockerClient mockDocker = mock(DockerClient.class);
     doReturn(mockDocker).when(intp).createDockerClient(anyString());
+    stubDaemonIdentity(mockDocker);
     when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
         .thenReturn(ContainerCreation.builder().id(CONTAINER_ID).build());
@@ -142,6 +150,7 @@ class DockerInterpreterProcessTest {
     AtomicInteger terminations = new AtomicInteger();
     intp.setTerminationListener(terminations::incrementAndGet);
     doReturn(mockDocker).when(intp).createDockerClient(anyString());
+    stubDaemonIdentity(mockDocker);
 
     when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
@@ -163,6 +172,7 @@ class DockerInterpreterProcessTest {
     DockerInterpreterProcess intp = spy(newProcess());
     DockerClient mockDocker = mock(DockerClient.class);
     doReturn(mockDocker).when(intp).createDockerClient(anyString());
+    stubDaemonIdentity(mockDocker);
 
     when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
@@ -222,6 +232,47 @@ class DockerInterpreterProcessTest {
 
     assertTrue(intp.isProviderIdentityCurrent("docker:original-id"));
     assertFalse(intp.isProviderIdentityCurrent("docker:original-id"));
+  }
+
+  @Test
+  void providerAuthorityChangesWithDockerDaemonIdentity() throws Exception {
+    DockerClient firstClient = mock(DockerClient.class);
+    DockerClient secondClient = mock(DockerClient.class);
+    Info firstInfo = mock(Info.class);
+    Info secondInfo = mock(Info.class);
+    when(firstInfo.id()).thenReturn("daemon-a");
+    when(secondInfo.id()).thenReturn("daemon-b");
+    when(firstClient.info()).thenReturn(firstInfo);
+    when(secondClient.info()).thenReturn(secondInfo);
+
+    assertNotEquals(
+        DockerInterpreterLauncher.providerAuthority(firstClient, zConf),
+        DockerInterpreterLauncher.providerAuthority(secondClient, zConf));
+  }
+
+  @Test
+  void wrongDaemonAuthorityFailsBeforeContainerLookup() throws Exception {
+    DockerInterpreterLauncher launcher = spy(new DockerInterpreterLauncher(zConf, null));
+    DockerClient persistedClient = mock(DockerClient.class);
+    DockerClient observedClient = mock(DockerClient.class);
+    Info persistedInfo = mock(Info.class);
+    Info observedInfo = mock(Info.class);
+    when(persistedInfo.id()).thenReturn("daemon-a");
+    when(observedInfo.id()).thenReturn("daemon-b");
+    when(persistedClient.info()).thenReturn(persistedInfo);
+    when(observedClient.info()).thenReturn(observedInfo);
+    doReturn(observedClient).when(launcher).createDockerClient();
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.DOCKER_CONTAINER,
+        "group",
+        "11111111-1111-1111-1111-111111111111",
+        "docker:" + CONTAINER_ID,
+        DockerInterpreterLauncher.providerAuthority(persistedClient, zConf));
+
+    assertThrows(IOException.class, () -> launcher.retireRecoveredProcess(
+        identity, System.nanoTime() + 1_000_000));
+
+    verify(observedClient, never()).inspectContainer(anyString());
   }
 
   @Test

@@ -181,6 +181,8 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       throw new IOException("Docker interpreter bootstrap credentials are unavailable");
     }
     docker = createDockerClient(dockerHost);
+    String observedProviderAuthority =
+        DockerInterpreterLauncher.providerAuthority(docker, zConf);
 
     removeExistContainer(containerName);
 
@@ -258,6 +260,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       final ContainerCreation containerCreation
           = docker.createContainer(containerConfig, containerName);
       containerId = containerCreation.id();
+      setProviderAuthority(observedProviderAuthority);
       admitProviderIdentity();
 
       // Start container

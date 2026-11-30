@@ -17,6 +17,9 @@
 
 package org.apache.zeppelin.interpreter.recovery;
 
+import org.apache.hadoop.fs.FSDataInputStream;
+import org.apache.hadoop.fs.FSDataOutputStream;
+import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.security.UserGroupInformation;
@@ -29,16 +32,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.nio.file.attribute.PosixFilePermission;
-import java.util.EnumSet;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
  * Hadoop compatible FileSystem based RecoveryStorage implementation.
- * All the running interpreter process info will be save into files on hdfs.
- * Each interpreter setting will have one file.
+ * Running interpreter process info is stored as immutable, versioned data and commit objects.
  *
  * Recovery records contain only a provider-observed local process locator. Surviving interpreter
  * JVMs are retired after restart rather than rebound to the new server incarnation. Files remain
@@ -52,6 +54,8 @@ public class FileSystemRecoveryStorage extends RecoveryStorage {
   private FileSystemStorage fs;
   private Path recoveryDir;
   private InterpreterSettingManager interpreterSettingManager;
+  private VersionedRecoveryLedger ledger;
+  private static final int MAX_LEDGER_OBJECT_BYTES = 8 * 1024 * 1024;
 
   public FileSystemRecoveryStorage(ZeppelinConfiguration zConf,
                                    InterpreterSettingManager interpreterSettingManager)
@@ -74,6 +78,7 @@ public class FileSystemRecoveryStorage extends RecoveryStorage {
             directoryStatus.getOwner())) {
       throw new IOException("Recovery directory is not an owner-only filesystem object");
     }
+    this.ledger = new VersionedRecoveryLedger(new HadoopLedgerStore());
   }
 
   @Override
@@ -86,57 +91,92 @@ public class FileSystemRecoveryStorage extends RecoveryStorage {
     save(client.getInterpreterSettingName());
   }
 
-  private void save(String interpreterSettingName) throws IOException {
+  private synchronized void save(String interpreterSettingName) throws IOException {
     InterpreterSetting interpreterSetting =
         interpreterSettingManager.getInterpreterSettingByName(interpreterSettingName);
     String recoveryData = RecoveryUtils.getRecoveryData(interpreterSetting);
     LOGGER.debug("Updating recovery data of {} with {} bytes",
         interpreterSettingName, recoveryData.length());
-    Path recoveryFile = new Path(recoveryDir, interpreterSettingName + ".recovery");
-    if (RecoveryUtils.isEmptyRecoveryData(recoveryData)) {
-      if (!fs.getFs().delete(recoveryFile, false) && fs.getFs().exists(recoveryFile)) {
-        throw new IOException("Unable to remove terminal interpreter recovery metadata");
-      }
-      return;
-    }
-    fs.writeFile(recoveryData, recoveryFile, true,
-        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
-    FsPermission actual = fs.getFs().getFileStatus(recoveryFile).getPermission();
-    FsPermission expected = FsPermission.createImmutable((short) 0600);
-    if (!expected.equals(actual)) {
-      throw new IOException("Recovery storage did not preserve owner-only permissions");
-    }
+    ledger.commit(interpreterSettingName, recoveryData);
   }
 
   @Override
   public Map<String, InterpreterClient> restore() throws IOException {
     Map<String, InterpreterClient> clients = new HashMap<>();
-    List<Path> paths = fs.list(new Path(recoveryDir + "/*.recovery"));
-
-    for (Path path : paths) {
-      org.apache.hadoop.fs.FileStatus status = fs.getFs().getFileStatus(path);
-      FsPermission actual = status.getPermission();
-      if (!status.isFile() || status.isSymlink()
-          || !UserGroupInformation.getCurrentUser().getShortUserName().equals(status.getOwner())
-          || !FsPermission.createImmutable((short) 0600).equals(actual)) {
-        throw new IOException("Refusing recovery metadata without owner-only permissions");
-      }
-      String fileName = path.getName();
-      String interpreterSettingName = fileName.substring(0,
-          fileName.length() - ".recovery".length());
-      String recoveryContent = fs.readFile(path);
+    for (VersionedRecoveryLedger.Snapshot snapshot : ledger.latest()) {
       try {
         clients.putAll(RecoveryUtils.restoreFromRecoveryData(
-                recoveryContent, interpreterSettingName, interpreterSettingManager, zConf));
+            snapshot.getContent(), snapshot.getSettingName(), interpreterSettingManager, zConf));
       } catch (RuntimeException e) {
         throw new IOException(
             "Interpreter recovery reconciliation did not reach terminal state", e);
       }
-      if (!fs.getFs().delete(path, false) && fs.getFs().exists(path)) {
-        throw new IOException("Unable to remove reconciled interpreter recovery metadata");
-      }
+      ledger.deleteAll(snapshot.getSettingName());
     }
 
     return clients;
+  }
+
+  private void verifyLedgerObject(Path path) throws IOException {
+    FileStatus status = fs.getFs().getFileStatus(path);
+    if (!status.isFile() || status.isSymlink()
+        || status.getLen() < 0 || status.getLen() > MAX_LEDGER_OBJECT_BYTES
+        || !UserGroupInformation.getCurrentUser().getShortUserName().equals(status.getOwner())
+        || !FsPermission.createImmutable((short) 0600).equals(status.getPermission())) {
+      throw new IOException("Refusing recovery metadata without owner-only bounded storage");
+    }
+  }
+
+  private final class HadoopLedgerStore implements VersionedRecoveryLedger.Store {
+    @Override
+    public List<String> list() throws IOException {
+      List<String> names = new ArrayList<>();
+      for (Path path : fs.list(new Path(recoveryDir + "/*.recovery*"))) {
+        verifyLedgerObject(path);
+        names.add(path.getName());
+      }
+      return names;
+    }
+
+    @Override
+    public void writeExclusive(String name, String content) throws IOException {
+      byte[] data = content.getBytes(StandardCharsets.UTF_8);
+      if (data.length > MAX_LEDGER_OBJECT_BYTES) {
+        throw new IOException("Recovery ledger object exceeds its size limit");
+      }
+      Path path = new Path(recoveryDir, name);
+      try (FSDataOutputStream output = fs.getFs().create(
+          path,
+          FsPermission.createImmutable((short) 0600),
+          false,
+          4096,
+          fs.getFs().getDefaultReplication(path),
+          fs.getFs().getDefaultBlockSize(path),
+          null)) {
+        output.write(data);
+        output.hsync();
+      }
+      verifyLedgerObject(path);
+    }
+
+    @Override
+    public String read(String name) throws IOException {
+      Path path = new Path(recoveryDir, name);
+      verifyLedgerObject(path);
+      int length = (int) fs.getFs().getFileStatus(path).getLen();
+      byte[] data = new byte[length];
+      try (FSDataInputStream input = fs.getFs().open(path)) {
+        input.readFully(0, data);
+      }
+      return new String(data, StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public void delete(String name) throws IOException {
+      Path path = new Path(recoveryDir, name);
+      if (!fs.getFs().delete(path, false) && fs.getFs().exists(path)) {
+        throw new IOException("Unable to remove superseded recovery metadata");
+      }
+    }
   }
 }

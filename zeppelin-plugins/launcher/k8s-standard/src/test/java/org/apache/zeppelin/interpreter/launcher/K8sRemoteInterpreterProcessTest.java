@@ -19,6 +19,7 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -39,11 +40,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterManagedProcess;
 import org.junit.jupiter.api.Test;
 
+import io.fabric8.kubernetes.api.model.NamespaceBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodStatus;
 import io.fabric8.kubernetes.client.KubernetesClient;
@@ -107,6 +110,51 @@ class K8sRemoteInterpreterProcessTest {
     assertEquals(intp.getPodName() + ".default.svc", intp.getHost());
     assertEquals(12321, intp.getPort());
     intp.close();
+  }
+
+  @Test
+  void providerAuthorityChangesWhenNamespaceIncarnationIsReplaced() throws Exception {
+    ensureProviderNamespace();
+    String first = K8sStandardInterpreterLauncher.providerAuthority(client, "default");
+    String replacementUid = client.namespaces().withName("default").get()
+        .getMetadata().getUid() + "-replacement";
+    client.namespaces().withName("default").delete();
+    client.namespaces().resource(new NamespaceBuilder()
+        .withNewMetadata()
+          .withName("default")
+          .withUid(replacementUid)
+        .endMetadata()
+        .build()).create();
+
+    String second = K8sStandardInterpreterLauncher.providerAuthority(client, "default");
+
+    assertNotEquals(first, second);
+  }
+
+  @Test
+  void wrongClusterAuthorityFailsBeforePodNotFoundCanBeTerminal() throws Exception {
+    ensureProviderNamespace();
+    String persisted = K8sStandardInterpreterLauncher.providerAuthority(client, "default");
+    String replacementUid = client.namespaces().withName("default").get()
+        .getMetadata().getUid() + "-replacement";
+    client.namespaces().withName("default").delete();
+    client.namespaces().resource(new NamespaceBuilder()
+        .withNewMetadata()
+          .withName("default")
+          .withUid(replacementUid)
+        .endMetadata()
+        .build()).create();
+    K8sStandardInterpreterLauncher launcher = new K8sStandardInterpreterLauncher(
+        ZeppelinConfiguration.load(), null, client);
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.KUBERNETES_POD,
+        "group",
+        "11111111-1111-1111-1111-111111111111",
+        "k8s:default:missing-pod:pod-uid:default",
+        persisted);
+
+    assertThrows(IOException.class, () -> launcher.retireRecoveredProcess(
+        identity, System.nanoTime() + TimeUnit.SECONDS.toNanos(1)));
   }
 
   @Test
@@ -455,6 +503,7 @@ class K8sRemoteInterpreterProcessTest {
 
   @Test
   void testK8sStartSuccessful() throws IOException {
+    ensureProviderNamespace();
     // given
     Properties properties = new Properties();
     Map<String, String> envs = new HashMap<>();
@@ -503,6 +552,7 @@ class K8sRemoteInterpreterProcessTest {
 
   @Test
   void providerIdentityMustBePersistedBeforeBootstrapSecretIsCreated() {
+    ensureProviderNamespace();
     Properties properties = new Properties();
     Map<String, String> envs = new HashMap<>();
     envs.put("SERVICE_DOMAIN", "mydomain");
@@ -529,6 +579,7 @@ class K8sRemoteInterpreterProcessTest {
 
   @Test
   void testK8sStartFailed() {
+    ensureProviderNamespace();
     // given
     Properties properties = new Properties();
     Map<String, String> envs = new HashMap<>();
@@ -576,6 +627,7 @@ class K8sRemoteInterpreterProcessTest {
 
   @Test
   void testK8sStartTimeoutPending() throws InterruptedException {
+    ensureProviderNamespace();
     // given
     Properties properties = new Properties();
     Map<String, String> envs = new HashMap<>();
@@ -684,6 +736,17 @@ class K8sRemoteInterpreterProcessTest {
           throw new AssertionError(e);
         }
       }
+    }
+  }
+
+  private void ensureProviderNamespace() {
+    if (client.namespaces().withName("default").get() == null) {
+      client.namespaces().resource(new NamespaceBuilder()
+          .withNewMetadata()
+            .withName("default")
+            .withUid("namespace-incarnation-a")
+          .endMetadata()
+          .build()).create();
     }
   }
 

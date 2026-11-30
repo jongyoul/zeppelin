@@ -17,13 +17,16 @@
 
 package org.apache.zeppelin.interpreter;
 
-import org.junit.jupiter.api.BeforeEach;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
+import org.apache.zeppelin.interpreter.recovery.RecoveryStorage;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
 import org.eclipse.aether.RepositoryException;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -35,6 +38,13 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 
 class ManagedInterpreterGroupTest {
@@ -151,6 +161,96 @@ class ManagedInterpreterGroupTest {
           + "open(). opener.alive=" + opener.isAlive() + ", closer.alive=" + closer.isAlive()
           + ", jvmDetectedMonitorDeadlock=" + (deadlocked != null));
     }
+  }
+
+  @Test
+  void closePreservesGroupAndRecoveryRecordWithoutProviderTerminalProof() throws Exception {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
+    RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
+    when(setting.getInterpreterSettingManager()).thenReturn(manager);
+    when(manager.getInterpreterEventServer()).thenReturn(eventServer);
+    when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
+    when(process.isProviderRetirementPending()).thenReturn(true);
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("pending", setting, zConf);
+    installProcess(group, process);
+
+    group.close();
+    group.close();
+
+    verify(process, times(1)).stop();
+    verify(recoveryStorage, never()).onInterpreterClientStop(process);
+    verify(setting, never()).removeInterpreterGroup("pending", group);
+    assertEquals(process, group.getInterpreterProcess());
+  }
+
+  @Test
+  void providerNotificationWithoutTerminalProofCannotWriteTombstone() throws Exception {
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
+    RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
+    when(process.isProviderRetirementPending()).thenReturn(true);
+    interpreterSetting.setInterpreterEventServer(eventServer);
+    interpreterSetting.setRecoveryStorage(recoveryStorage);
+
+    interpreterSetting.onInterpreterProcessTermination("pending", process);
+
+    verify(eventServer).revokeCallbackCredential("pending", process);
+    verify(recoveryStorage, never()).onInterpreterClientStop(process);
+  }
+
+  @Test
+  void closePersistsTerminalTombstoneBeforeRemovingGroup() throws Exception {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
+    RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
+    when(setting.getInterpreterSettingManager()).thenReturn(manager);
+    when(manager.getInterpreterEventServer()).thenReturn(eventServer);
+    when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
+    when(process.isProviderRetirementPending()).thenReturn(true, false);
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("terminal", setting, zConf);
+    installProcess(group, process);
+
+    group.close();
+
+    org.mockito.InOrder order = inOrder(process, recoveryStorage, setting);
+    order.verify(process).stop();
+    order.verify(recoveryStorage).onInterpreterClientStop(process);
+    order.verify(setting).removeInterpreterGroup("terminal", group);
+    assertEquals(null, group.getInterpreterProcess());
+  }
+
+  @Test
+  void closePreservesTerminalGroupWhenDurableTombstoneFails() throws Exception {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
+    RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
+    when(setting.getInterpreterSettingManager()).thenReturn(manager);
+    when(manager.getInterpreterEventServer()).thenReturn(eventServer);
+    when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
+    when(process.isProviderRetirementPending()).thenReturn(true, false);
+    doThrow(new IOException("simulated durable tombstone failure"))
+        .when(recoveryStorage).onInterpreterClientStop(process);
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("terminal", setting, zConf);
+    installProcess(group, process);
+
+    group.close();
+
+    verify(setting, never()).removeInterpreterGroup("terminal", group);
+    assertEquals(process, group.getInterpreterProcess());
+  }
+
+  private static void installProcess(ManagedInterpreterGroup group,
+                                     RemoteInterpreterProcess process) throws Exception {
+    Field field = ManagedInterpreterGroup.class.getDeclaredField("remoteInterpreterProcess");
+    field.setAccessible(true);
+    field.set(group, process);
   }
 
   /**

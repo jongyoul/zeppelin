@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Properties;
 
 /**
  * Launcher for running interpreter in yarn container.
@@ -80,7 +81,24 @@ public class YarnInterpreterLauncher extends InterpreterLauncher {
       super.retireRecoveredProcess(identity, deadlineNanos);
       return;
     }
-    new YarnInterpreterProcessRetirementService().retire(identity, deadlineNanos);
+    throw new IOException(
+        "YARN interpreter recovery requires the original setting configuration");
+  }
+
+  @Override
+  public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
+                                     long deadlineNanos,
+                                     Properties properties) throws IOException {
+    if (!InterpreterProcessLaunchIdentity.YARN_APPLICATION.equals(identity.getProvider())) {
+      super.retireRecoveredProcess(identity, deadlineNanos, properties);
+      return;
+    }
+    org.apache.hadoop.yarn.conf.YarnConfiguration configuration =
+        YarnInterpreterProviderAuthority.configuration(properties);
+    String authority = YarnInterpreterProviderAuthority.authority(configuration);
+    requireProviderAuthority(identity, authority);
+    new YarnInterpreterProcessRetirementService().retire(
+        identity, deadlineNanos, configuration, authority);
   }
 
 }

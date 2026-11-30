@@ -1,0 +1,85 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.zeppelin.interpreter.launcher;
+
+import java.io.IOException;
+import java.util.concurrent.TimeUnit;
+
+import org.apache.hadoop.yarn.api.records.ApplicationId;
+import org.apache.hadoop.yarn.client.api.YarnClient;
+import org.apache.hadoop.yarn.conf.YarnConfiguration;
+import org.apache.hadoop.yarn.exceptions.ApplicationNotFoundException;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+
+class YarnInterpreterProcessRetirementServiceTest {
+
+  @Test
+  void applicationNotFoundIsUnknownRatherThanAuthoritativeTerminalProof() throws Exception {
+    YarnClient client = mock(YarnClient.class);
+    ApplicationId applicationId = ApplicationId.newInstance(123L, 1);
+    doThrow(new ApplicationNotFoundException("unknown provider state"))
+        .when(client).getApplicationReport(eq(applicationId));
+    YarnConfiguration configuration = new YarnConfiguration();
+    String authority = InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION, "cluster-a");
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION,
+        "group",
+        "11111111-1111-1111-1111-111111111111",
+        "yarn:application_123_0001:appattempt_123_0001_000001",
+        authority);
+    YarnInterpreterProcessRetirementService service =
+        new YarnInterpreterProcessRetirementService(() -> client);
+
+    assertThrows(IOException.class, () -> service.retire(
+        identity, System.nanoTime() + TimeUnit.SECONDS.toNanos(1),
+        configuration, authority));
+
+    verify(client, never()).killApplication(applicationId);
+    verify(client).stop();
+  }
+
+  @Test
+  void wrongAuthorityStopsBeforeYarnClientCreation() {
+    YarnClient client = mock(YarnClient.class);
+    String persisted = InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION, "cluster-a");
+    String observed = InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION, "cluster-b");
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION,
+        "group",
+        "11111111-1111-1111-1111-111111111111",
+        "yarn:application_123_0001:appattempt_123_0001_000001",
+        persisted);
+    YarnInterpreterProcessRetirementService service =
+        new YarnInterpreterProcessRetirementService(() -> client);
+
+    assertThrows(IOException.class, () -> service.retire(
+        identity, System.nanoTime() + TimeUnit.SECONDS.toNanos(1),
+        new YarnConfiguration(), observed));
+
+    verify(client, never()).start();
+  }
+}

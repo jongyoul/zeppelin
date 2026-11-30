@@ -1323,11 +1323,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     }
     if (group != null) {
       LOGGER.info("Unregister interpreter process: {}", intpGroupId);
-      try {
-        group.close();
-      } finally {
-        group.getInterpreterSetting().removeInterpreterGroup(intpGroupId, group);
-      }
+      group.close();
     }
   }
 

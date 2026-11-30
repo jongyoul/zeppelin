@@ -28,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Properties;
@@ -46,6 +47,7 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
   private final ZeppelinConfiguration zConf;
   private volatile long lastUsedTimeInMillis = System.currentTimeMillis();
   private volatile boolean launchingInterpreterProcess;
+  private boolean providerRetirementAttempted;
 
   /**
    * Create InterpreterGroup with given id and interpreterSetting, used in ZeppelinServer
@@ -86,8 +88,14 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
             String callbackToken = eventServer.getCallbackToken(id);
             eventServer.revokeCallbackToken(id, callbackToken);
             if (remoteInterpreterProcess != null) {
-              remoteInterpreterProcess.stop();
-              remoteInterpreterProcess = null;
+              try {
+                remoteInterpreterProcess.stop();
+              } catch (RuntimeException retirementFailure) {
+                e.addSuppressed(retirementFailure);
+              }
+              if (!remoteInterpreterProcess.isProviderRetirementPending()) {
+                remoteInterpreterProcess = null;
+              }
             }
             throw e;
           }
@@ -140,7 +148,12 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
   @Override
   public void close() {
     LOGGER.info("Close InterpreterGroup: {}", id);
-    for (String sessionId : sessions.keySet()) {
+    List<String> sessionIds = new ArrayList<>(sessions.keySet());
+    if (sessionIds.isEmpty()) {
+      closeProcessIfUnused();
+      return;
+    }
+    for (String sessionId : sessionIds) {
       close(sessionId);
     }
   }
@@ -156,29 +169,53 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
     Collection<Interpreter> interpreters = sessions.remove(sessionId);
     close(interpreters);
 
-    //TODO(zjffdu) whether close InterpreterGroup if there's no session left in Zeppelin Server
-    synchronized (this) {
-      if (sessions.isEmpty() && interpreterSetting != null) {
-        LOGGER.info("Remove this InterpreterGroup: {} as all the sessions are closed", id);
-        interpreterSetting.removeInterpreterGroup(id, this);
-        if (remoteInterpreterProcess != null) {
-          LOGGER.info("Kill RemoteInterpreterProcess");
-          RemoteInterpreterEventServer eventServer = interpreterSetting
-              .getInterpreterSettingManager().getInterpreterEventServer();
-          String callbackToken = eventServer.getCallbackToken(id);
+    closeProcessIfUnused();
+  }
+
+  private void closeProcessIfUnused() {
+    synchronized (interpreterProcessCreationLock) {
+      synchronized (this) {
+        if (!sessions.isEmpty() || interpreterSetting == null) {
+          return;
+        }
+        RemoteInterpreterProcess process = remoteInterpreterProcess;
+        if (process == null) {
+          interpreterSetting.removeInterpreterGroup(id, this);
+          return;
+        }
+        LOGGER.info("Retire RemoteInterpreterProcess before removing group {}", id);
+        RemoteInterpreterEventServer eventServer = interpreterSetting
+            .getInterpreterSettingManager().getInterpreterEventServer();
+        String callbackToken = eventServer.getCallbackToken(id);
+        if (process.isProviderRetirementPending()) {
+          if (providerRetirementAttempted) {
+            LOGGER.warn("Preserve interpreter group {} after exhausted retirement budget", id);
+            return;
+          }
+          providerRetirementAttempted = true;
           try {
-            remoteInterpreterProcess.stop();
+            process.stop();
+          } catch (RuntimeException e) {
+            LOGGER.warn("Interpreter provider retirement remains pending for group {}", id, e);
           } finally {
             eventServer.revokeCallbackToken(id, callbackToken);
           }
-          try {
-            interpreterSetting.getRecoveryStorage()
-                .onInterpreterClientStop(remoteInterpreterProcess);
-          } catch (IOException e) {
-            LOGGER.error("Fail to store recovery data", e);
-          }
-          remoteInterpreterProcess = null;
+        } else {
+          eventServer.revokeCallbackToken(id, callbackToken);
         }
+        if (process.isProviderRetirementPending()) {
+          LOGGER.warn("Preserve interpreter group {} until exact provider terminal proof", id);
+          return;
+        }
+        try {
+          // Persist the terminal snapshot before the group disappears from snapshot traversal.
+          interpreterSetting.getRecoveryStorage().onInterpreterClientStop(process);
+        } catch (IOException | RuntimeException e) {
+          LOGGER.error("Preserve interpreter group after durable tombstone failure", e);
+          return;
+        }
+        remoteInterpreterProcess = null;
+        interpreterSetting.removeInterpreterGroup(id, this);
       }
     }
   }

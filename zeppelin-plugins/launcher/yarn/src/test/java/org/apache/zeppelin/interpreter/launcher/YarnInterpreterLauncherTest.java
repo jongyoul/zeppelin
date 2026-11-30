@@ -23,10 +23,15 @@ import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class YarnInterpreterLauncherTest {
 
@@ -46,5 +51,48 @@ class YarnInterpreterLauncherTest {
         environment.get(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV));
     assertEquals("command-token",
         environment.get(InterpreterRpcSasl.COMMAND_TOKEN_ENV));
+  }
+
+  @Test
+  void providerAuthorityIsBoundToTheOriginalSettingHadoopConfiguration() throws Exception {
+    Path first = Files.createTempDirectory("yarn-provider-a");
+    Path second = Files.createTempDirectory("yarn-provider-b");
+    writeConfiguration(first, "cluster-a", "rm-a.example:8032");
+    writeConfiguration(second, "cluster-b", "rm-b.example:8032");
+    Properties firstProperties = new Properties();
+    firstProperties.setProperty("HADOOP_CONF_DIR", first.toString());
+    Properties secondProperties = new Properties();
+    secondProperties.setProperty("HADOOP_CONF_DIR", second.toString());
+
+    String firstAuthority = YarnInterpreterProviderAuthority.authority(
+        YarnInterpreterProviderAuthority.configuration(firstProperties));
+    String secondAuthority = YarnInterpreterProviderAuthority.authority(
+        YarnInterpreterProviderAuthority.configuration(secondProperties));
+
+    assertNotEquals(firstAuthority, secondAuthority);
+  }
+
+  @Test
+  void providerAuthorityFailsClosedWithoutExplicitClusterIdentity() throws Exception {
+    Path directory = Files.createTempDirectory("yarn-provider-unknown");
+    writeConfiguration(directory, "", "rm.example:8032");
+    Properties properties = new Properties();
+    properties.setProperty("HADOOP_CONF_DIR", directory.toString());
+
+    assertThrows(IOException.class,
+        () -> YarnInterpreterProviderAuthority.configuration(properties));
+  }
+
+  private static void writeConfiguration(Path directory, String clusterId, String rmAddress)
+      throws IOException {
+    Files.writeString(directory.resolve("core-site.xml"),
+        "<configuration></configuration>");
+    Files.writeString(directory.resolve("yarn-site.xml"),
+        "<configuration>"
+            + "<property><name>yarn.resourcemanager.cluster-id</name><value>"
+            + clusterId + "</value></property>"
+            + "<property><name>yarn.resourcemanager.address</name><value>"
+            + rmAddress + "</value></property>"
+            + "</configuration>");
   }
 }

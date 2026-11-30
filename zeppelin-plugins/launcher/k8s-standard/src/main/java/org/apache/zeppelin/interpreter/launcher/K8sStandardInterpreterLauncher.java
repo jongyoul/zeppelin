@@ -38,6 +38,7 @@ import io.fabric8.kubernetes.client.DefaultKubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.api.model.DeleteOptions;
 import io.fabric8.kubernetes.api.model.DeleteOptionsBuilder;
+import io.fabric8.kubernetes.api.model.Namespace;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PreconditionsBuilder;
 
@@ -50,8 +51,13 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
   private final KubernetesClient client;
 
   public K8sStandardInterpreterLauncher(ZeppelinConfiguration zConf, RecoveryStorage recoveryStorage) {
+    this(zConf, recoveryStorage, new DefaultKubernetesClient());
+  }
+
+  K8sStandardInterpreterLauncher(ZeppelinConfiguration zConf, RecoveryStorage recoveryStorage,
+                                 KubernetesClient client) {
     super(zConf, recoveryStorage);
-    client = new DefaultKubernetesClient();
+    this.client = client;
   }
 
 
@@ -172,6 +178,7 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
     String namespace = fields[1];
     String podName = fields[2];
     String expectedUid = fields[3];
+    requireProviderAuthority(identity, providerAuthority(client, namespace));
     DeleteOptions options = new DeleteOptionsBuilder()
         .withPreconditions(new PreconditionsBuilder().withUid(expectedUid).build())
         .build();
@@ -200,6 +207,27 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
       }
     }
     throw new IOException("Kubernetes interpreter pod did not terminate before deadline");
+  }
+
+  static String providerAuthority(KubernetesClient providerClient, String namespace)
+      throws IOException {
+    Namespace observedNamespace;
+    try {
+      observedNamespace = providerClient.namespaces().withName(namespace).get();
+    } catch (RuntimeException e) {
+      throw new IOException("Unable to attest Kubernetes provider authority", e);
+    }
+    if (observedNamespace == null || observedNamespace.getMetadata() == null
+        || StringUtils.isBlank(observedNamespace.getMetadata().getUid())
+        || providerClient.getMasterUrl() == null) {
+      throw new IOException(
+          "Kubernetes provider authority is unavailable; launch remains unadmitted");
+    }
+    return InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.KUBERNETES_POD,
+        providerClient.getMasterUrl().toString(),
+        namespace,
+        observedNamespace.getMetadata().getUid());
   }
 
 }

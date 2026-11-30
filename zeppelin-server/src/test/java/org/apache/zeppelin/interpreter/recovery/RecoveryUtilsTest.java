@@ -47,6 +47,8 @@ class RecoveryUtilsTest {
     when(process.isProviderRetirementPending()).thenReturn(true);
     when(process.getIncarnationId()).thenReturn("11111111-1111-1111-1111-111111111111");
     when(process.getProviderIdentity()).thenReturn("docker:0123456789abcdef");
+    when(process.getProviderAuthority()).thenReturn(authority(
+        InterpreterProcessLaunchIdentity.DOCKER_CONTAINER, "daemon-a"));
 
     String recoveryData = RecoveryUtils.getRecoveryData(setting);
 
@@ -154,7 +156,7 @@ class RecoveryUtilsTest {
     List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
 
     assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
-        "{\"version\":5,\"records\":[]}", "setting", fixture.manager, fixture.conf,
+        "{\"version\":6,\"records\":[]}", "setting", fixture.manager, fixture.conf,
         (identity, deadline) -> retired.add(identity)));
 
     assertTrue(retired.isEmpty());
@@ -175,8 +177,31 @@ class RecoveryUtilsTest {
     assertTrue(retired.isEmpty());
   }
 
+  @Test
+  void missingOrWrongProviderAuthorityFailsBeforeProviderRetirement() {
+    Fixture fixture = new Fixture();
+    List<InterpreterProcessLaunchIdentity> retired = new ArrayList<>();
+    String missing = "{\"version\":7,\"records\":[{"
+        + "\"interpreterGroupId\":\"group-a\","
+        + "\"incarnationId\":\"11111111-1111-1111-1111-111111111111\","
+        + "\"provider\":\"local-process\","
+        + "\"providerIdentity\":\"local:1234:5678:900\"}]}";
+    String wrong = missing.replace("}]}",
+        ",\"providerAuthority\":\"authority-v1:docker-container:"
+            + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}");
+
+    assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
+        missing, "setting", fixture.manager, fixture.conf,
+        (identity, deadline) -> retired.add(identity)));
+    assertThrows(IllegalStateException.class, () -> RecoveryUtils.restoreFromRecoveryData(
+        wrong, "setting", fixture.manager, fixture.conf,
+        (identity, deadline) -> retired.add(identity)));
+
+    assertTrue(retired.isEmpty());
+  }
+
   private static String document(String... records) {
-    return "{\"version\":6,\"records\":[" + String.join(",", records) + "]}";
+    return "{\"version\":7,\"records\":[" + String.join(",", records) + "]}";
   }
 
   private static String record(String groupId,
@@ -186,7 +211,15 @@ class RecoveryUtilsTest {
         + "\",\"incarnationId\":\"" + incarnationId
         + "\",\"provider\":\""
         + InterpreterProcessLaunchIdentity.providerForLocator(providerIdentity)
-        + "\",\"providerIdentity\":\"" + providerIdentity + "\"}";
+        + "\",\"providerIdentity\":\"" + providerIdentity
+        + "\",\"providerAuthority\":\""
+        + authority(InterpreterProcessLaunchIdentity.providerForLocator(providerIdentity),
+            providerIdentity)
+        + "\"}";
+  }
+
+  private static String authority(String provider, String discriminator) {
+    return InterpreterProcessLaunchIdentity.providerAuthority(provider, discriminator);
   }
 
   private static final class Fixture {

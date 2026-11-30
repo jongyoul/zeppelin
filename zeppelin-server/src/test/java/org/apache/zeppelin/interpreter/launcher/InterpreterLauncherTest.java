@@ -18,7 +18,9 @@
 package org.apache.zeppelin.interpreter.launcher;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.junit.jupiter.api.Test;
 
 public class InterpreterLauncherTest {
@@ -27,5 +29,32 @@ public class InterpreterLauncherTest {
   public void testEscapeSpecialCharacters() {
     String cmd = "{}.";
     assertEquals("\\{\\}\\.", InterpreterLauncher.escapeSpecialCharacter(cmd));
+  }
+
+  @Test
+  void wrongProviderAuthorityFailsBeforeRetirementAdapterDispatch() {
+    ProbeLauncher launcher = new ProbeLauncher();
+    String persisted = InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.LOCAL_PROCESS, "host-a");
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.LOCAL_PROCESS,
+        "group",
+        "11111111-1111-1111-1111-111111111111",
+        "local:1234:5678:900",
+        persisted);
+
+    assertThrows(IOException.class, () -> launcher.retireRecoveredProcess(
+        identity, System.nanoTime() + 1_000_000));
+  }
+
+  private static final class ProbeLauncher extends InterpreterLauncher {
+    private ProbeLauncher() {
+      super(ZeppelinConfiguration.load(), null);
+    }
+
+    @Override
+    public InterpreterClient launchDirectly(InterpreterLaunchContext context) {
+      throw new UnsupportedOperationException();
+    }
   }
 }

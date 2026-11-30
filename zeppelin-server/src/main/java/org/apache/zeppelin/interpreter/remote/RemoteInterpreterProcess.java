@@ -56,6 +56,7 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   private volatile long commandDeadlineNanos;
   private String incarnationId = UUID.randomUUID().toString();
   private String restoredProviderIdentity;
+  private String providerAuthority;
   private String observedCommandHost;
   private int observedCommandPort = -1;
   private Runnable terminationListener = () -> { };
@@ -160,6 +161,24 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     this.restoredProviderIdentity = providerIdentity;
   }
 
+  public synchronized String getProviderAuthority() {
+    return providerAuthority;
+  }
+
+  /** Installs the immutable non-secret authority of the configured provider before admission. */
+  public synchronized void setProviderAuthority(String providerAuthority) {
+    String provider = InterpreterProcessLaunchIdentity.providerForLocator(getProviderIdentity());
+    if (provider == null
+        || !InterpreterProcessLaunchIdentity.isValidProviderAuthority(
+            provider, providerAuthority)) {
+      throw new IllegalArgumentException("Interpreter provider authority is invalid");
+    }
+    if (this.providerAuthority != null && !this.providerAuthority.equals(providerAuthority)) {
+      throw new IllegalStateException("Interpreter provider authority cannot change in place");
+    }
+    this.providerAuthority = providerAuthority;
+  }
+
   /** Installs the durable admission step that providers must complete before releasing secrets. */
   public void setProviderIdentityAdmission(ProviderIdentityAdmission admission) {
     if (admission == null) {
@@ -174,6 +193,10 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     String provider = InterpreterProcessLaunchIdentity.providerForLocator(identity);
     if (!InterpreterProcessLaunchIdentity.isValidLocator(provider, identity)) {
       throw new IOException("Interpreter provider identity is unavailable for durable admission");
+    }
+    if (!InterpreterProcessLaunchIdentity.isValidProviderAuthority(
+        provider, getProviderAuthority())) {
+      throw new IOException("Interpreter provider authority is unavailable for durable admission");
     }
     ProviderIdentityAdmission admission = providerIdentityAdmission;
     if (admission == null) {

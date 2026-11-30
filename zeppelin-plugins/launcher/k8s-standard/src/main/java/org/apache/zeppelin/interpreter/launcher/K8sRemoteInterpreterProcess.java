@@ -110,6 +110,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
   private volatile boolean bootstrapSecretBound;
   private volatile String bootstrapPodUid;
   private volatile String bootstrapProviderIdentity;
+  private volatile String observedProviderAuthority;
   private volatile long bootstrapBindingDeadlineNanos;
 
   public K8sRemoteInterpreterProcess(
@@ -198,6 +199,8 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     bootstrapSecretBound = false;
     bootstrapPodUid = null;
     bootstrapProviderIdentity = null;
+    observedProviderAuthority = K8sStandardInterpreterLauncher.providerAuthority(
+        client, interpreterNamespace);
     long nowNanos = System.nanoTime();
     long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1, getConnectTimeout()));
     bootstrapBindingDeadlineNanos = nowNanos + timeoutNanos;
@@ -216,6 +219,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     } catch (IOException | RuntimeException e) {
       try {
         retireStartupPod(bootstrapBindingDeadlineNanos);
+        markProviderIdentityTerminal();
       } catch (IOException | RuntimeException cleanupFailure) {
         e.addSuppressed(cleanupFailure);
       }
@@ -523,6 +527,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     secret.getMetadata().setOwnerReferences(java.util.Collections.singletonList(owner));
     bootstrapPodUid = podUid;
     bootstrapProviderIdentity = providerIdentity;
+    setProviderAuthority(observedProviderAuthority);
     admitProviderIdentity();
     try {
       Secret created = client.secrets().inNamespace(interpreterNamespace)
