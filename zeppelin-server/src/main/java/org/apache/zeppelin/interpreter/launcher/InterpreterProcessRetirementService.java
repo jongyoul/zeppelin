@@ -76,8 +76,8 @@ public final class InterpreterProcessRetirementService {
    * sent. The returned reservation keeps those native process handles even if the root exits and
    * the descendants are subsequently re-parented by the operating system.
    */
-  public PreparedRetirement prepare(InterpreterProcessLaunchIdentity identity,
-                                    long absoluteDeadlineNanos) throws IOException {
+  public PreparedRetirement prepare(
+      InterpreterProcessLaunchIdentity identity, long absoluteDeadlineNanos) throws IOException {
     requireRemainingBudget(absoluteDeadlineNanos);
     LocalProcessLocator locator = validateLocalIdentity(identity);
     Optional<ProcessReference> candidate = processAccess.find(locator.processId);
@@ -163,7 +163,7 @@ public final class InterpreterProcessRetirementService {
           }
           captureDescendants(absoluteDeadlineNanos);
         }
-        if (!live) {
+        if (!live || !hasLiveDescendants()) {
           return true;
         }
         long remaining = phaseDeadlineNanos - System.nanoTime();
@@ -193,7 +193,7 @@ public final class InterpreterProcessRetirementService {
             tracked.getValue().destroyForcibly();
           }
         }
-        if (!live) {
+        if (!live || !hasLiveTree()) {
           return true;
         }
         long remaining = absoluteDeadlineNanos - System.nanoTime();
@@ -203,6 +203,25 @@ public final class InterpreterProcessRetirementService {
         LockSupport.parkNanos(Math.min(POLL_NANOS, remaining));
         if (Thread.currentThread().isInterrupted()) {
           throw new IOException("Interrupted while retiring interpreter process tree");
+        }
+      }
+      return false;
+    }
+
+    private boolean hasLiveDescendants() throws IOException {
+      for (Map.Entry<ProcessIdentity, ProcessReference> tracked : processes.entrySet()) {
+        if (!tracked.getKey().equals(rootIdentity)
+            && isExactAlive(tracked.getKey(), tracked.getValue())) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private boolean hasLiveTree() throws IOException {
+      for (Map.Entry<ProcessIdentity, ProcessReference> tracked : processes.entrySet()) {
+        if (isExactAlive(tracked.getKey(), tracked.getValue())) {
+          return true;
         }
       }
       return false;
