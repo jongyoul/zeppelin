@@ -66,7 +66,7 @@ class InterpreterProcessRetirementServiceTest {
 
     service.retire(identity(process.startInstant().orElseThrow()), deadline());
 
-    assertTrue(process.destroyed);
+    assertFalse(process.destroyed);
     assertTrue(process.destroyedForcibly);
     assertFalse(process.alive);
   }
@@ -76,7 +76,7 @@ class InterpreterProcessRetirementServiceTest {
     FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
     FakeProcess child = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
     root.descendants.add(child);
-    root.exitOnGraceful = true;
+    root.exitOnForce = true;
     child.exitOnForce = true;
     InterpreterProcessRetirementService service =
         new InterpreterProcessRetirementService(pid -> Optional.of(root));
@@ -91,9 +91,12 @@ class InterpreterProcessRetirementServiceTest {
   @Test
   void descendantAppearingDuringGracefulShutdownIsCapturedAndRetired() throws Exception {
     FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
+    FakeProcess child = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
     FakeProcess delayedChild = new FakeProcess(125, Instant.ofEpochSecond(10, 22));
+    root.descendants.add(child);
+    child.descendantAppearingAfterDestroy = delayedChild;
+    child.exitOnForce = true;
     delayedChild.exitOnForce = true;
-    root.descendantAppearingAfterDestroy = delayedChild;
     root.exitOnForce = true;
     InterpreterProcessRetirementService service =
         new InterpreterProcessRetirementService(pid -> Optional.of(root));
@@ -109,7 +112,6 @@ class InterpreterProcessRetirementServiceTest {
     FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
     FakeProcess child = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
     root.descendants.add(child);
-    root.exitOnGraceful = true;
     InterpreterProcessRetirementService service =
         new InterpreterProcessRetirementService(pid -> Optional.of(root));
 
@@ -118,6 +120,7 @@ class InterpreterProcessRetirementServiceTest {
         System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)));
 
     assertTrue(child.alive);
+    assertFalse(root.destroyedForcibly);
   }
 
   @Test
@@ -125,7 +128,7 @@ class InterpreterProcessRetirementServiceTest {
     FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
     FakeProcess child = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
     root.descendants.add(child);
-    root.exitOnGraceful = true;
+    root.exitOnForce = true;
     InterpreterProcessRetirementService service =
         new InterpreterProcessRetirementService(pid -> Optional.of(root));
     InterpreterProcessRetirementService.PreparedRetirement retirement = service.prepare(

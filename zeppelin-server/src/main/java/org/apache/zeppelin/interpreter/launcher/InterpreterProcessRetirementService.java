@@ -97,13 +97,16 @@ public final class InterpreterProcessRetirementService {
   /** One exact local process tree pinned before shutdown and retired within one deadline. */
   public static final class PreparedRetirement {
     private final ProcessReference root;
+    private final ProcessIdentity rootIdentity;
     private final Map<ProcessIdentity, ProcessReference> processes = new LinkedHashMap<>();
 
     private PreparedRetirement(ProcessReference root) throws IOException {
       this.root = root;
-      if (root != null) {
-        remember(root);
+      ProcessIdentity observedRoot = root == null ? null : remember(root);
+      if (root != null && observedRoot == null) {
+        throw new IOException("Interpreter root exited before its process tree was pinned");
       }
+      this.rootIdentity = observedRoot;
     }
 
     /** Whether the exact root was still live and could be pinned before shutdown. */
@@ -124,53 +127,76 @@ public final class InterpreterProcessRetirementService {
       // interpreter JVM (and may briefly pass through spark-submit). The exact birth identity is
       // the authority; command-line reconstruction would create an unretirable crash window.
       captureDescendants(absoluteDeadlineNanos);
-      signal(false, absoluteDeadlineNanos);
       long gracefulDeadline = Math.min(
           absoluteDeadlineNanos, saturatingAdd(System.nanoTime(), MAX_GRACEFUL_NANOS));
-      if (waitForTreeExit(gracefulDeadline)) {
-        return;
+      if (!retireDescendants(false, gracefulDeadline, absoluteDeadlineNanos)) {
+        if (!retireDescendants(true, absoluteDeadlineNanos, absoluteDeadlineNanos)) {
+          throw new IOException("Interpreter descendants did not stop before deadline");
+        }
       }
-      if (System.nanoTime() >= absoluteDeadlineNanos) {
-        throw new IOException("Interpreter retirement deadline reached");
-      }
-      captureDescendants(absoluteDeadlineNanos);
-      signal(true, absoluteDeadlineNanos);
-      if (!waitForTreeExit(absoluteDeadlineNanos)) {
+      // Keep the root alive as the durable process-tree anchor until every known descendant is
+      // terminal. Force the root last so a resistant child can never outlive the only locator in
+      // the recovery ledger.
+      if (!forceTreeUntilExit(absoluteDeadlineNanos)) {
         throw new IOException("Interpreter process tree did not stop before deadline");
       }
     }
 
-    private void signal(boolean force, long absoluteDeadlineNanos) throws IOException {
-      captureDescendants(absoluteDeadlineNanos);
-      List<Map.Entry<ProcessIdentity, ProcessReference>> snapshot =
-          new ArrayList<>(processes.entrySet());
-      // Children first prevents a cooperative root from exiting and re-parenting live descendants
-      // before they have been pinned and signalled.
-      for (int index = snapshot.size() - 1; index >= 0; index--) {
-        Map.Entry<ProcessIdentity, ProcessReference> tracked = snapshot.get(index);
-        ProcessReference process = tracked.getValue();
-        if (isExactAlive(tracked.getKey(), process)) {
+    private boolean retireDescendants(
+        boolean force, long phaseDeadlineNanos, long absoluteDeadlineNanos) throws IOException {
+      while (System.nanoTime() < phaseDeadlineNanos) {
+        captureDescendants(absoluteDeadlineNanos);
+        boolean live = false;
+        List<Map.Entry<ProcessIdentity, ProcessReference>> snapshot =
+            new ArrayList<>(processes.entrySet());
+        for (int index = snapshot.size() - 1; index >= 0; index--) {
+          Map.Entry<ProcessIdentity, ProcessReference> tracked = snapshot.get(index);
+          if (tracked.getKey().equals(rootIdentity)
+              || !isExactAlive(tracked.getKey(), tracked.getValue())) {
+            continue;
+          }
+          live = true;
           if (force) {
-            process.destroyForcibly();
+            tracked.getValue().destroyForcibly();
           } else {
-            process.destroy();
+            tracked.getValue().destroy();
           }
           captureDescendants(absoluteDeadlineNanos);
-        }
-      }
-    }
-
-    private boolean waitForTreeExit(long deadlineNanos) throws IOException {
-      while (true) {
-        captureDescendants(deadlineNanos);
-        boolean live = false;
-        for (Map.Entry<ProcessIdentity, ProcessReference> tracked : processes.entrySet()) {
-          live |= isExactAlive(tracked.getKey(), tracked.getValue());
         }
         if (!live) {
           return true;
         }
-        long remaining = deadlineNanos - System.nanoTime();
+        long remaining = phaseDeadlineNanos - System.nanoTime();
+        if (remaining <= 0) {
+          return false;
+        }
+        LockSupport.parkNanos(Math.min(POLL_NANOS, remaining));
+        if (Thread.currentThread().isInterrupted()) {
+          throw new IOException("Interrupted while retiring interpreter descendants");
+        }
+      }
+      return false;
+    }
+
+    private boolean forceTreeUntilExit(long absoluteDeadlineNanos) throws IOException {
+      while (System.nanoTime() < absoluteDeadlineNanos) {
+        captureDescendants(absoluteDeadlineNanos);
+        List<Map.Entry<ProcessIdentity, ProcessReference>> snapshot =
+            new ArrayList<>(processes.entrySet());
+        boolean live = false;
+        // LinkedHashMap contains the root first. Reverse iteration forces descendants first and
+        // the root last; any newly observed child is forced on the next bounded iteration.
+        for (int index = snapshot.size() - 1; index >= 0; index--) {
+          Map.Entry<ProcessIdentity, ProcessReference> tracked = snapshot.get(index);
+          if (isExactAlive(tracked.getKey(), tracked.getValue())) {
+            live = true;
+            tracked.getValue().destroyForcibly();
+          }
+        }
+        if (!live) {
+          return true;
+        }
+        long remaining = absoluteDeadlineNanos - System.nanoTime();
         if (remaining <= 0) {
           return false;
         }
@@ -179,6 +205,7 @@ public final class InterpreterProcessRetirementService {
           throw new IOException("Interrupted while retiring interpreter process tree");
         }
       }
+      return false;
     }
 
     private void captureDescendants(long absoluteDeadlineNanos) throws IOException {
@@ -201,18 +228,20 @@ public final class InterpreterProcessRetirementService {
       } while (processes.size() > previousSize);
     }
 
-    private void remember(ProcessReference process) throws IOException {
+    private ProcessIdentity remember(ProcessReference process) throws IOException {
       Optional<Instant> start = process.startInstant();
       if (process.processId() < 1) {
         throw new IOException("Interpreter descendant birth identity is unavailable");
       }
       if (start.isEmpty() && !process.isAlive()) {
-        return;
+        return null;
       }
       if (start.isEmpty()) {
         throw new IOException("Interpreter descendant birth identity is unavailable");
       }
-      processes.putIfAbsent(new ProcessIdentity(process.processId(), start.get()), process);
+      ProcessIdentity identity = new ProcessIdentity(process.processId(), start.get());
+      processes.putIfAbsent(identity, process);
+      return identity;
     }
 
     private boolean isExactAlive(ProcessIdentity identity, ProcessReference process)
