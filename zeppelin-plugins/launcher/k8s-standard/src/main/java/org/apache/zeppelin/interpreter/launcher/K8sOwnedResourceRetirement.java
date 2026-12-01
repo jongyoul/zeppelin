@@ -235,7 +235,7 @@ final class K8sOwnedResourceRetirement {
     }
     new ResourceIdentity(resource.getApiVersion(), context.getPlural(), resource.getKind(),
         context.isNamespaceScoped(), resource.getMetadata().getName(),
-        "pending-provider-uid", "pending-provider-resource-version");
+        "pending-provider-uid", FIXED_RESOURCE_VERSION_COMMITMENT);
   }
 
   static void retire(KubernetesClient client,

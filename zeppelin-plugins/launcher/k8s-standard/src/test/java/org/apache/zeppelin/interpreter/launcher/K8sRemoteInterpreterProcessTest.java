@@ -245,8 +245,9 @@ class K8sRemoteInterpreterProcessTest {
         10000, 10, false, true);
     intp.setProviderIdentityAdmission(admitted -> { });
 
-    assertThrows(IOException.class, () -> intp.start("TestUser"));
+    IOException failure = assertThrows(IOException.class, () -> intp.start("TestUser"));
 
+    assertTrue(failure.getMessage().contains("identity bundle is too large"));
     assertNull(client.pods().inNamespace("default").withName(intp.getPodName()).get());
     assertTrue(client.services().inNamespace("default").list().getItems().isEmpty());
   }
