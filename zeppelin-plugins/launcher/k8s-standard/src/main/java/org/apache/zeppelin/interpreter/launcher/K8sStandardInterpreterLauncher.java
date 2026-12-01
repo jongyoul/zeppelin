@@ -174,13 +174,16 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
         client, deadlineNanos, "Kubernetes provider authority attestation",
         () -> providerAuthority(client, namespace)));
     if (identity.getLocator().startsWith("k8s-name:")
+        || identity.getLocator().startsWith("k8s-first-pending:")
+        || identity.getLocator().startsWith("k8s-partial-pending:")
+        || identity.getLocator().startsWith("k8s-resource-pending:")
         || identity.getLocator().startsWith("k8s-secret-pending:")) {
       // The API did not return exact resource UIDs before the server lost the operation result.
       // Names and caller-supplied labels cannot authorize deletion after restart.
       throw new IOException(
           "Kubernetes manifest outcome is unknown without provider-returned resource UIDs");
     }
-    if (!K8sOwnedResourceRetirement.isExactBundleLocator(identity.getLocator())) {
+    if (!K8sOwnedResourceRetirement.isExactRetirementLocator(identity.getLocator())) {
       throw new IOException(
           "Kubernetes recovery requires an exact provider-returned resource bundle");
     }

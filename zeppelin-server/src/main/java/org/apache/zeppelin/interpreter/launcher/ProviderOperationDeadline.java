@@ -29,7 +29,7 @@ import java.util.concurrent.TimeoutException;
 
 /** Enforces one caller-owned absolute deadline at a blocking provider API boundary. */
 public final class ProviderOperationDeadline {
-  private static final int MAX_PENDING_PROVIDER_OPERATIONS = 32;
+  static final int MAX_PENDING_PROVIDER_OPERATIONS = 32;
   private static final ThreadFactory PROVIDER_THREADS = runnable -> {
     Thread thread = new Thread(runnable, "zeppelin-provider-operation");
     thread.setDaemon(true);
@@ -74,6 +74,13 @@ public final class ProviderOperationDeadline {
     }
   }
 
+  /** The bounded provider executor rejected an operation before it could start. */
+  public static final class CapacityExhaustedException extends IOException {
+    private CapacityExhaustedException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+
   @FunctionalInterface
   public interface Operation<T> {
     T call() throws Exception;
@@ -101,7 +108,8 @@ public final class ProviderOperationDeadline {
     try {
       future = PROVIDER_OPERATIONS.submit(operation::call);
     } catch (RejectedExecutionException e) {
-      throw new IOException("Provider operation capacity is exhausted", e);
+      throw new CapacityExhaustedException(
+          "Provider operation capacity is exhausted before submission", e);
     }
     try {
       long remainingNanos = absoluteDeadlineNanos - System.nanoTime();

@@ -192,6 +192,10 @@ public final class InterpreterProcessLaunchIdentity {
       return DOCKER_CONTAINER;
     }
     if (locator.startsWith("k8s:") || locator.startsWith("k8s-name:")
+        || locator.startsWith("k8s-first-pending:")
+        || locator.startsWith("k8s-partial:")
+        || locator.startsWith("k8s-partial-pending:")
+        || locator.startsWith("k8s-resource-pending:")
         || locator.startsWith("k8s-secret-pending:")) {
       return KUBERNETES_POD;
     }
@@ -216,6 +220,14 @@ public final class InterpreterProcessLaunchIdentity {
           + "(?::[A-Za-z0-9_-]{1,1600})?")
           || locator.matches("k8s-name:[a-z0-9.-]{1,253}:[a-z0-9.-]{1,253}:"
               + "[0-9a-fA-F-]{36}:[a-z0-9.-]{1,253}")
+          || locator.matches("k8s-first-pending:[a-z0-9.-]{1,253}:"
+              + "[a-z0-9.-]{1,253}:[0-9a-fA-F-]{36}:[a-z0-9.-]{1,253}:"
+              + "[A-Za-z0-9_-]{1,1024}")
+          || locator.matches("k8s-partial(?:-pending)?:[a-z0-9.-]{1,253}:"
+              + "[a-z0-9.-]{1,253}:[A-Za-z0-9_-]{1,1600}")
+          || locator.matches("k8s-resource-pending:[a-z0-9.-]{1,253}:"
+              + "[a-z0-9.-]{1,253}:[A-Za-z0-9_.-]{1,256}:[a-z0-9.-]{1,253}:"
+              + "[A-Za-z0-9_-]{1,1600}")
           || locator.matches("k8s-secret-pending:[a-z0-9.-]{1,253}:"
               + "[a-z0-9.-]{1,253}:[A-Za-z0-9_.-]{1,256}:[a-z0-9.-]{1,253}:"
               + "[A-Za-z0-9_-]{1,1600}");

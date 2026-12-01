@@ -420,8 +420,9 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   @Override
   public void processStopped(String errorMessage) {
-    // The launcher reports only the root exit. Keep durable retirement pending because a child
-    // may still be alive; stop() clears it only after exact root-and-descendant terminal proof.
+    // The launcher reports only the root exit. Keep durable retirement pending until stop() has
+    // exhausted the recorded process-group contract. A child that creates a new session is outside
+    // that portable contract; THREAT_MODEL.md records the remaining release-policy boundary.
     super.processStopped(errorMessage);
   }
 
@@ -452,11 +453,11 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
       interpreterProcessLauncher = null;
       launchState = LaunchState.TERMINAL;
       terminal = true;
-      LOGGER.info("Remote exec process tree of interpreter group: {} is terminated",
+      LOGGER.info("Recorded process group for interpreter group {} is terminated",
           getInterpreterGroupId());
     } catch (IOException e) {
       throw new UncheckedIOException(
-          "Interpreter process tree retirement remains pending", e);
+          "Interpreter process-group retirement remains pending", e);
     } finally {
       if (terminal) {
         markProviderIdentityTerminal();

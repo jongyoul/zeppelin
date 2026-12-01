@@ -91,7 +91,8 @@ public final class InterpreterProcessRetirementService {
   /**
    * Pins the exact group leader when present and every currently observable group member before
    * any shutdown signal is sent. The returned reservation keeps those native process handles even
-   * if the leader exits and the descendants are subsequently re-parented by the operating system.
+   * if the leader exits and group members are subsequently re-parented by the operating system.
+   * This does not contain a descendant that creates a different process group/session.
    */
   public PreparedRetirement prepare(
       InterpreterProcessLaunchIdentity identity, long absoluteDeadlineNanos) throws IOException {
@@ -164,7 +165,7 @@ public final class InterpreterProcessRetirementService {
 
     /**
      * Sends graceful and forceful termination inside the caller's single absolute deadline, then
-     * returns only after the root and every captured or newly observed descendant are dead.
+     * returns only after the root and every captured or newly observed group member are dead.
      */
     public void retire(long absoluteDeadlineNanos) throws IOException {
       requireRemainingBudget(absoluteDeadlineNanos);

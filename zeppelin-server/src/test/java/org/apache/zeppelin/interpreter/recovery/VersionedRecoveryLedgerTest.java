@@ -18,9 +18,16 @@ package org.apache.zeppelin.interpreter.recovery;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
@@ -99,15 +106,64 @@ class VersionedRecoveryLedgerTest {
         ledger.latest().get(0).getContent());
   }
 
+  @Test
+  void crossJvmSameGenerationWritersFailClosedEvenWhenTheirContentMatches()
+      throws Exception {
+    HostileStore store = new HostileStore();
+    store.synchronizeFirstTwoLists = true;
+    VersionedRecoveryLedger first = new VersionedRecoveryLedger(
+        store, "11111111-1111-1111-1111-111111111111");
+    VersionedRecoveryLedger second = new VersionedRecoveryLedger(
+        store, "22222222-2222-2222-2222-222222222222");
+    ExecutorService writers = Executors.newFixedThreadPool(2);
+    try {
+      Future<Long> firstCommit = writers.submit(() -> first.commit("spark", "same-provider"));
+      Future<Long> secondCommit = writers.submit(() -> second.commit("spark", "same-provider"));
+      assertTrue(store.firstTwoLists.await(1, TimeUnit.SECONDS));
+      store.releaseFirstTwoLists.countDown();
+
+      int failures = 0;
+      for (Future<Long> commit : List.of(firstCommit, secondCommit)) {
+        try {
+          commit.get(5, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.ExecutionException e) {
+          assertTrue(e.getCause() instanceof IOException);
+          failures++;
+        }
+      }
+
+      assertTrue(failures >= 1);
+      assertThrows(IOException.class, first::latest);
+    } finally {
+      store.releaseFirstTwoLists.countDown();
+      writers.shutdownNow();
+    }
+  }
+
   private static final class HostileStore implements VersionedRecoveryLedger.Store {
-    private final Map<String, String> objects = new HashMap<>();
-    private final List<String> operations = new ArrayList<>();
+    private final Map<String, String> objects = new ConcurrentHashMap<>();
+    private final List<String> operations = Collections.synchronizedList(new ArrayList<>());
     private boolean failCommitMarker;
     private boolean renameResult;
     private int renameCalls;
+    private boolean synchronizeFirstTwoLists;
+    private final AtomicInteger listCalls = new AtomicInteger();
+    private final CountDownLatch firstTwoLists = new CountDownLatch(2);
+    private final CountDownLatch releaseFirstTwoLists = new CountDownLatch(1);
 
     @Override
-    public List<String> list() {
+    public List<String> list() throws IOException {
+      if (synchronizeFirstTwoLists && listCalls.getAndIncrement() < 2) {
+        firstTwoLists.countDown();
+        try {
+          if (!releaseFirstTwoLists.await(5, TimeUnit.SECONDS)) {
+            throw new IOException("timed out synchronizing concurrent writers");
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IOException("interrupted synchronizing concurrent writers", e);
+        }
+      }
       return new ArrayList<>(objects.keySet());
     }
 

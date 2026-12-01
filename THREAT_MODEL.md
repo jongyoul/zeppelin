@@ -177,6 +177,14 @@ for macOS, Windows, non-systemd Linux, or ordinary containers. Until a portable 
 explicit compatibility decision exists, this candidate must not claim complete local provider
 terminal proof or release readiness. Existing-process attachment likewise requires a
 provider-issued incarnation and retirement locator rather than reconstruction as a local child.
+Until that supervisor contract exists, attachment may not convert endpoint loss or a shutdown RPC
+into terminal proof, and its durable record continues to block replacement.
+
+The restart ledger is a single-server-writer contract. Coordinated `Recreate` deployment prevents
+ordinary overlap; if separate JVMs nevertheless race to publish the same immutable generation, the
+ledger preserves the conflicting provider records and fails closed. Kubernetes multi-resource
+launches similarly persist each provider-returned UID before the next create request. A pending
+create name remains a blocker, never deletion authority, even when earlier receipts are exact.
 
 **Insecure-default ruling (recorded).** The PMC has ruled that every insecure
 §5a default above is a *dev-convenience / by-design* choice, not the supported

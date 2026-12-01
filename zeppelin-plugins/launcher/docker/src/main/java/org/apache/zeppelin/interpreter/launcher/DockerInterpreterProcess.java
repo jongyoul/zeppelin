@@ -277,6 +277,14 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
         });
         return null;
       });
+    } catch (ProviderOperationDeadline.CapacityExhaustedException e) {
+      // Image-pull submission was rejected before it began, and container creation has not been
+      // submitted. The provisional name blocker can therefore be retired without provider I/O.
+      markProviderIdentityTerminal();
+      callbackToken = null;
+      commandToken = null;
+      notifyTermination();
+      throw e;
     } catch (IOException e) {
       throw e;
     }
@@ -317,6 +325,17 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
                 false);
             return null;
           });
+    } catch (ProviderOperationDeadline.CapacityExhaustedException e) {
+      // The executor rejected createContainer before the provider call began. Restore the
+      // pre-submission state so cleanup can prove that no container needs reconciliation.
+      if (StringUtils.isBlank(containerId)) {
+        containerCreationSubmitted = false;
+      }
+      cleanupContainerQuietly(launchDeadlineNanos);
+      callbackToken = null;
+      commandToken = null;
+      notifyTermination();
+      throw e;
     } catch (ProviderOperationDeadline.PendingOperationException e) {
       if (StringUtils.isBlank(containerId)) {
         pendingContainerCreation = e;

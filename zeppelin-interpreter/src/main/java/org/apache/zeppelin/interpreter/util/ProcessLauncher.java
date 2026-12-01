@@ -212,8 +212,9 @@ public abstract class ProcessLauncher implements ExecuteResultHandler {
   /**
    * Waits for the gated runner to publish the child process group that exists before admission.
    * The supervisor launched by Commons Exec is deliberately not the durable authority: its child
-   * is a process-group leader, so re-parented and double-forked descendants remain discoverable
-   * after either the supervisor or the group leader exits.
+   * is a process-group leader, so re-parented descendants that remain in that group stay
+   * discoverable after either the supervisor or the group leader exits. This does not contain a
+   * descendant that creates a different process group/session.
    */
   public String waitForLaunchedProcessGroupIdentity(long deadlineNanos) throws IOException {
     String groupFileName = envs.get(PROCESS_GROUP_FILE_ENV);

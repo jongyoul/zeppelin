@@ -19,6 +19,7 @@ package org.apache.zeppelin.interpreter.launcher;
 import com.google.common.collect.ImmutableMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -46,6 +47,22 @@ class K8sSpecTemplateTest {
     assertTrue(manifest.contains("resources: [\"pods\", \"services\", \"configmaps\", "
         + "\"serviceaccounts\"]"));
     assertTrue(manifest.contains("resources: [\"ingresses\"]"));
+  }
+
+  @Test
+  void stockInterpreterTemplateUsesButNeverOwnsTheConfiguredServiceAccount()
+      throws IOException {
+    Path root = Path.of("").toAbsolutePath();
+    while (root != null && !Files.exists(root.resolve("k8s/interpreter/100-interpreter-spec.yaml"))) {
+      root = root.getParent();
+    }
+    assertTrue(root != null, "Unable to locate the repository root");
+    String manifest = Files.readString(root.resolve("k8s/interpreter/100-interpreter-spec.yaml"));
+
+    assertFalse(manifest.contains("kind: ServiceAccount\napiVersion: v1"));
+    assertTrue(manifest.contains(
+        "serviceAccountName: {{zeppelin.k8s.interpreter.serviceAccount}}"));
+    assertTrue(manifest.contains("name: {{zeppelin.k8s.interpreter.serviceAccount}}"));
   }
 
   @Test

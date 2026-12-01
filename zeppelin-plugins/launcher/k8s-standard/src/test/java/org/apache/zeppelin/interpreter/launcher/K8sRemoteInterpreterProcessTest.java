@@ -32,6 +32,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URL;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -52,6 +53,8 @@ import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodBuilder;
 import io.fabric8.kubernetes.api.model.PodStatus;
 import io.fabric8.kubernetes.api.model.Service;
+import io.fabric8.kubernetes.api.model.ServiceAccount;
+import io.fabric8.kubernetes.api.model.ServiceAccountBuilder;
 import io.fabric8.kubernetes.api.model.ServiceBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
@@ -89,6 +92,22 @@ class K8sRemoteInterpreterProcessTest {
 
     assertNull(client.pods().inNamespace("default").withName("exact-pod").get());
     assertNull(client.services().inNamespace("default").withName("exact-service").get());
+  }
+
+  @Test
+  void exactPartialReceiptsCanBeRetiredBeforeThePodWasCreated() throws Exception {
+    ensureProviderNamespace();
+    Service service = client.services().inNamespace("default").resource(new ServiceBuilder()
+        .withNewMetadata().withName("partial-service").withNamespace("default").endMetadata()
+        .withNewSpec().endSpec()
+        .build()).create();
+    String locator = K8sOwnedResourceRetirement.partialLocator(
+        "default", "workload-identity", List.of(service));
+
+    K8sOwnedResourceRetirement.retire(
+        client, locator, System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+
+    assertNull(client.services().inNamespace("default").withName("partial-service").get());
   }
 
   @Test
@@ -626,6 +645,81 @@ class K8sRemoteInterpreterProcessTest {
             || InterpreterRpcSasl.COMMAND_TOKEN_ENV.equals(env.getName())));
     assertTrue(pod.getSpec().getInitContainers().stream()
         .anyMatch(container -> "zeppelin-bootstrap-init".equals(container.getName())));
+  }
+
+  @Test
+  void sparkHonorsConfiguredWorkloadIdentityWithAnUpgradedCustomTemplate()
+      throws Exception {
+    ensureProviderNamespace();
+    ServiceAccount external = client.serviceAccounts().inNamespace("default")
+        .resource(new ServiceAccountBuilder()
+            .withNewMetadata()
+              .withName("workload-identity")
+              .withNamespace("default")
+              .addToAnnotations("example.test/workload-identity", "configured")
+            .endMetadata()
+            .build())
+        .create();
+    Properties properties = new Properties();
+    properties.setProperty("zeppelin.k8s.interpreter.serviceAccount", "workload-identity");
+    Map<String, String> envs = new HashMap<>();
+    envs.put("SERVICE_DOMAIN", "mydomain");
+    addBootstrapCredentials(envs);
+    URL url = Thread.currentThread().getContextClassLoader()
+        .getResource("k8s-specs/interpreter-spec.yaml");
+    K8sRemoteInterpreterProcess intp = new K8sRemoteInterpreterProcess(
+        client, "default", new File(url.getPath()), "interpreter-container:1.0",
+        "shared_process", "spark", "myspark", properties, envs,
+        "zeppelin.server.service", 12320, false, "spark-container:1.0",
+        10000, 10, false, true);
+    intp.setProviderIdentityAdmission(admitted -> { });
+    ExecutorService service = Executors.newSingleThreadExecutor();
+    service.submit(new PodStatusSimulator(
+        client, intp.getInterpreterNamespace(), intp.getPodName(), intp));
+
+    intp.start("TestUser");
+
+    Pod pod = client.pods().inNamespace("default").withName(intp.getPodName()).get();
+    assertEquals("workload-identity", pod.getSpec().getServiceAccountName());
+    assertEquals("workload-identity", client.rbac().roleBindings().inNamespace("default")
+        .withName(intp.getPodName()).get().getSubjects().get(0).getName());
+    intp.stop();
+    service.shutdown();
+    assertTrue(service.awaitTermination(5, TimeUnit.SECONDS));
+    assertEquals(external.getMetadata().getUid(), client.serviceAccounts().inNamespace("default")
+        .withName("workload-identity").get().getMetadata().getUid());
+  }
+
+  @Test
+  void partialMultiFileCreatePersistsEveryReceiptBeforeTheNextSideEffect() throws Exception {
+    ensureProviderNamespace();
+    Properties properties = new Properties();
+    Map<String, String> envs = new HashMap<>();
+    envs.put("SERVICE_DOMAIN", "mydomain");
+    addBootstrapCredentials(envs);
+    URL url = Thread.currentThread().getContextClassLoader()
+        .getResource("k8s-specs/partial-manifest");
+    K8sRemoteInterpreterProcess intp = new K8sRemoteInterpreterProcess(
+        client, "default", new File(url.getPath()), "interpreter-container:1.0",
+        "shared_process", "spark", "myspark", properties, envs,
+        "zeppelin.server.service", 12320, false, "spark-container:1.0",
+        10000, 10, false, true);
+    Pod foreign = client.pods().inNamespace("default").resource(new PodBuilder()
+        .withNewMetadata().withName(intp.getPodName()).withNamespace("default").endMetadata()
+        .withNewSpec().withServiceAccountName("default").endSpec()
+        .build()).create();
+    List<String> admitted = new ArrayList<>();
+    intp.setProviderIdentityAdmission(
+        process -> admitted.add(process.getProviderIdentity()));
+
+    assertThrows(IOException.class, () -> intp.start("TestUser"));
+
+    assertTrue(admitted.stream().anyMatch(identity -> identity.startsWith("k8s-partial:default:")));
+    assertTrue(admitted.get(admitted.size() - 1).startsWith("k8s-partial-pending:"));
+    assertNotNull(client.services().inNamespace("default").withName(intp.getPodName()).get());
+    assertEquals(foreign.getMetadata().getUid(), client.pods().inNamespace("default")
+        .withName(intp.getPodName()).get().getMetadata().getUid());
+    assertTrue(intp.isProviderRetirementPending());
   }
 
   @Test

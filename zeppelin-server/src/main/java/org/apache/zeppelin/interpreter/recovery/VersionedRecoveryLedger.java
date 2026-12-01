@@ -23,8 +23,10 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -78,9 +80,19 @@ final class VersionedRecoveryLedger {
   }
 
   private final Store store;
+  private final String writerId;
 
   VersionedRecoveryLedger(Store store) {
+    this(store, UUID.randomUUID().toString());
+  }
+
+  VersionedRecoveryLedger(Store store, String writerId) {
+    if (writerId == null
+        || !writerId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
+      throw new IllegalArgumentException("Recovery ledger writer identity is invalid");
+    }
     this.store = store;
+    this.writerId = writerId;
   }
 
   static boolean isCommittedEntryName(String name) {
@@ -107,6 +119,10 @@ final class VersionedRecoveryLedger {
     long generation = 1;
     for (Entry entry : entries) {
       if (settingName.equals(entry.settingName)) {
+        if (!writerId.equals(entry.writerId)) {
+          throw new IOException(
+              "Recovery ledger is already owned by another live server writer");
+        }
         if (entry.generation == Long.MAX_VALUE) {
           throw new IOException("Recovery ledger generation is exhausted");
         }
@@ -119,7 +135,7 @@ final class VersionedRecoveryLedger {
       throw new IOException("Interpreter setting name is too long for recovery storage");
     }
     String prefix = encodedSetting + ".recovery."
-        + String.format("%020d", generation) + "." + UUID.randomUUID();
+        + String.format("%020d", generation) + "." + writerId;
     String dataName = prefix + ".data";
     store.writeExclusive(dataName, content);
     if (!content.equals(store.read(dataName))) {
@@ -130,6 +146,15 @@ final class VersionedRecoveryLedger {
     store.writeExclusive(markerName, marker);
     if (!marker.equals(store.read(markerName))) {
       throw new IOException("Recovery ledger commit verification failed");
+    }
+    for (Entry entry : parseEntries(store.list())) {
+      if (settingName.equals(entry.settingName) && entry.generation == generation
+          && !writerId.equals(entry.writerId)) {
+        // Preserve both data objects. Each may be the only durable locator for a provider
+        // incarnation created by its writer, so silently selecting or deleting either one is
+        // unsafe. Coordinated restart reconciliation must resolve the conflict.
+        throw new IOException("Concurrent recovery ledger writers used the same generation");
+      }
     }
 
     // The new immutable generation is durable before any older object is removed.
@@ -178,7 +203,9 @@ final class VersionedRecoveryLedger {
       throws IOException {
     Map<String, String> data = new HashMap<>();
     List<Entry> markers = new ArrayList<>();
+    Set<String> writerIds = new HashSet<>();
     for (Entry entry : entries) {
+      writerIds.add(entry.writerId);
       if (entry.data) {
         data.put(entry.name, store.read(entry.name));
       } else {
@@ -187,6 +214,9 @@ final class VersionedRecoveryLedger {
     }
     if (data.isEmpty()) {
       throw new IOException("Recovery commit has no durable data object");
+    }
+    if (writerIds.size() != 1) {
+      throw new IOException("Recovery generation contains concurrent server writers");
     }
     String selected = null;
     for (String content : data.values()) {
@@ -234,7 +264,8 @@ final class VersionedRecoveryLedger {
       if (settingName.isEmpty() || generation <= 0) {
         throw new IOException("Recovery ledger filename is invalid");
       }
-      entries.add(new Entry(name, settingName, generation, "data".equals(matcher.group(4))));
+      entries.add(new Entry(name, settingName, generation, matcher.group(3),
+          "data".equals(matcher.group(4))));
     }
     return entries;
   }
@@ -257,12 +288,18 @@ final class VersionedRecoveryLedger {
     private final String name;
     private final String settingName;
     private final long generation;
+    private final String writerId;
     private final boolean data;
 
-    private Entry(String name, String settingName, long generation, boolean data) {
+    private Entry(String name,
+                  String settingName,
+                  long generation,
+                  String writerId,
+                  boolean data) {
       this.name = name;
       this.settingName = settingName;
       this.generation = generation;
+      this.writerId = writerId;
       this.data = data;
     }
   }

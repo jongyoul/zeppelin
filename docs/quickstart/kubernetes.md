@@ -322,6 +322,13 @@ The interpreter pod can also be customized through the interpreter settings. Her
 | `zeppelin.k8s.spark.useIngress` | (optional) | If true, the [Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/) will be created when creating the spark interpreter. So users can access the Spark UI through Ingress. |
 | `zeppelin.k8s.spark.ingress.host` | `{{PORT}}-{{SERVICE_NAME}}.{{SERVICE_DOMAIN}}` | If `zeppelin.k8s.spark.useIngress` is `true`, it configures the `host` value of the Ingress. The default value is a [jinjava](https://github.com/HubSpot/jinjava) template that contains three variables. Users can access the Spark UI through a customized `zeppelin.k8s.spark.ingress.host`. |
 
+`zeppelin.k8s.interpreter.serviceAccount` also applies to Spark interpreters. The stock interpreter
+template references that existing account and binds its per-interpreter Role to it; Zeppelin does
+not create, replace, or delete the account. This preserves workload-identity annotations and custom
+RBAC managed by the operator. A custom template that explicitly creates additional resources makes
+those resources part of the interpreter incarnation, and Zeppelin records and retires only the
+exact provider-returned UIDs from that create operation.
+
 The server creates a short-lived bootstrap Secret for each interpreter launch. Its service account
 therefore needs `create`, `get`, and `delete` on Secrets in every interpreter namespace, but does
 not need `list`, `watch`, or `update`. The stock `zeppelin-server-role` contains exactly those

@@ -136,7 +136,7 @@ class InterpreterProcessRetirementServiceTest {
   }
 
   @Test
-  void reparentedDoubleForkChildIsRetiredFromDurableProcessGroup() throws Exception {
+  void reparentedChildRemainingInDurableProcessGroupIsRetired() throws Exception {
     FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
     FakeProcess reparentedChild = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
     root.exitOnForce = true;
@@ -150,7 +150,7 @@ class InterpreterProcessRetirementServiceTest {
   }
 
   @Test
-  void absentLeaderStillRetiresReparentedDoubleForkChild() throws Exception {
+  void absentLeaderStillRetiresReparentedMemberOfDurableProcessGroup() throws Exception {
     FakeProcess root = new FakeProcess(123, Instant.ofEpochSecond(10, 20));
     FakeProcess reparentedChild = new FakeProcess(124, Instant.ofEpochSecond(10, 21));
     root.alive = false;

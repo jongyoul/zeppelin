@@ -16,8 +16,11 @@
  */
 package org.apache.zeppelin.interpreter.launcher;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Test;
 
@@ -73,5 +76,51 @@ class ProviderOperationDeadlineTest {
 
     assertEquals("ok", ProviderOperationDeadline.call(
         deadline, "provider operation", () -> "ok"));
+  }
+
+  @Test
+  void exhaustedProviderPoolRejectsBeforeTheRejectedOperationCanMutate() throws Exception {
+    CountDownLatch started = new CountDownLatch(
+        ProviderOperationDeadline.MAX_PENDING_PROVIDER_OPERATIONS);
+    CountDownLatch release = new CountDownLatch(1);
+    List<ProviderOperationDeadline.PendingOperationException> pending = new ArrayList<>();
+    try {
+      for (int index = 0;
+           index < ProviderOperationDeadline.MAX_PENDING_PROVIDER_OPERATIONS;
+           index++) {
+        pending.add(assertThrows(ProviderOperationDeadline.PendingOperationException.class, () ->
+            ProviderOperationDeadline.call(
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50),
+                "pool occupant", () -> {
+                  started.countDown();
+                  release.await();
+                  return null;
+                })));
+      }
+      assertTrue(started.await(1, TimeUnit.SECONDS));
+      AtomicBoolean rejectedOperationRan = new AtomicBoolean();
+
+      ProviderOperationDeadline.CapacityExhaustedException exhausted = assertThrows(
+          ProviderOperationDeadline.CapacityExhaustedException.class, () ->
+          ProviderOperationDeadline.call(
+              System.nanoTime() + TimeUnit.SECONDS.toNanos(1),
+              "rejected provider operation", () -> {
+                rejectedOperationRan.set(true);
+                return null;
+              }));
+
+      assertTrue(exhausted.getMessage().contains("before submission"));
+      assertFalse(rejectedOperationRan.get());
+    } finally {
+      release.countDown();
+      long completionDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      for (ProviderOperationDeadline.PendingOperationException operation : pending) {
+        while (!operation.isComplete() && System.nanoTime() < completionDeadline) {
+          Thread.yield();
+        }
+        assertTrue(operation.isComplete());
+        operation.completedResult();
+      }
+    }
   }
 }

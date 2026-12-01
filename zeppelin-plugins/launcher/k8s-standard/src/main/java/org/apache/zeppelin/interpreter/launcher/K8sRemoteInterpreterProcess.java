@@ -25,9 +25,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -117,6 +119,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
   private final List<HasMetadata> admittedResources = new ArrayList<>();
   private volatile boolean manifestApplySubmitted;
   private volatile ProviderOperationDeadline.PendingOperationException pendingManifestApply;
+  private volatile HasMetadata pendingManifestResource;
   private volatile boolean bootstrapSecretCreationSubmitted;
   private volatile ProviderOperationDeadline.PendingOperationException pendingBootstrapSecret;
   private volatile String bootstrapSecretUid;
@@ -192,11 +195,6 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
    * @return the service account
    */
   public String getServiceAccount(){
-    if (isSpark()) {
-      // Spark requires namespace privileges. Bind them to an incarnation-specific account rather
-      // than the namespace's long-lived default or operator-supplied account.
-      return podName;
-    }
     if(properties.containsKey("zeppelin.k8s.interpreter.serviceAccount")){
       return properties.getProperty("zeppelin.k8s.interpreter.serviceAccount");
     }
@@ -215,6 +213,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     admittedResources.clear();
     manifestApplySubmitted = false;
     pendingManifestApply = null;
+    pendingManifestResource = null;
     bootstrapSecretCreationSubmitted = false;
     pendingBootstrapSecret = null;
     bootstrapSecretUid = null;
@@ -239,21 +238,16 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     try {
       // The Pod references a deliberately absent Secret and therefore cannot run its bootstrap
       // init container until the Secret is created for this exact provider-assigned Pod UID.
-      List<HasMetadata> created;
-      try {
-        manifestApplySubmitted = true;
-        created = K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
-            client, bootstrapAdmissionDeadlineNanos, "Kubernetes interpreter manifest apply",
-            () -> apply(specTemplates, false, templateProperties));
-      } catch (ProviderOperationDeadline.PendingOperationException e) {
-        pendingManifestApply = e;
-        throw e;
-      }
+      apply(specTemplates, false, templateProperties);
       if (!bootstrapPodConfigured) {
         throw new IOException(
             "Kubernetes interpreter template did not define the expected interpreter pod");
       }
-      admitCreatedResources(created);
+      if (!K8sOwnedResourceRetirement.isExactBundleLocator(bootstrapProviderIdentity)) {
+        throw new IOException(
+            "Kubernetes interpreter manifest did not return the exact interpreter Pod UID");
+      }
+      String admittedBundleBeforeSecret = bootstrapProviderIdentity;
       markBootstrapSecretCreationPending();
       Secret createdSecret;
       try {
@@ -261,6 +255,12 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
         createdSecret = K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
             client, bootstrapAdmissionDeadlineNanos, "Kubernetes bootstrap secret creation",
             this::createBootstrapSecretForPod);
+      } catch (ProviderOperationDeadline.CapacityExhaustedException e) {
+        // Submission never began, so the exact pre-secret bundle remains authoritative.
+        bootstrapSecretCreationSubmitted = false;
+        bootstrapProviderIdentity = admittedBundleBeforeSecret;
+        admitProviderIdentity();
+        throw e;
       } catch (ProviderOperationDeadline.PendingOperationException e) {
         pendingBootstrapSecret = e;
         throw e;
@@ -405,7 +405,15 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       throw new IOException(
           "Kubernetes bootstrap Secret outcome is unknown without its provider UID");
     }
-    if (!K8sOwnedResourceRetirement.isExactBundleLocator(bootstrapProviderIdentity)) {
+    if (bootstrapProviderIdentity != null
+        && (bootstrapProviderIdentity.startsWith("k8s-resource-pending:")
+            || bootstrapProviderIdentity.startsWith("k8s-first-pending:")
+            || bootstrapProviderIdentity.startsWith("k8s-partial-pending:")
+            || bootstrapProviderIdentity.startsWith("k8s-name:"))) {
+      throw new IOException(
+          "Kubernetes manifest outcome is unknown without a provider-returned resource UID");
+    }
+    if (!K8sOwnedResourceRetirement.isExactRetirementLocator(bootstrapProviderIdentity)) {
       throw new IOException(
           "Kubernetes manifest outcome is unknown without provider-returned resource UIDs");
     }
@@ -424,40 +432,107 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     if (!pending.isComplete()) {
       throw new IOException("Kubernetes interpreter manifest apply remains pending");
     }
+    HasMetadata requested = pendingManifestResource;
     Object result = pending.completedResult();
-    if (!(result instanceof List)) {
-      throw new IOException("Kubernetes manifest apply completed without exact resource results");
+    if (requested == null || !(result instanceof HasMetadata)) {
+      throw new IOException("Kubernetes manifest create completed without an exact resource result");
     }
-    List<HasMetadata> created = new ArrayList<>();
-    for (Object resource : (List<?>) result) {
-      if (!(resource instanceof HasMetadata)) {
-        throw new IOException("Kubernetes manifest apply returned an invalid resource");
-      }
-      created.add((HasMetadata) resource);
-    }
-    admitCreatedResources(created);
+    admitCreatedResource(requested, (HasMetadata) result);
     pendingManifestApply = null;
+    pendingManifestResource = null;
   }
 
-  private void admitCreatedResources(List<HasMetadata> created) throws IOException {
-    Pod exactPod = null;
-    for (HasMetadata resource : created) {
-      if (resource instanceof Pod && resource.getMetadata() != null
-          && podName.equals(resource.getMetadata().getName())) {
-        exactPod = (Pod) resource;
+  private void admitCreatedResource(HasMetadata requested, HasMetadata created)
+      throws IOException {
+    if (requested == null || requested.getMetadata() == null || created == null
+        || created.getMetadata() == null
+        || StringUtils.isAnyBlank(created.getMetadata().getUid(), created.getMetadata().getName(),
+            created.getMetadata().getNamespace(), created.getApiVersion(), created.getKind())
+        || !interpreterNamespace.equals(created.getMetadata().getNamespace())
+        || !requested.getMetadata().getName().equals(created.getMetadata().getName())
+        || !requested.getApiVersion().equals(created.getApiVersion())
+        || !requested.getKind().equals(created.getKind())) {
+      throw new IOException("Kubernetes create result does not match the requested resource");
+    }
+    boolean serviceAccountMismatch = false;
+    String locatorServiceAccount = getServiceAccount();
+    admittedResources.add(created);
+    if (created instanceof Pod && podName.equals(created.getMetadata().getName())) {
+      Pod exactPod = (Pod) created;
+      if (exactPod.getSpec() == null
+          || StringUtils.isBlank(exactPod.getSpec().getServiceAccountName())) {
+        throw new IOException(
+            "Kubernetes interpreter Pod has no provider-observed service account");
       }
+      locatorServiceAccount = exactPod.getSpec().getServiceAccountName();
+      serviceAccountMismatch = !getServiceAccount().equals(locatorServiceAccount);
+      bootstrapPodUid = created.getMetadata().getUid();
     }
-    if (exactPod == null || exactPod.getMetadata() == null
-        || StringUtils.isBlank(exactPod.getMetadata().getUid())) {
-      throw new IOException("Kubernetes manifest result lacks the exact interpreter Pod UID");
+    if (bootstrapPodUid == null) {
+      bootstrapProviderIdentity = K8sOwnedResourceRetirement.partialLocator(
+          interpreterNamespace, getServiceAccount(), admittedResources);
+    } else {
+      bootstrapProviderIdentity = K8sOwnedResourceRetirement.exactLocator(
+          interpreterNamespace, podName, bootstrapPodUid, locatorServiceAccount,
+          admittedResources);
     }
-    admittedResources.clear();
-    admittedResources.addAll(created);
-    bootstrapPodUid = exactPod.getMetadata().getUid();
-    bootstrapProviderIdentity = K8sOwnedResourceRetirement.exactLocator(
-        interpreterNamespace, podName, bootstrapPodUid, getServiceAccount(), admittedResources);
-    // Persist every provider-returned UID before creating the Secret that releases the Pod.
+    // Persist this provider-returned UID before submitting the next manifest resource.
     admitProviderIdentity();
+    if (serviceAccountMismatch) {
+      throw new IOException(
+          "Kubernetes interpreter Pod does not use the configured service account");
+    }
+  }
+
+  private void markManifestResourceCreationPending(HasMetadata requested) throws IOException {
+    if (admittedResources.isEmpty()) {
+      if (!(requested instanceof Pod)) {
+        bootstrapProviderIdentity = "k8s-first-pending:" + interpreterNamespace + ":"
+            + podName + ":" + getIncarnationId() + ":" + getServiceAccount() + ":"
+            + K8sOwnedResourceRetirement.pendingResourceDescriptor(requested);
+        admitProviderIdentity();
+      }
+      // For the Pod itself, the initial k8s-name record already identifies the pending request.
+      return;
+    }
+    if (bootstrapProviderIdentity.startsWith("k8s-partial:")) {
+      bootstrapProviderIdentity = bootstrapProviderIdentity.replaceFirst(
+          "^k8s-partial:", "k8s-partial-pending:");
+    } else if (bootstrapProviderIdentity.startsWith("k8s:")) {
+      bootstrapProviderIdentity = bootstrapProviderIdentity.replaceFirst(
+          "^k8s:", "k8s-resource-pending:");
+    } else {
+      throw new IOException("Kubernetes resource creation is already pending reconciliation");
+    }
+    admitProviderIdentity();
+  }
+
+  private HasMetadata createManifestResource(HasMetadata requested) throws IOException {
+    String admittedIdentityBeforeCreate = bootstrapProviderIdentity;
+    boolean previouslySubmittedResource = manifestApplySubmitted;
+    markManifestResourceCreationPending(requested);
+    pendingManifestResource = requested;
+    HasMetadata created;
+    try {
+      manifestApplySubmitted = true;
+      created = K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+          client, bootstrapAdmissionDeadlineNanos, "Kubernetes interpreter resource creation",
+          () -> client.resource(requested).inNamespace(interpreterNamespace).create());
+    } catch (ProviderOperationDeadline.CapacityExhaustedException e) {
+      // Submission never began. Restore only the exact state that was durable immediately before
+      // this resource; an already-created partial bundle remains subject to exact UID retirement.
+      manifestApplySubmitted = previouslySubmittedResource;
+      pendingManifestResource = null;
+      bootstrapProviderIdentity = admittedIdentityBeforeCreate;
+      admitProviderIdentity();
+      throw e;
+    } catch (ProviderOperationDeadline.PendingOperationException e) {
+      pendingManifestApply = e;
+      throw e;
+    }
+    admitCreatedResource(requested, created);
+    pendingManifestResource = null;
+    return created;
   }
 
   private void markBootstrapSecretCreationPending() throws IOException {
@@ -513,8 +588,8 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     final String podPhase = getPodPhase();
     boolean alive = "Pending".equalsIgnoreCase(podPhase) || "Running".equalsIgnoreCase(podPhase);
     if (!alive && started.get()) {
-      // Pod terminal state is not bundle terminal proof: Services, RBAC, Ingress, Secret, and the
-      // dedicated ServiceAccount must still be retired by their exact provider UIDs.
+      // Pod terminal state is not bundle terminal proof: Services, launcher-created RBAC,
+      // Ingress, and Secret resources must still be retired by their exact provider UIDs.
       processStopped("Interpreter pod exited with phase " + podPhase);
     }
     return alive;
@@ -583,15 +658,60 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
    */
   List<HasMetadata> apply(File path, boolean delete, Properties templateProperties)
       throws IOException {
+    if (delete) {
+      throw new IOException("Name-based Kubernetes template deletion is not supported");
+    }
+    List<HasMetadata> objects = loadManifestObjects(path, templateProperties);
+    Set<String> resourceKeys = new HashSet<>();
+    int expectedPods = 0;
+    for (HasMetadata object : objects) {
+      if (object.getMetadata() == null || StringUtils.isBlank(object.getMetadata().getName())
+          || StringUtils.isAnyBlank(object.getApiVersion(), object.getKind())) {
+        throw new IOException("Kubernetes interpreter resource has incomplete metadata");
+      }
+      if (StringUtils.isNotBlank(object.getMetadata().getNamespace())
+          && !interpreterNamespace.equals(object.getMetadata().getNamespace())) {
+        throw new IOException("Kubernetes interpreter resource targets another namespace");
+      }
+      object.getMetadata().setNamespace(interpreterNamespace);
+      K8sOwnedResourceRetirement.validateRequestedResource(object, interpreterNamespace);
+      String resourceKey = object.getApiVersion() + "\u0000" + object.getKind() + "\u0000"
+          + object.getMetadata().getName();
+      if (!resourceKeys.add(resourceKey)) {
+        throw new IOException("Kubernetes interpreter manifest contains a duplicate resource");
+      }
+      if (object instanceof Pod) {
+        if (!podName.equals(object.getMetadata().getName())) {
+          throw new IOException("Kubernetes interpreter manifest contains an unexpected Pod");
+        }
+        expectedPods++;
+      }
+      if (object.getMetadata().getLabels() == null) {
+        object.getMetadata().setLabels(new HashMap<>());
+      }
+      object.getMetadata().getLabels().put(INCARNATION_LABEL, getIncarnationId());
+      object.getMetadata().getLabels().put(GROUP_LABEL, getInterpreterGroupId());
+      if (object instanceof Pod && podName.equals(object.getMetadata().getName())) {
+        configureBootstrap((Pod) object);
+        bootstrapPodConfigured = true;
+      }
+    }
+    if (expectedPods != 1) {
+      throw new IOException("Kubernetes interpreter manifest must contain exactly one interpreter Pod");
+    }
+    List<HasMetadata> created = new ArrayList<>();
+    for (HasMetadata object : objects) {
+      created.add(createManifestResource(object));
+    }
+    return created;
+  }
+
+  private List<HasMetadata> loadManifestObjects(File path, Properties templateProperties)
+      throws IOException {
     if (path.getName().startsWith(".") || path.isHidden() || path.getName().endsWith("~")) {
       LOGGER.info("Skip {}", path.getAbsolutePath());
       return new ArrayList<>();
     }
-
-    if (delete) {
-      throw new IOException("Name-based Kubernetes template deletion is not supported");
-    }
-
     if (path.isDirectory()) {
       File[] files = path.listFiles();
       if (files == null) {
@@ -600,7 +720,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       Arrays.sort(files);
       List<HasMetadata> created = new ArrayList<>();
       for (File f : files) {
-        created.addAll(apply(f, false, templateProperties));
+        created.addAll(loadManifestObjects(f, templateProperties));
       }
       return created;
     } else if (path.isFile()) {
@@ -610,25 +730,9 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       NamespaceListVisitFromServerGetDeleteRecreateWaitApplicable<HasMetadata> k8sObjects =
           client.load(IOUtils.toInputStream(template, StandardCharsets.UTF_8));
       List<HasMetadata> objects = k8sObjects.get();
-      for (HasMetadata object : objects) {
-        if (object.getMetadata() == null) {
-          throw new IOException("Kubernetes interpreter resource has no metadata");
-        }
-        if (object.getMetadata().getLabels() == null) {
-          object.getMetadata().setLabels(new HashMap<>());
-        }
-        object.getMetadata().getLabels().put(INCARNATION_LABEL, getIncarnationId());
-        object.getMetadata().getLabels().put(GROUP_LABEL, getInterpreterGroupId());
-        if (object instanceof Pod
-            && podName.equals(object.getMetadata().getName())) {
-          configureBootstrap((Pod) object);
-          bootstrapPodConfigured = true;
-        }
-      }
-      LOGGER.info("Apply {} with {} K8s Objects", path.getAbsolutePath(), objects.size());
+      LOGGER.info("Load {} with {} K8s Objects", path.getAbsolutePath(), objects.size());
       LOGGER.debug(template);
-      // Incarnation names are never replaceable. A collision is foreign until proven otherwise.
-      return k8sObjects.inNamespace(interpreterNamespace).create();
+      return objects;
     } else {
       LOGGER.error("Can't apply {}", path.getAbsolutePath());
       return new ArrayList<>();

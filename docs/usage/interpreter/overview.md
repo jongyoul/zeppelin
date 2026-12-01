@@ -206,7 +206,10 @@ must not be described as release-ready until maintainers choose a portable conta
 approve a separately reviewed compatibility policy. Ordinary Standard, Spark, and Flink behavior
 must not be silently narrowed as a substitute for that decision. Existing-process attachment also
 needs its own provider-issued incarnation and retirement locator; a local host locator cannot be
-silently substituted for an externally managed process.
+silently substituted for an externally managed process. The current attachment path therefore
+keeps its recovery record after disconnect or shutdown instead of claiming that the external
+supervisor reached terminal state; replacement remains blocked pending an approved supervisor
+contract.
 
 If restart reconciliation cannot verify the original provider authority or cannot prove an exact
 process terminal, Zeppelin preserves the record and blocks a replacement launch. An operator must
@@ -215,9 +218,18 @@ while the process may still be live.
 
 Provider-operation timeouts mean `UNKNOWN` or `PENDING`, not cancellation. Docker container names
 and Kubernetes names or labels are durable blockers only; they are never deletion authority. A
-replacement is admitted only after the provider call returns an immutable container ID or the full
-set of Kubernetes resource UIDs. If the server restarts before receiving that result, preserve the
-ledger and reconcile through the original provider instead of deleting a same-name resource.
+replacement is admitted only after the provider call returns an immutable container ID or exact
+Kubernetes resource UIDs. Multi-resource Kubernetes templates persist each returned UID before the
+next create request. A timed-out or ambiguous create keeps both those receipts and a pending marker;
+it does not authorize deletion of the unresolved name. If the server restarts before receiving that
+result, preserve the ledger and reconcile through the original provider instead of deleting a
+same-name resource. Provider-operation capacity exhaustion rejects the new operation before its
+callable begins; it never turns already pending work into terminal proof.
+
+One recovery ledger supports one Zeppelin server writer at a time. The stock Kubernetes deployment
+uses `Recreate`, and coordinated upgrades must keep the old server fully stopped. If two JVMs race
+to publish the same generation, the immutable objects are preserved and reconciliation fails
+closed instead of selecting one snapshot or deleting a potentially unique provider locator.
 
 ## Choose Interpreters
 

@@ -18,6 +18,7 @@
 package org.apache.zeppelin.interpreter.remote;
 
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
+import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchIdentity;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -28,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -93,6 +95,22 @@ class RemoteInterpreterProcessTest {
 
     assertEquals(1, notifications.get());
     assertNull(process.getCommandToken());
+  }
+
+  @Test
+  void existingProcessAttachmentNeverClaimsProviderTerminalProof() throws Exception {
+    RemoteInterpreterRunningProcess process = new RemoteInterpreterRunningProcess(
+        "setting", "group", 1, 1, "localhost", 1,
+        "localhost", 1, false);
+    process.restoreProviderIdentity("local:123:456:0");
+    process.setProviderAuthority(InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.LOCAL_PROCESS, "operator-attested-host"));
+    process.setProviderIdentityAdmission(admitted -> { });
+
+    process.start("user");
+    process.stop();
+
+    assertTrue(process.isProviderRetirementPending());
   }
 
   private static final class TestRemoteInterpreterProcess extends RemoteInterpreterProcess {
