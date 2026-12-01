@@ -18,6 +18,8 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
@@ -42,6 +44,10 @@ import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 /** Retires only Kubernetes objects whose provider-returned UIDs were durably admitted. */
 final class K8sOwnedResourceRetirement {
   private static final String LOCATOR_PREFIX = "k8s:";
+  private static final String RESOURCE_VERSION_COMMITMENT_PREFIX = "sha256:";
+  private static final String MAXIMUM_PROVIDER_UID = "u".repeat(256);
+  private static final String FIXED_RESOURCE_VERSION_COMMITMENT =
+      RESOURCE_VERSION_COMMITMENT_PREFIX + "A".repeat(43);
 
   private K8sOwnedResourceRetirement() {
   }
@@ -143,6 +149,39 @@ final class K8sOwnedResourceRetirement {
     return new ResourceReceipt(ResourceIdentity.from(resource, namespace, context));
   }
 
+  static void validateReceiptCapacity(String namespace,
+                                      String podName,
+                                      String serviceAccount,
+                                      String bootstrapSecretName,
+                                      List<HasMetadata> resources,
+                                      List<ResourceDefinitionContext> contexts)
+      throws IOException {
+    if (resources == null || contexts == null || resources.size() != contexts.size()
+        || resources.isEmpty() || serviceAccount == null
+        || !serviceAccount.matches("[a-z0-9.-]{1,253}")) {
+      throw new IOException("Kubernetes receipt capacity plan is incomplete");
+    }
+    List<ResourceIdentity> maximumReceipts = new ArrayList<>();
+    for (int index = 0; index < resources.size(); index++) {
+      HasMetadata resource = resources.get(index);
+      ResourceDefinitionContext context = contexts.get(index);
+      validateRequestedResource(resource, namespace, context);
+      maximumReceipts.add(new ResourceIdentity(
+          resource.getApiVersion(), context.getPlural(), resource.getKind(),
+          context.isNamespaceScoped(), resource.getMetadata().getName(), MAXIMUM_PROVIDER_UID,
+          FIXED_RESOURCE_VERSION_COMMITMENT));
+    }
+    maximumReceipts.add(new ResourceIdentity(
+        "v1", "secrets", "Secret", true, bootstrapSecretName, MAXIMUM_PROVIDER_UID,
+        FIXED_RESOURCE_VERSION_COMMITMENT));
+    String encoded = encode(maximumReceipts);
+    String maximumLocator = LOCATOR_PREFIX + namespace + ":" + podName + ":"
+        + MAXIMUM_PROVIDER_UID + ":" + serviceAccount + ":" + encoded;
+    if (maximumLocator.length() > 2020) {
+      throw new IOException("Kubernetes exact resource identity bundle is too large");
+    }
+  }
+
   private static String encode(List<ResourceIdentity> identities) throws IOException {
     StringBuilder plain = new StringBuilder();
     for (ResourceIdentity identity : identities) {
@@ -155,7 +194,7 @@ final class K8sOwnedResourceRetirement {
           .append(identity.namespaced ? "N" : "C").append('\t')
           .append(identity.name).append('\t')
           .append(identity.uid).append('\t')
-          .append(identity.resourceVersion);
+          .append(identity.resourceVersionCommitment);
     }
     String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(
         plain.toString().getBytes(StandardCharsets.UTF_8));
@@ -226,9 +265,10 @@ final class K8sOwnedResourceRetirement {
       }
       remaining.sort(Comparator.comparingInt(K8sOwnedResourceRetirement::retirementOrder));
       for (ResourceIdentity identity : remaining) {
-        // resourceVersion is immutable receipt evidence from the create response, but it is not a
-        // deletion precondition: legitimate controller/status updates advance it. UID is the
-        // provider-enforced incarnation boundary that prevents deleting a replacement object.
+        // The resourceVersion commitment is immutable receipt evidence from the create response,
+        // but it is not a deletion precondition: legitimate controller/status updates advance the
+        // value. UID is the provider-enforced incarnation boundary that prevents deleting a
+        // replacement object.
         DeleteOptions options = new DeleteOptionsBuilder()
             .withPreconditions(new PreconditionsBuilder().withUid(identity.uid).build())
             .build();
@@ -303,11 +343,12 @@ final class K8sOwnedResourceRetirement {
                                  String uid,
                                  String resourceVersion) {
     try {
+      String resourceVersionCommitment = resourceVersionCommitment(resourceVersion);
       return parse(locator).resources.stream().anyMatch(identity ->
           identity.apiVersion.equals(apiVersion) && identity.plural.equals(plural)
               && identity.kind.equals(kind) && identity.namespaced == namespaced
               && identity.name.equals(name) && identity.uid.equals(uid)
-              && identity.resourceVersion.equals(resourceVersion));
+              && identity.resourceVersionCommitment.equals(resourceVersionCommitment));
     } catch (IOException e) {
       return false;
     }
@@ -444,7 +485,7 @@ final class K8sOwnedResourceRetirement {
     private final boolean namespaced;
     private final String name;
     private final String uid;
-    private final String resourceVersion;
+    private final String resourceVersionCommitment;
 
     private ResourceIdentity(String apiVersion,
                              String plural,
@@ -452,13 +493,14 @@ final class K8sOwnedResourceRetirement {
                              boolean namespaced,
                              String name,
                              String uid,
-                             String resourceVersion) throws IOException {
+                             String resourceVersionCommitment) throws IOException {
       if (apiVersion == null || !apiVersion.matches("[A-Za-z0-9.-]+(?:/[A-Za-z0-9.-]+)?")
           || plural == null || !plural.matches("[a-z0-9.-]{1,253}")
           || kind == null || !kind.matches("[A-Za-z][A-Za-z0-9]{0,127}")
           || name == null || !name.matches("[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
           || uid == null || !uid.matches("[A-Za-z0-9_.-]{1,256}")
-          || !isSafeOpaqueField(resourceVersion, 512)) {
+          || resourceVersionCommitment == null
+          || !resourceVersionCommitment.matches("sha256:[A-Za-z0-9_-]{43}")) {
         throw new IOException("Kubernetes resource identity is incomplete");
       }
       this.apiVersion = apiVersion;
@@ -467,7 +509,7 @@ final class K8sOwnedResourceRetirement {
       this.namespaced = namespaced;
       this.name = name;
       this.uid = uid;
-      this.resourceVersion = resourceVersion;
+      this.resourceVersionCommitment = resourceVersionCommitment;
     }
 
     private static ResourceIdentity from(HasMetadata resource,
@@ -488,13 +530,21 @@ final class K8sOwnedResourceRetirement {
       }
       return new ResourceIdentity(resource.getApiVersion(), context.getPlural(),
           resource.getKind(), context.isNamespaceScoped(), metadata.getName(), metadata.getUid(),
-          metadata.getResourceVersion());
+          resourceVersionCommitment(metadata.getResourceVersion()));
     }
   }
 
-  private static boolean isSafeOpaqueField(String value, int maximumLength) {
-    return value != null && !value.isEmpty() && value.length() <= maximumLength
-        && value.indexOf('\n') < 0 && value.indexOf('\r') < 0
-        && value.indexOf('\t') < 0 && value.indexOf('\0') < 0;
+  private static String resourceVersionCommitment(String resourceVersion) throws IOException {
+    if (resourceVersion == null || resourceVersion.isEmpty()) {
+      throw new IOException("Kubernetes resourceVersion is missing");
+    }
+    try {
+      byte[] digest = MessageDigest.getInstance("SHA-256").digest(
+          resourceVersion.getBytes(StandardCharsets.UTF_8));
+      return RESOURCE_VERSION_COMMITMENT_PREFIX
+          + Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+    } catch (NoSuchAlgorithmException e) {
+      throw new IOException("SHA-256 is unavailable", e);
+    }
   }
 }

@@ -163,6 +163,30 @@ class DockerInterpreterProcessTest {
   }
 
   @Test
+  void saturatedCleanupPoolPreservesExactContainerForRetry() throws Exception {
+    DockerInterpreterProcess intp = newProcess();
+    DockerClient mockDocker = mock(DockerClient.class);
+    intp.docker = mockDocker;
+    stubContainerState(intp, mockDocker);
+
+    try (SaturatedCleanupPool ignored = new SaturatedCleanupPool()) {
+      intp.stop();
+
+      verify(mockDocker, never()).killContainer(anyString());
+      verify(mockDocker, never()).removeContainer(anyString());
+      verify(mockDocker, never()).close();
+      assertEquals("docker:" + CONTAINER_ID, intp.getProviderIdentity());
+      assertTrue(intp.isProviderRetirementPending());
+    }
+
+    intp.stop();
+    verify(mockDocker).killContainer(CONTAINER_ID);
+    verify(mockDocker).removeContainer(CONTAINER_ID);
+    verify(mockDocker).close();
+    assertFalse(intp.isProviderRetirementPending());
+  }
+
+  @Test
   void saturatedAdmissionPoolRejectsDockerLaunchBeforeAnyProviderSideEffect()
       throws Exception {
     DockerInterpreterProcess intp = spy(newProcess());
@@ -507,6 +531,47 @@ class DockerInterpreterProcessTest {
                 return null;
               });
           throw new AssertionError("Admission operation unexpectedly completed");
+        } catch (ProviderOperationDeadline.PendingOperationException e) {
+          pending.add(e);
+        }
+      }
+      assertTrue(started.await(1, TimeUnit.SECONDS));
+    }
+
+    @Override
+    public void close() throws Exception {
+      release.countDown();
+      long completionDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      for (ProviderOperationDeadline.PendingOperationException operation : pending) {
+        while (!operation.isComplete() && System.nanoTime() < completionDeadline) {
+          Thread.yield();
+        }
+        assertTrue(operation.isComplete());
+        operation.completedResult();
+      }
+    }
+  }
+
+  private static final class SaturatedCleanupPool implements AutoCloseable {
+    private final CountDownLatch release = new CountDownLatch(1);
+    private final List<ProviderOperationDeadline.PendingOperationException> pending =
+        new ArrayList<>();
+
+    private SaturatedCleanupPool() throws Exception {
+      CountDownLatch started = new CountDownLatch(
+          ProviderOperationDeadline.MAX_PENDING_CLEANUP_OPERATIONS);
+      for (int index = 0;
+           index < ProviderOperationDeadline.MAX_PENDING_CLEANUP_OPERATIONS;
+           index++) {
+        try {
+          ProviderOperationDeadline.callCleanup(
+              System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50),
+              "saturated cleanup operation", () -> {
+                started.countDown();
+                release.await();
+                return null;
+              });
+          throw new AssertionError("Cleanup operation unexpectedly completed");
         } catch (ProviderOperationDeadline.PendingOperationException e) {
           pending.add(e);
         }

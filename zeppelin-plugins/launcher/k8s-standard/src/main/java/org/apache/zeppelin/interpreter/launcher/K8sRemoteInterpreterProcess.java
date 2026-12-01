@@ -481,8 +481,8 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
         throw new IOException(
             "Kubernetes interpreter Pod has no provider-observed service account");
       }
-      locatorServiceAccount = exactPod.getSpec().getServiceAccountName();
-      serviceAccountMismatch = !getServiceAccount().equals(locatorServiceAccount);
+      serviceAccountMismatch =
+          !getServiceAccount().equals(exactPod.getSpec().getServiceAccountName());
       bootstrapPodUid = created.getMetadata().getUid();
     }
     if (bootstrapPodUid == null) {
@@ -752,6 +752,15 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     if (expectedPods != 1) {
       throw new IOException("Kubernetes interpreter manifest must contain exactly one interpreter Pod");
     }
+    List<HasMetadata> receiptResources = new ArrayList<>();
+    List<ResourceDefinitionContext> receiptContexts = new ArrayList<>();
+    for (ManifestResource resource : manifestResources) {
+      receiptResources.add(resource.resource);
+      receiptContexts.add(resource.context);
+    }
+    K8sOwnedResourceRetirement.validateReceiptCapacity(
+        interpreterNamespace, podName, getServiceAccount(), getBootstrapSecretName(),
+        receiptResources, receiptContexts);
     List<HasMetadata> created = new ArrayList<>();
     for (ManifestResource resource : manifestResources) {
       created.add(createManifestResource(resource.resource, resource.context));

@@ -186,7 +186,9 @@ ledger preserves the conflicting provider records and fails closed. Kubernetes m
 launches similarly persist each provider-returned UID before the next create request. A pending
 create name remains a blocker, never deletion authority, even when earlier receipts are exact.
 Generic Kubernetes receipts use provider discovery for the exact GVR and persist the returned UID
-and creation resourceVersion; a Java runtime class name is not accepted as provider identity.
+and a bounded SHA-256 commitment to the opaque creation resourceVersion; a Java runtime class name
+is not accepted as provider identity. The complete worst-case bundle is capacity-checked before the
+first create request, so receipt serialization cannot fail only after a provider-side mutation.
 Admission and exact-identity cleanup have separate bounded worker pools, and exhaustion of either
 one remains fail closed without cancelling an already running provider call.
 

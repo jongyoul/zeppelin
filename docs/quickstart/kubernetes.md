@@ -331,8 +331,11 @@ exact provider-returned UIDs from that create operation.
 
 For a generic custom resource, Zeppelin resolves the exact API group/version, kind, plural, and
 scope from Kubernetes discovery before it creates any manifest object. The immutable recovery
-receipt then includes that GVR together with the provider-returned UID and creation
-`resourceVersion`; the Java model class name is never used to guess a retirement endpoint.
+receipt then includes that GVR, the provider-returned UID, and a SHA-256 commitment to the opaque
+creation `resourceVersion`; the Java model class name is never used to guess a retirement endpoint.
+Before the first create request, Zeppelin verifies that the complete worst-case receipt bundle,
+including the bootstrap Secret, fits the durable recovery locator. Oversized custom templates fail
+before they create any Kubernetes resource.
 
 The server creates a short-lived bootstrap Secret for each interpreter launch. Its service account
 therefore needs `create`, `get`, and `delete` on Secrets in every interpreter namespace, but does
