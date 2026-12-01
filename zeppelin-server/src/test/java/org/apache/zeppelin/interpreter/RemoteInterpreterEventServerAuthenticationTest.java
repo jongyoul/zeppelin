@@ -20,8 +20,12 @@ package org.apache.zeppelin.interpreter;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.apache.thrift.transport.TSocket;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
+import org.apache.zeppelin.display.AngularObject;
+import org.apache.zeppelin.display.AngularObjectRegistry;
+import org.apache.zeppelin.interpreter.remote.AppendOutputRunner;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcessListener;
 import org.apache.zeppelin.interpreter.thrift.OutputAppendEvent;
 import org.apache.zeppelin.interpreter.thrift.OutputUpdateAllEvent;
 import org.apache.zeppelin.interpreter.thrift.OutputUpdateEvent;
@@ -32,6 +36,7 @@ import org.apache.zeppelin.interpreter.thrift.RunParagraphsEvent;
 import org.apache.zeppelin.interpreter.thrift.WebUrlInfo;
 import org.apache.zeppelin.notebook.AuthorizationService;
 import org.apache.zeppelin.notebook.Note;
+import org.apache.zeppelin.notebook.NoteInfo;
 import org.apache.zeppelin.notebook.Notebook;
 import org.apache.zeppelin.notebook.Paragraph;
 import org.apache.zeppelin.resource.LocalResourcePool;
@@ -46,6 +51,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -58,6 +65,8 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -65,6 +74,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -93,7 +103,8 @@ class RemoteInterpreterEventServerAuthenticationTest {
   private final AtomicReference<String> authorizationRevision =
       new AtomicReference<>("1:1");
   private final AtomicBoolean providerCurrent = new AtomicBoolean(true);
-  private final AtomicBoolean sessionCurrent = new AtomicBoolean(true);
+  private final AtomicReference<List<Interpreter>> sessionIncarnation =
+      new AtomicReference<>();
   private final AtomicReference<String> processIncarnation = new AtomicReference<>(
       "11111111-1111-1111-1111-111111111111");
   private final List<String> callbackOrder = Collections.synchronizedList(new ArrayList<>());
@@ -110,6 +121,8 @@ class RemoteInterpreterEventServerAuthenticationTest {
   private ManualExecutor manualExecutor;
   private TestNote note;
   private Paragraph paragraph;
+  private AngularObjectRegistry angularObjectRegistry;
+  private InterpreterSetting setting;
 
   @BeforeEach
   void setUp() throws Exception {
@@ -160,8 +173,9 @@ class RemoteInterpreterEventServerAuthenticationTest {
     when(manager.getRemoteInterpreterProcessListener()).thenReturn(notebookServer);
     when(manager.getNotebook()).thenReturn(notebook);
     when(manager.getAllInterpreterGroup()).thenReturn(Collections.emptyList());
+    when(notebook.getInterpreterSettingManager()).thenReturn(manager);
 
-    InterpreterSetting setting = mock(InterpreterSetting.class);
+    setting = mock(InterpreterSetting.class);
     when(setting.getId()).thenReturn(SETTING_ID);
     when(setting.isUserAuthorized(anyList())).thenReturn(true);
 
@@ -175,8 +189,10 @@ class RemoteInterpreterEventServerAuthenticationTest {
             && "local:1234:5678:900".equals(invocation.getArgument(0)));
     when(group.getInterpreterProcess()).thenReturn(process);
     when(group.getInterpreterSetting()).thenReturn(setting);
-    when(group.get(SESSION_ID)).thenAnswer(invocation -> sessionCurrent.get()
-        ? Collections.singletonList(mock(Interpreter.class)) : null);
+    angularObjectRegistry = mock(AngularObjectRegistry.class);
+    when(group.getAngularObjectRegistry()).thenReturn(angularObjectRegistry);
+    sessionIncarnation.set(Collections.singletonList(mock(Interpreter.class)));
+    when(group.get(SESSION_ID)).thenAnswer(invocation -> sessionIncarnation.get());
     when(manager.getInterpreterGroupById(GROUP_ID)).thenReturn(group);
 
     eventServer = new RemoteInterpreterEventServer(zConf, manager);
@@ -501,7 +517,7 @@ class RemoteInterpreterEventServerAuthenticationTest {
             NOTE_ID, Collections.singletonList("target"), Collections.emptyList(), PARAGRAPH_ID));
         return null;
       });
-      sessionCurrent.set(false);
+      sessionIncarnation.set(null);
 
       manualExecutor.runNext();
 
@@ -509,6 +525,122 @@ class RemoteInterpreterEventServerAuthenticationTest {
     } finally {
       eventServer.completeExecution(execution);
     }
+  }
+
+  @Test
+  void sameIdSessionReplacementCannotReviveOldExecutionAuthority() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      sessionIncarnation.set(Collections.singletonList(mock(Interpreter.class)));
+
+      assertThrows(RuntimeException.class,
+          () -> client.getParagraphList(OWNER, NOTE_ID));
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void authenticatedGlobalAngularObjectRemainsAvailableWithinPrincipalGroup()
+      throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    AngularObject<String> global = new AngularObject<>(
+        "global-value", "mine", null, null, null);
+    note.bindedSettings = Collections.singletonList(setting);
+    when(notebook.getNotesInfo()).thenReturn(
+        Collections.singletonList(new NoteInfo(NOTE_ID, "/note-a")));
+    when(setting.getInterpreterGroup(OWNER, NOTE_ID)).thenReturn(group);
+    doAnswer(invocation -> {
+      AngularObject<?> object = new AngularObject<>(
+          invocation.getArgument(0), invocation.getArgument(1),
+          invocation.getArgument(2), invocation.getArgument(3), null);
+      notebookServer.onAddAngularObject(GROUP_ID, object);
+      return object;
+    }).when(angularObjectRegistry).add("global-value", "mine", null, null);
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.addAngularObject(GROUP_ID, global.toJson());
+        return null;
+      });
+
+      verify(angularObjectRegistry).add("global-value", "mine", null, null);
+      verify(connectionManager).multicastToUser(
+          eq(OWNER), any(org.apache.zeppelin.common.Message.class));
+      verify(connectionManager, never()).broadcast(eq(NOTE_ID),
+          any(org.apache.zeppelin.common.Message.class));
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void scheduledOutputDrainTakesAuthorizationBeforeRunnerMonitor() throws Exception {
+    eventServer.stop();
+    Field appendServiceField =
+        RemoteInterpreterEventServer.class.getDeclaredField("appendService");
+    appendServiceField.setAccessible(true);
+    ScheduledExecutorService appendService =
+        (ScheduledExecutorService) appendServiceField.get(eventServer);
+    assertTrue(appendService.awaitTermination(5, TimeUnit.SECONDS));
+
+    RemoteInterpreterProcessListener outputListener =
+        mock(RemoteInterpreterProcessListener.class);
+    AppendOutputRunner probe = new AppendOutputRunner(outputListener, (executionId, action) -> {
+      synchronized (authorizationService) {
+        action.run();
+        return true;
+      }
+    });
+    Field runnerField = RemoteInterpreterEventServer.class.getDeclaredField("runner");
+    runnerField.setAccessible(true);
+    synchronized (authorizationService) {
+      runnerField.set(eventServer, probe);
+      probe.appendBuffer("execution", NOTE_ID, PARAGRAPH_ID, 0, OWNER, "output");
+    }
+
+    CountDownLatch authorizationHeld = new CountDownLatch(1);
+    CountDownLatch runWhileHeld = new CountDownLatch(1);
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    Thread authorizationOwner = new Thread(() -> {
+      synchronized (authorizationService) {
+        authorizationHeld.countDown();
+        try {
+          runWhileHeld.await();
+          probe.run();
+        } catch (Throwable t) {
+          failure.set(t);
+        }
+      }
+    }, "authorization-owner");
+    authorizationOwner.setDaemon(true);
+    authorizationOwner.start();
+    assertTrue(authorizationHeld.await(5, TimeUnit.SECONDS));
+
+    Method drainOutput = RemoteInterpreterEventServer.class.getDeclaredMethod("drainOutput");
+    drainOutput.setAccessible(true);
+    Thread scheduledDrain = new Thread(() -> {
+      try {
+        drainOutput.invoke(eventServer);
+      } catch (Throwable t) {
+        failure.set(t);
+      }
+    }, "scheduled-output-drain");
+    scheduledDrain.setDaemon(true);
+    scheduledDrain.start();
+    long blockedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (scheduledDrain.getState() != Thread.State.BLOCKED
+        && System.nanoTime() < blockedDeadline) {
+      Thread.yield();
+    }
+    assertEquals(Thread.State.BLOCKED, scheduledDrain.getState());
+
+    runWhileHeld.countDown();
+    authorizationOwner.join(TimeUnit.SECONDS.toMillis(5));
+    scheduledDrain.join(TimeUnit.SECONDS.toMillis(5));
+
+    assertFalse(authorizationOwner.isAlive());
+    assertFalse(scheduledDrain.isAlive());
+    assertNull(failure.get());
   }
 
   @Test
@@ -817,6 +949,12 @@ class RemoteInterpreterEventServerAuthenticationTest {
     private final List<String> runParagraphIds = new java.util.ArrayList<>();
     private final List<String> runUsers = new java.util.ArrayList<>();
     private Runnable afterRun = () -> { };
+    private List<InterpreterSetting> bindedSettings = Collections.emptyList();
+
+    @Override
+    public List<InterpreterSetting> getBindedInterpreterSettings(List<String> userAndRoles) {
+      return bindedSettings;
+    }
 
     @Override
     public boolean run(String paragraphId,

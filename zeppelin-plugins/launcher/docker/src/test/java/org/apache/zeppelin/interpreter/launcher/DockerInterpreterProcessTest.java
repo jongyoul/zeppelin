@@ -305,6 +305,26 @@ class DockerInterpreterProcessTest {
   }
 
   @Test
+  void naturalContainerExitPublishesPendingWithoutConsumingTerminalNotification()
+      throws Exception {
+    DockerInterpreterProcess intp = newProcess();
+    DockerClient mockDocker = mock(DockerClient.class);
+    AtomicInteger pendingNotifications = new AtomicInteger();
+    AtomicInteger terminalNotifications = new AtomicInteger();
+    intp.setTerminationListener(pendingNotifications::incrementAndGet);
+    intp.docker = mockDocker;
+    ContainerState state = stubContainerState(intp, mockDocker);
+    when(state.running()).thenReturn(false);
+    intp.processStarted(12345, "127.0.0.1");
+
+    assertFalse(intp.isAlive());
+    assertEquals(1, pendingNotifications.get());
+    intp.setTerminationListener(terminalNotifications::incrementAndGet);
+    assertEquals(0, terminalNotifications.get());
+    verify(mockDocker, never()).removeContainer(anyString());
+  }
+
+  @Test
   void providerIdentityRejectsAContainerRecreatedWithTheSameName() throws Exception {
     DockerInterpreterProcess intp = spy(newProcess());
     DockerClient mockDocker = mock(DockerClient.class);

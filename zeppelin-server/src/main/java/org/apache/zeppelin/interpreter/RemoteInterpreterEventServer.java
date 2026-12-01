@@ -214,7 +214,17 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
     runner = new AppendOutputRunner(listener, this::runQueuedExecutionIfValid);
     appendFuture = appendService.scheduleWithFixedDelay(
-        runner, 0, AppendOutputRunner.BUFFER_TIME_MS, TimeUnit.MILLISECONDS);
+        this::drainOutput, 0, AppendOutputRunner.BUFFER_TIME_MS, TimeUnit.MILLISECONDS);
+  }
+
+  private void drainOutput() {
+    AuthorizationService authorization =
+        interpreterSettingManager.getNotebook().getAuthorizationService();
+    // Every drain uses the same authorization -> output-runner lock order as synchronous RPCs.
+    // The queued action re-enters this monitor only after the runner lock is already ordered.
+    synchronized (authorization) {
+      runner.run();
+    }
   }
 
   public void stop() {
@@ -361,6 +371,10 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         || group == null || group.getInterpreterProcess() != process) {
       throw new IOException("Interpreter process incarnation is not active");
     }
+    List<Interpreter> session = group.get(sessionId);
+    if (session == null) {
+      throw new IOException("Interpreter session incarnation is not active");
+    }
 
     AuthenticationInfo originalSubject = context.getAuthenticationInfo();
     AuthenticationInfo subject = copySubject(originalSubject);
@@ -401,7 +415,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     SECURE_RANDOM.nextBytes(tokenBytes);
     String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
     ExecutionIdentity identity = new ExecutionIdentity(
-        UUID.randomUUID().toString(), token, processCredential, process, sessionId,
+        UUID.randomUUID().toString(), token, processCredential, process, sessionId, session,
         group.getInterpreterSetting().getId(), context.getNoteId(), context.getParagraphId(),
         subject, note, paragraph, authorizationRevision,
         EnumSet.allOf(ExecutionCallbackClass.class));
@@ -496,6 +510,23 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
       if (authorization.identity.processCredential.interpreterGroupId.equals(
           interpreterGroupId)) {
         authorization.close();
+      }
+    }
+  }
+
+  /** Revokes only callbacks bound to the exact session object that was removed. */
+  void revokeExecutionsForSession(ManagedInterpreterGroup group,
+                                  String sessionId,
+                                  List<Interpreter> session) {
+    if (group == null || session == null) {
+      return;
+    }
+    for (ExecutionIdentity identity : executionsById.values()) {
+      if (identity.processCredential.binding != null
+          && identity.processCredential.binding.group == group
+          && StringUtils.equals(identity.sessionId, sessionId)
+          && identity.session == session) {
+        revokeExecution(identity);
       }
     }
   }
@@ -632,6 +663,13 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
                                             String noteId,
                                             String paragraphId)
       throws InterpreterRPCException {
+    if (noteId == null) {
+      if (paragraphId != null) {
+        throw new InterpreterRPCException(
+            "Global callback object cannot select a paragraph");
+      }
+      return;
+    }
     if (!StringUtils.equals(identity.noteId, noteId)
         || (paragraphId != null && !StringUtils.equals(identity.paragraphId, paragraphId))) {
       throw new InterpreterRPCException(
@@ -713,7 +751,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
             processCredential.interpreterGroupId) != group
         || binding.process != identity.process
         || group.getInterpreterProcess() != identity.process
-        || group.get(identity.sessionId) == null
+        || group.get(identity.sessionId) != identity.session
         || !StringUtils.equals(group.getInterpreterSetting().getId(), identity.settingId)
         || !isProcessCredentialCurrent(processCredential)) {
       return false;
@@ -1135,6 +1173,11 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
       return note == identity.note && isValid();
     }
 
+    public boolean matchesInterpreterGroup(InterpreterGroup group) {
+      ProcessBinding binding = identity.processCredential.binding;
+      return binding != null && binding.group == group && isValid();
+    }
+
     public QueuedExecutionAuthorization reserveQueuedAction() {
       return server.reserveQueuedAuthorization(identity);
     }
@@ -1203,6 +1246,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     private final CallbackCredential processCredential;
     private final RemoteInterpreterProcess process;
     private final String sessionId;
+    private final List<Interpreter> session;
     private final String settingId;
     private final String noteId;
     private final String paragraphId;
@@ -1222,6 +1266,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
                               CallbackCredential processCredential,
                               RemoteInterpreterProcess process,
                               String sessionId,
+                              List<Interpreter> session,
                               String settingId,
                               String noteId,
                               String paragraphId,
@@ -1235,6 +1280,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
       this.processCredential = processCredential;
       this.process = process;
       this.sessionId = sessionId;
+      this.session = session;
       this.settingId = settingId;
       this.noteId = noteId;
       this.paragraphId = paragraphId;

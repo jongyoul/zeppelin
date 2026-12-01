@@ -140,6 +140,9 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
       if (!isProviderIdentityCurrent(locator)) {
         throw new IOException("Windows interpreter process identity changed during launch");
       }
+      // Windows has no durable restart-retirement adapter yet, but the live managed group still
+      // owns this exact launcher and must drive it through the ordinary bounded stop path.
+      markProviderIdentityRetirementPending();
       detectAndMonitorYarnApplication();
       launchState = LaunchState.RELEASED;
     } catch (IOException | RuntimeException e) {
@@ -579,6 +582,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   void setWindowsCompatibilityLauncherForTesting(InterpreterProcessLauncher launcher) {
     this.interpreterProcessLauncher = launcher;
     this.windowsCompatibilityLaunch = true;
+    markProviderIdentityRetirementPending();
   }
 
   @Override

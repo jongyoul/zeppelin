@@ -2379,17 +2379,22 @@ public class NotebookServer implements AngularObjectRegistryListener,
         LOGGER.error("AngularObject's note: {} is not found", angularObject.getNoteId(), e);
       }
     } else {
-      // global scope angular object needs to load and iterate all notes, this is inefficient.
-      getNotebook().getNotesInfo().stream().forEach(noteInfo -> {
-        if (angularObject.getNoteId() != null && !noteInfo.getId().equals(angularObject.getNoteId())) {
-          return;
-        }
-        try {
-          updateNoteAngularObject(noteInfo.getId(), angularObject, interpreterGroupId);
-        } catch (IOException e) {
-          LOGGER.error("AngularObject's note: {} is not found", angularObject.getNoteId(), e);
-        }
-      });
+      RemoteInterpreterEventServer.ExecutionAuthorization execution =
+          RemoteInterpreterEventServer.currentExecutionAuthorization();
+      if (execution != null) {
+        multicastAuthenticatedGlobalAngularObject(
+            execution, interpreterGroupId, angularObject, false);
+      } else {
+        // Trusted server-side registry updates retain their established global behavior. Remote
+        // interpreter callbacks always carry an execution authorization and use the branch above.
+        getNotebook().getNotesInfo().forEach(noteInfo -> {
+          try {
+            updateNoteAngularObject(noteInfo.getId(), angularObject, interpreterGroupId);
+          } catch (IOException e) {
+            LOGGER.error("AngularObject's note: {} is not found", noteInfo.getId(), e);
+          }
+        });
+      }
     }
   }
 
@@ -2412,13 +2417,60 @@ public class NotebookServer implements AngularObjectRegistryListener,
       String noteId = angularObject.getNoteId();
       removeNoteAngularObject(noteId, angularObject, interpreterGroupId);
     } else {
-      // global scope angular object needs to load and iterate all notes, this is inefficient.
-      getNotebook().getNotesInfo().forEach(noteInfo -> {
-        if (angularObject.getNoteId() != null && !noteInfo.getId().equals(angularObject.getNoteId())) {
-          return;
+      RemoteInterpreterEventServer.ExecutionAuthorization execution =
+          RemoteInterpreterEventServer.currentExecutionAuthorization();
+      if (execution != null) {
+        multicastAuthenticatedGlobalAngularObject(
+            execution, interpreterGroupId, angularObject, true);
+      } else {
+        getNotebook().getNotesInfo().forEach(noteInfo ->
+            removeNoteAngularObject(noteInfo.getId(), angularObject, interpreterGroupId));
+      }
+    }
+  }
+
+  private void multicastAuthenticatedGlobalAngularObject(
+      RemoteInterpreterEventServer.ExecutionAuthorization execution,
+      String interpreterGroupId,
+      AngularObject angularObject,
+      boolean remove) {
+    InterpreterGroup callbackGroup = getNotebook().getInterpreterSettingManager()
+        .getInterpreterGroupById(interpreterGroupId);
+    if (callbackGroup == null || !execution.matchesInterpreterGroup(callbackGroup)) {
+      LOGGER.warn("Ignore global Angular object from a stale interpreter group");
+      return;
+    }
+    AuthenticationInfo subject = execution.getSubject();
+    Set<String> entities = new HashSet<>(subject.getUsersAndRoles());
+    for (NoteInfo noteInfo : getNotebook().getNotesInfo()) {
+      String noteId = noteInfo.getId();
+      try {
+        if (!authorizationService.isReader(noteId, entities)) {
+          continue;
         }
-        removeNoteAngularObject(noteInfo.getId(), angularObject, interpreterGroupId);
-      });
+        List<InterpreterSetting> settings = getNotebook().processNote(noteId, note ->
+            note == null ? Collections.emptyList()
+                : note.getBindedInterpreterSettings(new ArrayList<>(entities)));
+        boolean usesCallbackGroup = false;
+        for (InterpreterSetting setting : settings) {
+          if (setting.getInterpreterGroup(subject.getUser(), noteId) == callbackGroup) {
+            usesCallbackGroup = true;
+            break;
+          }
+        }
+        if (!usesCallbackGroup) {
+          continue;
+        }
+        Message message = remove
+            ? new Message(OP.ANGULAR_OBJECT_REMOVE).put("name", angularObject.getName())
+            : new Message(OP.ANGULAR_OBJECT_UPDATE).put("angularObject", angularObject);
+        connectionManager.multicastToUser(subject.getUser(), message
+            .put("interpreterGroupId", interpreterGroupId)
+            .put("noteId", noteId)
+            .put("paragraphId", null));
+      } catch (IOException | RuntimeException e) {
+        LOGGER.warn("Unable to route authenticated global Angular object for note {}", noteId, e);
+      }
     }
   }
 

@@ -184,8 +184,10 @@ rotates to a distinct pending runtime credential, closes every bootstrap transpo
 second authenticated registration plus the already-proved forward command endpoint before the
 runtime credential becomes active. A group ID or reachable endpoint is not identity, and a delayed
 unregister cannot act on a replacement object with the same ID. Each paragraph execution then has
-an immutable server-only lease for the exact session, subject, note object, personalized paragraph
-object, ACL revision, and permitted callback classes. Paragraph targets and server-local resources
+an immutable server-only lease for the exact session-list object, subject, note object, personalized
+paragraph object, ACL revision, and permitted callback classes. Removing a session revokes leases
+for that exact object, so deleting and recreating the same session ID cannot revive authority.
+Paragraph targets and server-local resources
 are captured as exact object leases; remote resources remain bound to the exact owning process.
 Each is revalidated at final use, so a note, paragraph, local resource, group, or process replacement
 cannot inherit queued authority. Older peers cannot complete this mandatory authenticated
@@ -199,16 +201,26 @@ for macOS, Windows, non-systemd Linux, or ordinary containers. Until a portable 
 explicit compatibility decision exists, this candidate must not claim complete local provider
 terminal proof or release readiness. Existing-process attachment likewise requires a
 provider-issued incarnation and retirement locator rather than reconstruction as a local child.
-Until that supervisor contract exists, attachment may not convert endpoint loss or a shutdown RPC
-into terminal proof, and its durable record continues to block replacement.
+Until that supervisor contract exists, attachment fails capability preflight before launcher or
+credential side effects; it may not convert endpoint loss or a shutdown RPC into terminal proof.
 
 The ordinary Windows `interpreter.cmd` launcher remains available for compatibility. It uses
 owner-only ACL-protected bootstrap files and authenticated, confidential IPC, and registration is
 bound to the observed Java PID and birth time. Windows does not yet have the pre-release durable
 process reservation or restart-retirement supervisor used by the POSIX runner, so explicit session
 reservation fails closed there. Clean shutdown remains bounded to the retained launcher process
-tree and is not a portable proof against a detached descendant. This compatibility path does not
+tree and is not a portable proof against a detached descendant. A live Windows launch is marked
+retirement-pending in its managed group, so ordinary group close cannot tombstone it without the
+retained launcher reporting bounded termination. This compatibility path does not
 resolve the local containment boundary or make this candidate release-ready.
+
+Interpreter output and result helpers may create child threads. The current execution context is
+inherited by those child threads, but it resolves only an execution-scoped callback binding that is
+removed and whose transport is closed at terminal state. This propagation is a compatibility
+mechanism, not a cross-principal security boundary; per-principal process isolation remains the
+boundary against reflective access inside the JVM. Global Angular objects remain global only within
+that principal's exact interpreter group. Callback-driven browser updates are multicast solely to
+that subject and only for readable notes that resolve to the same group object.
 
 The restart ledger is a single-server-writer contract. Coordinated `Recreate` deployment prevents
 ordinary overlap; if separate JVMs nevertheless race to publish the same immutable generation, the

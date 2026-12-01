@@ -422,7 +422,7 @@ class RemoteInterpreterServerTest {
   }
 
   @Test
-  void callbackFacadeRoutesOnlyOwnerThreadButJvmReflectionIsNotASecurityBoundary()
+  void callbackFacadePropagatesToExecutionChildrenAndRevokesWithBinding()
       throws Exception {
     RemoteInterpreterServer server = new RemoteInterpreterServer(
         "localhost", RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(),
@@ -446,9 +446,6 @@ class RemoteInterpreterServerTest {
         RemoteInterpreterEventClient.class);
     constructor.setAccessible(true);
     Object binding = constructor.newInstance(victimClient);
-    Field ownerThread = bindingClass.getDeclaredField("ownerThread");
-    ownerThread.setAccessible(true);
-    ownerThread.set(binding, new Thread("victim-execution-thread"));
 
     Field clientsField = RemoteInterpreterServer.class.getDeclaredField(
         "executionCallbackClients");
@@ -459,17 +456,24 @@ class RemoteInterpreterServerTest {
 
     try {
       InterpreterContext.set(victimContext);
+      AtomicReference<Throwable> childFailure = new AtomicReference<>();
+      Thread child = new Thread(() -> {
+        try {
+          victimContext.getIntpEventClient().getParagraphList("victim", "victim-note");
+        } catch (Throwable t) {
+          childFailure.set(t);
+        }
+      }, "execution-output-child");
+      child.start();
+      child.join();
+
+      assertNull(childFailure.get());
+      verify(victimClient).getParagraphList("victim", "victim-note");
+
+      clients.remove(victimContext, binding);
       assertThrows(IllegalStateException.class,
           () -> victimContext.getIntpEventClient().getParagraphList(
-              "attacker", "victim-note"));
-      verify(victimClient, never()).getParagraphList(anyString(), anyString());
-
-      // Untrusted code in the same JVM can bypass this convenience guard with reflection. The
-      // server-side security boundary is therefore the per-principal process isolation preflight,
-      // plus the exact execution lease, rather than Java field visibility.
-      ownerThread.set(binding, Thread.currentThread());
-      victimContext.getIntpEventClient().getParagraphList("victim", "victim-note");
-      verify(victimClient).getParagraphList("victim", "victim-note");
+              "victim", "victim-note"));
     } finally {
       InterpreterContext.remove();
     }

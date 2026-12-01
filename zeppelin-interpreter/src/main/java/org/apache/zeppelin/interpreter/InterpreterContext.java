@@ -31,7 +31,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * Interpreter context
  */
 public class InterpreterContext {
-  private static final ThreadLocal<InterpreterContext> threadIC = new ThreadLocal<>();
+  // Interpreter implementations commonly stream results from child threads. Inherit the current
+  // execution context into children; the server-side callback binding is still removed and its
+  // transport closed when the exact execution finishes.
+  private static final ThreadLocal<InterpreterContext> threadIC = new InheritableThreadLocal<>();
   public InterpreterOutput out;
 
   public static InterpreterContext get() {

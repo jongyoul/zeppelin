@@ -858,8 +858,7 @@ public class RemoteInterpreterServer extends Thread
     InterpreterContext context = InterpreterContext.get();
     ExecutionCallbackBinding binding =
         context == null ? null : executionCallbackClients.get(context);
-    return binding != null && binding.ownerThread == Thread.currentThread()
-        ? binding.client : null;
+    return binding == null ? null : binding.client;
   }
 
   private RemoteInterpreterEventClient getExecutionCallbackFacade() {
@@ -1178,23 +1177,19 @@ public class RemoteInterpreterServer extends Thread
 
   private static final class ExecutionCallbackBinding {
     private final RemoteInterpreterEventClient client;
-    private volatile Thread ownerThread;
 
     private ExecutionCallbackBinding(RemoteInterpreterEventClient client) {
       this.client = client;
     }
 
-    private synchronized void bindCurrentThread() {
-      if (ownerThread != null) {
-        throw new IllegalStateException("Interpreter execution thread is already bound");
-      }
-      ownerThread = Thread.currentThread();
+    private void bindCurrentThread() {
+      // InterpreterContext.set() in InterpretJob establishes the execution scope. Child threads
+      // inherit that context and resolve this exact revocable binding.
     }
 
-    private synchronized void clearCurrentThread() {
-      if (ownerThread == Thread.currentThread()) {
-        ownerThread = null;
-      }
+    private void clearCurrentThread() {
+      // InterpreterContext.remove() clears the job thread; interpret() removes the binding and
+      // closes the client after the job reaches terminal state.
     }
   }
 

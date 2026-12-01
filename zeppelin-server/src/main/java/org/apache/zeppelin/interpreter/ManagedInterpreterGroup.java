@@ -231,7 +231,16 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
     LOGGER.info("Close Session: {} for interpreter setting: {}",
         sessionId, interpreterSetting.getName());
 
-    Collection<Interpreter> interpreters = sessions.remove(sessionId);
+    List<Interpreter> interpreters;
+    synchronized (this) {
+      interpreters = sessions.remove(sessionId);
+    }
+    InterpreterSettingManager manager = interpreterSetting.getInterpreterSettingManager();
+    RemoteInterpreterEventServer eventServer =
+        manager == null ? null : manager.getInterpreterEventServer();
+    if (eventServer != null) {
+      eventServer.revokeExecutionsForSession(this, sessionId, interpreters);
+    }
     close(interpreters);
 
     closeProcessIfUnused();

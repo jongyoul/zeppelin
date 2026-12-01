@@ -892,10 +892,9 @@ public class InterpreterSetting {
           "Shared and per-user scoped interpreter JVMs require a trusted authority broker");
     }
     if (option.isExistingProcess()) {
-      // The group-specific value is validated in createInterpreterProcess; this branch only
-      // records that existing processes require an explicit attested locator contract.
-      return InterpreterLaunchCapability.supported(
-          InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
+      return InterpreterLaunchCapability.releaseBlockingDecision(
+          "existing-process-terminal-proof",
+          "Existing interpreter attachment lacks an exact durable retirement adapter");
     }
     if (option.isUserImpersonate()) {
       return InterpreterLaunchCapability.releaseBlockingDecision(

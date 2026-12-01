@@ -277,20 +277,23 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       awaitBootstrapCredentialConsumption(launchAdmissionDeadlineNanos);
     } catch (Exception e) {
       LOGGER.error("Fail to launch yarn interpreter process", e);
+      boolean terminal = appId == null;
       if (appId != null) {
         try {
-          ProviderOperationDeadline.run(
-              launchDeadlineNanos, "Failed YARN application kill", () -> {
-                yarnClient.killApplication(appId);
-                return null;
-              });
+          revokeSubmittedApplication(launchDeadlineNanos);
+          terminal = stagingDir == null;
         } catch (Exception cleanupFailure) {
           e.addSuppressed(cleanupFailure);
         }
       }
       callbackToken = null;
       commandToken = null;
-      notifyTermination();
+      if (terminal) {
+        markProviderIdentityTerminal();
+        notifyTermination();
+      } else {
+        notifyRetirementPending();
+      }
       throw new IOException(e);
     } finally {
       if (stagingDir != null) {
@@ -920,6 +923,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         isYarnAppRunning.set(false);
         markProviderIdentityTerminal();
         notifyTermination();
+      } else {
+        notifyRetirementPending();
       }
     }
   }
@@ -1009,8 +1014,9 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
           || state == YarnApplicationState.RUNNING;
       if (!running) {
         isYarnAppRunning.set(false);
-        markProviderIdentityTerminal();
-        notifyTermination();
+        // A terminal application report proves the app stopped, but staging and client resources
+        // still belong to the admitted incarnation. Let stop() reconcile them before tombstoning.
+        notifyRetirementPending();
       }
       return running;
     } catch (Exception e) {

@@ -354,36 +354,27 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     } catch (ProviderOperationDeadline.CapacityExhaustedException e) {
       // The executor rejected createContainer before the provider call began. Restore the
       // pre-submission state so cleanup can prove that no container needs reconciliation.
+      boolean terminal;
       if (StringUtils.isBlank(containerId)) {
         containerCreationSubmitted = false;
         markProviderIdentityTerminal();
+        terminal = true;
       } else {
-        cleanupContainerQuietly(launchDeadlineNanos);
+        terminal = cleanupContainerQuietly(launchDeadlineNanos);
       }
-      callbackToken = null;
-      commandToken = null;
-      notifyTermination();
+      publishLaunchCleanup(terminal);
       throw e;
     } catch (ProviderOperationDeadline.PendingOperationException e) {
       if (StringUtils.isBlank(containerId)) {
         pendingContainerCreation = e;
       }
-      cleanupContainerQuietly(launchDeadlineNanos);
-      callbackToken = null;
-      commandToken = null;
-      notifyTermination();
+      publishLaunchCleanup(cleanupContainerQuietly(launchDeadlineNanos));
       throw e;
     } catch (IOException e) {
-      cleanupContainerQuietly(launchDeadlineNanos);
-      callbackToken = null;
-      commandToken = null;
-      notifyTermination();
+      publishLaunchCleanup(cleanupContainerQuietly(launchDeadlineNanos));
       throw e;
     } catch (RuntimeException e) {
-      cleanupContainerQuietly(launchDeadlineNanos);
-      callbackToken = null;
-      commandToken = null;
-      notifyTermination();
+      publishLaunchCleanup(cleanupContainerQuietly(launchDeadlineNanos));
       throw e;
     }
 
@@ -582,7 +573,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
   }
 
   // Best-effort removal of a container that was (partially) created during start().
-  private void cleanupContainerQuietly(long deadlineNanos) {
+  private boolean cleanupContainerQuietly(long deadlineNanos) {
     boolean terminal = false;
     try {
       retireExactContainer(deadlineNanos, "Failed Docker launch");
@@ -592,6 +583,17 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     }
     if (terminal) {
       markProviderIdentityTerminal();
+    }
+    return terminal;
+  }
+
+  private void publishLaunchCleanup(boolean terminal) {
+    callbackToken = null;
+    commandToken = null;
+    if (terminal) {
+      notifyTermination();
+    } else {
+      notifyRetirementPending();
     }
   }
 
@@ -705,7 +707,9 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       ContainerState state = info.state();
       boolean alive = Boolean.TRUE.equals(state.running()) || Boolean.TRUE.equals(state.paused());
       if (!alive && dockerStarted.get()) {
-        notifyTermination();
+        // An exited container is still an allocated provider resource. Preserve the exact receipt
+        // until bounded cleanup removes it and only that cleanup publishes terminal state.
+        notifyRetirementPending();
       }
       return alive;
     } catch (InterruptedException e) {
@@ -721,7 +725,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
   public boolean isRunning() {
     boolean running = RemoteInterpreterUtils.checkIfRemoteEndpointAccessible(getHost(), getPort());
     if (!running && dockerStarted.get() && !isAlive()) {
-      notifyTermination();
+      notifyRetirementPending();
     }
     return running;
   }

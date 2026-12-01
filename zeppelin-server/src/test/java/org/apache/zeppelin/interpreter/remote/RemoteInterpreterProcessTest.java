@@ -74,6 +74,18 @@ class RemoteInterpreterProcessTest {
   }
 
   @Test
+  void terminalListenerRunsOutsideProcessMonitor() {
+    TestRemoteInterpreterProcess process = new TestRemoteInterpreterProcess();
+    AtomicBoolean heldProcessMonitor = new AtomicBoolean(true);
+    process.setTerminationListener(
+        () -> heldProcessMonitor.set(Thread.holdsLock(process)));
+
+    process.terminate();
+
+    assertFalse(heldProcessMonitor.get());
+  }
+
+  @Test
   void pendingRetirementPreservesListenerForLaterTerminalProof() {
     TestRemoteInterpreterProcess process = new TestRemoteInterpreterProcess();
     AtomicInteger notifications = new AtomicInteger();
@@ -83,6 +95,7 @@ class RemoteInterpreterProcessTest {
     process.retirementPending();
     assertEquals(1, notifications.get());
     assertNull(process.getCommandToken());
+    assertTrue(process.isProviderRetirementPending());
 
     process.terminate();
     process.terminate();
@@ -108,6 +121,7 @@ class RemoteInterpreterProcessTest {
       return RETURNS_DEFAULTS.answer(invocation);
     });
     process.setWindowsCompatibilityLauncherForTesting(launcher);
+    assertTrue(process.isProviderRetirementPending());
 
     assertThrows(UncheckedIOException.class, process::stop);
     assertTrue(process.isProviderRetirementPending());
@@ -132,6 +146,12 @@ class RemoteInterpreterProcessTest {
         "init", ZeppelinConfiguration.class));
     assertNotNull(RemoteInterpreterProcess.class.getMethod(
         "init", ZeppelinConfiguration.class, Map.class));
+  }
+
+  @Test
+  void existingProcessStartRetainsReleasedNoCheckedExceptionSignature() throws Exception {
+    assertEquals(0, RemoteInterpreterRunningProcess.class
+        .getMethod("start", String.class).getExceptionTypes().length);
   }
 
   @Test

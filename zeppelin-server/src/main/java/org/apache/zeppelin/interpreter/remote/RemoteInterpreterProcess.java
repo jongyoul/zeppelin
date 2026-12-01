@@ -339,20 +339,33 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     return startTimeMs;
   }
 
-  public synchronized void setTerminationListener(Runnable terminationListener) {
-    this.terminationListener = terminationListener;
-    if (terminated) {
-      terminationListener.run();
+  public void setTerminationListener(Runnable terminationListener) {
+    Runnable notify = null;
+    synchronized (this) {
+      this.terminationListener = terminationListener;
+      if (terminated) {
+        notify = terminationListener;
+      }
+    }
+    if (notify != null) {
+      notify.run();
     }
   }
 
-  protected synchronized void notifyTermination() {
-    if (!terminated) {
+  protected void notifyTermination() {
+    Runnable listener = null;
+    synchronized (this) {
+      if (terminated) {
+        return;
+      }
       terminated = true;
       commandToken = null;
       close();
-      terminationListener.run();
+      listener = terminationListener;
     }
+    // Termination listeners enter the managed-group and callback-server lifecycle locks. Never
+    // invoke one while holding the process monitor; registration uses the reverse lock order.
+    listener.run();
   }
 
   /**
@@ -365,6 +378,7 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
       if (terminated) {
         return;
       }
+      providerRetirementPending = true;
       commandToken = null;
       close();
       listener = terminationListener;

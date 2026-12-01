@@ -206,10 +206,8 @@ must not be described as release-ready until maintainers choose a portable conta
 approve a separately reviewed compatibility policy. Ordinary Standard, Spark, and Flink behavior
 must not be silently narrowed as a substitute for that decision. Existing-process attachment also
 needs its own provider-issued incarnation and retirement locator; a local host locator cannot be
-silently substituted for an externally managed process. The current attachment path therefore
-keeps its recovery record after disconnect or shutdown instead of claiming that the external
-supervisor reached terminal state; replacement remains blocked pending an approved supervisor
-contract.
+silently substituted for an externally managed process. Until that supervisor contract exists,
+existing-process attachment fails capability preflight before launcher or credential side effects.
 
 The authenticated IPC default uses `perUser=isolated` and `perNote=shared`. Notebook code is
 untrusted and can inspect private application objects in its interpreter JVM, so a shared or
@@ -223,15 +221,24 @@ receive a synchronous registration acknowledgement before initialization or note
 released. The server binds that credential to the exact managed group and process objects, not to a
 reusable group name, and refuses to issue an execution lease for a different principal. Paragraph
 callbacks use a separate short-lived execution lease containing the
-exact principal, session, note and paragraph incarnations, ACL revision, and allowed callback
-classes. Queued paragraph and server-local resource targets are rechecked as the same objects at
+exact principal, session-list object, note and paragraph incarnations, ACL revision, and allowed
+callback classes. Removing and recreating the same session ID cannot revive an old lease. Queued
+paragraph and server-local resource targets are rechecked as the same objects at
 final use; a remote resource remains bound to the exact owning process incarnation.
+
+Interpreter helpers that create child threads inherit the current execution context so supported
+asynchronous output paths continue to work. Those threads resolve only the exact live execution
+binding; completion removes the binding and closes its transport. Global Angular objects are scoped
+to that principal's interpreter group, and callback-driven UI updates are sent only to that user for
+readable notes using the same group.
 
 On Windows, ordinary interpreters continue to use `bin/interpreter.cmd`. Bootstrap credentials are
 delivered through owner-only ACL-protected files and IPC remains authenticated and confidential.
 Explicit pre-release process reservation and durable restart retirement are unavailable until a
 Windows supervisor adapter can attest the actual interpreter incarnation and its containment; those
-features fail closed rather than treating the batch launcher PID as the interpreter identity.
+features fail closed rather than treating the batch launcher PID as the interpreter identity. The
+ordinary live launcher is still marked retirement-pending so group close retains it until bounded
+launcher termination completes.
 
 If restart reconciliation cannot verify the original provider authority or cannot prove an exact
 process terminal, Zeppelin preserves the record and blocks a replacement launch. An operator must

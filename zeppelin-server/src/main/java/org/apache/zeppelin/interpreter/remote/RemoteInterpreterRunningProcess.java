@@ -21,6 +21,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Optional;
@@ -98,9 +99,13 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
   }
 
   @Override
-  public void start(String userName) throws IOException {
-    // Persist the operator-attested exact process incarnation before init can authenticate it.
-    admitProviderIdentity();
+  public void start(String userName) {
+    try {
+      // Persist the operator-attested exact process incarnation before init can authenticate it.
+      admitProviderIdentity();
+    } catch (IOException e) {
+      throw new UncheckedIOException("Existing interpreter admission failed", e);
+    }
   }
 
   @Override

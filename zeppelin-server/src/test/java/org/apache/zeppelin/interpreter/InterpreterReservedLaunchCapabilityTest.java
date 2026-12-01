@@ -76,6 +76,25 @@ class InterpreterReservedLaunchCapabilityTest {
   }
 
   @Test
+  void rejectsExistingProcessAttachmentBeforeLauncherOrCredentialSideEffects() {
+    PluginManager pluginManager = mock(PluginManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    InterpreterOption option = new InterpreterOption();
+    option.setExistingProcess(true);
+    InterpreterSetting setting = setting("test", option, pluginManager, eventServer);
+
+    InterpreterLaunchCapability capability =
+        setting.getSecureLaunchCapability(new Properties());
+    assertEquals(InterpreterLaunchCapability.Decision.RELEASE_BLOCKING_PRODUCT_DECISION,
+        capability.getDecision());
+    assertEquals("existing-process-terminal-proof", capability.getCompatibilityFeature());
+    IOException failure = assertThrows(IOException.class,
+        () -> setting.createInterpreterProcess("group", "user", new Properties()));
+    assertTrue(failure.getMessage().contains("existing-process-terminal-proof"));
+    verifyNoInteractions(pluginManager, eventServer);
+  }
+
+  @Test
   void rejectsCrossPrincipalSharedAndScopedJvmBindingsBeforeSideEffects() {
     PluginManager pluginManager = mock(PluginManager.class);
     RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
