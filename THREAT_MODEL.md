@@ -187,8 +187,10 @@ launches similarly persist each provider-returned UID before the next create req
 create name remains a blocker, never deletion authority, even when earlier receipts are exact.
 Generic Kubernetes receipts use provider discovery for the exact GVR and persist the returned UID
 and a bounded SHA-256 commitment to the opaque creation resourceVersion; a Java runtime class name
-is not accepted as provider identity. The complete worst-case bundle is capacity-checked before the
-first create request, so receipt serialization cannot fail only after a provider-side mutation.
+is not accepted as provider identity. Kubernetes-assigned UIDs are limited to 64 characters in the
+receipt contract, accommodating UUID-sized provider identities with a defensible fixed bound. The
+complete worst-case bundle is capacity-checked before the first create request, so receipt
+serialization cannot fail only after a provider-side mutation.
 Admission and exact-identity cleanup have separate bounded worker pools, and exhaustion of either
 one remains fail closed without cancelling an already running provider call.
 

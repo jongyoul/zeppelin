@@ -333,6 +333,8 @@ For a generic custom resource, Zeppelin resolves the exact API group/version, ki
 scope from Kubernetes discovery before it creates any manifest object. The immutable recovery
 receipt then includes that GVR, the provider-returned UID, and a SHA-256 commitment to the opaque
 creation `resourceVersion`; the Java model class name is never used to guess a retirement endpoint.
+Zeppelin accepts Kubernetes-assigned object UIDs up to 64 characters, which covers the UUID-sized
+identities returned by Kubernetes while keeping the durable receipt size bounded.
 Before the first create request, Zeppelin verifies that the complete worst-case receipt bundle,
 including the bootstrap Secret, fits the durable recovery locator. Oversized custom templates fail
 before they create any Kubernetes resource.

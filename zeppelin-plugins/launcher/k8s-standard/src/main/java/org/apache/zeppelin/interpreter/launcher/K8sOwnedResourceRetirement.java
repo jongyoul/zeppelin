@@ -45,7 +45,9 @@ import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 final class K8sOwnedResourceRetirement {
   private static final String LOCATOR_PREFIX = "k8s:";
   private static final String RESOURCE_VERSION_COMMITMENT_PREFIX = "sha256:";
-  private static final String MAXIMUM_PROVIDER_UID = "u".repeat(256);
+  // Kubernetes API servers assign UUID-sized object UIDs. Accepting up to 64 characters leaves
+  // room for provider representation changes while keeping a defensible durable receipt bound.
+  private static final String MAXIMUM_PROVIDER_UID = "u".repeat(64);
   private static final String FIXED_RESOURCE_VERSION_COMMITMENT =
       RESOURCE_VERSION_COMMITMENT_PREFIX + "A".repeat(43);
 
@@ -498,7 +500,7 @@ final class K8sOwnedResourceRetirement {
           || plural == null || !plural.matches("[a-z0-9.-]{1,253}")
           || kind == null || !kind.matches("[A-Za-z][A-Za-z0-9]{0,127}")
           || name == null || !name.matches("[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
-          || uid == null || !uid.matches("[A-Za-z0-9_.-]{1,256}")
+          || uid == null || !uid.matches("[A-Za-z0-9_.-]{1,64}")
           || resourceVersionCommitment == null
           || !resourceVersionCommitment.matches("sha256:[A-Za-z0-9_-]{43}")) {
         throw new IOException("Kubernetes resource identity is incomplete");
