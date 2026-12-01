@@ -169,6 +169,15 @@ replacement while these decisions remain open. A release must either ship each c
 secure provider adapter or record a separately reviewed product decision that narrows release
 scope; operators must not mix server and interpreter versions to bypass it.
 
+Portable local descendant containment is a separate unresolved release boundary. PID birth time,
+process-group membership, and a descendant snapshot do not prove terminal state for a process that
+double-forks and enters a new session. A cgroup-v2 adapter can provide stronger containment only
+when the host explicitly delegates and attests that boundary; it is not a universal prerequisite
+for macOS, Windows, non-systemd Linux, or ordinary containers. Until a portable adapter or an
+explicit compatibility decision exists, this candidate must not claim complete local provider
+terminal proof or release readiness. Existing-process attachment likewise requires a
+provider-issued incarnation and retirement locator rather than reconstruction as a local child.
+
 **Insecure-default ruling (recorded).** The PMC has ruled that every insecure
 §5a default above is a *dev-convenience / by-design* choice, not the supported
 production posture: Zeppelin's stance is "open by default, secure by

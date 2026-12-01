@@ -31,6 +31,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.text.SimpleDateFormat;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
@@ -389,6 +390,16 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
   public <R> R callResourceResponseFunction(
       PooledRemoteClient.RemoteFunction<R, Client> func) {
     return resourceResponseClient.callRemoteFunctionOnce(func);
+  }
+
+  /** Binary-compatible bridge retained for external launcher/plugin callers. */
+  public void init(ZeppelinConfiguration zConf) {
+    init(zConf, getInterpreterGroupId(), Collections.emptyMap());
+  }
+
+  /** Binary-compatible bridge retained for external launcher/plugin callers. */
+  public void init(ZeppelinConfiguration zConf, Map<String, String> overrides) {
+    init(zConf, getInterpreterGroupId(), overrides);
   }
 
   public void init(ZeppelinConfiguration zConf, String interpreterGroupId,

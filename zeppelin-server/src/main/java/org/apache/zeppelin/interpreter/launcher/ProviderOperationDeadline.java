@@ -19,14 +19,60 @@ package org.apache.zeppelin.interpreter.launcher;
 import java.io.IOException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /** Enforces one caller-owned absolute deadline at a blocking provider API boundary. */
 public final class ProviderOperationDeadline {
+  private static final int MAX_PENDING_PROVIDER_OPERATIONS = 32;
+  private static final ThreadFactory PROVIDER_THREADS = runnable -> {
+    Thread thread = new Thread(runnable, "zeppelin-provider-operation");
+    thread.setDaemon(true);
+    return thread;
+  };
+  private static final ExecutorService PROVIDER_OPERATIONS = new ThreadPoolExecutor(
+      0, MAX_PENDING_PROVIDER_OPERATIONS, 60, TimeUnit.SECONDS,
+      new SynchronousQueue<>(), PROVIDER_THREADS, new ThreadPoolExecutor.AbortPolicy());
+
+  /**
+   * A provider call is still running after the caller's bounded wait expired.
+   *
+   * <p>The provider worker is deliberately not interrupted or cancelled: many provider clients do
+   * not make interruption a transaction boundary and may mutate remote state after returning from
+   * the caller's timeout. The holder of this exception must retain the admitted operation identity
+   * and reconcile the eventual result before treating the operation as terminal.</p>
+   */
+  public static final class PendingOperationException extends IOException {
+    private final Future<?> future;
+
+    private PendingOperationException(String message, Future<?> future, Throwable cause) {
+      super(message, cause);
+      this.future = future;
+    }
+
+    public boolean isComplete() {
+      return future.isDone();
+    }
+
+    public Object completedResult() throws IOException {
+      if (!future.isDone()) {
+        throw new IOException("Provider operation is still pending");
+      }
+      try {
+        return future.get();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while reconciling provider operation", e);
+      } catch (ExecutionException e) {
+        throw providerFailure("Pending provider operation", e.getCause());
+      }
+    }
+  }
 
   @FunctionalInterface
   public interface Operation<T> {
@@ -51,36 +97,40 @@ public final class ProviderOperationDeadline {
     if (absoluteDeadlineNanos - System.nanoTime() <= 0) {
       throw new IOException(description + " exceeded its provider deadline");
     }
-    ThreadFactory threads = runnable -> {
-      Thread thread = new Thread(runnable, "zeppelin-provider-deadline");
-      thread.setDaemon(true);
-      return thread;
-    };
-    ExecutorService executor = Executors.newSingleThreadExecutor(threads);
-    Future<T> future = executor.submit(operation::call);
+    Future<T> future;
+    try {
+      future = PROVIDER_OPERATIONS.submit(operation::call);
+    } catch (RejectedExecutionException e) {
+      throw new IOException("Provider operation capacity is exhausted", e);
+    }
     try {
       long remainingNanos = absoluteDeadlineNanos - System.nanoTime();
       if (remainingNanos <= 0) {
-        future.cancel(true);
-        throw new IOException(description + " exceeded its provider deadline");
+        throw pending(description, future, null);
       }
       return future.get(remainingNanos, TimeUnit.NANOSECONDS);
     } catch (TimeoutException e) {
-      future.cancel(true);
-      throw new IOException(description + " exceeded its provider deadline", e);
+      throw pending(description, future, e);
     } catch (InterruptedException e) {
-      future.cancel(true);
       Thread.currentThread().interrupt();
-      throw new IOException("Interrupted during " + description, e);
+      throw pending(description, future, e);
     } catch (ExecutionException e) {
-      Throwable cause = e.getCause();
-      if (cause instanceof IOException) {
-        throw (IOException) cause;
-      }
-      throw new IOException(description + " failed", cause);
-    } finally {
-      executor.shutdownNow();
+      throw providerFailure(description, e.getCause());
     }
+  }
+
+  private static PendingOperationException pending(String description,
+                                                    Future<?> future,
+                                                    Throwable cause) {
+    return new PendingOperationException(
+        description + " remains pending after its provider deadline", future, cause);
+  }
+
+  private static IOException providerFailure(String description, Throwable cause) {
+    if (cause instanceof IOException) {
+      return (IOException) cause;
+    }
+    return new IOException(description + " failed", cause);
   }
 
   public static void run(long absoluteDeadlineNanos,

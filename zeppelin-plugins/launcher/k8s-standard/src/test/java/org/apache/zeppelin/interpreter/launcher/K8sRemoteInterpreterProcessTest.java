@@ -34,6 +34,7 @@ import java.net.URL;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
@@ -48,7 +49,10 @@ import org.junit.jupiter.api.Test;
 
 import io.fabric8.kubernetes.api.model.NamespaceBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.PodBuilder;
 import io.fabric8.kubernetes.api.model.PodStatus;
+import io.fabric8.kubernetes.api.model.Service;
+import io.fabric8.kubernetes.api.model.ServiceBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
 
@@ -63,6 +67,80 @@ class K8sRemoteInterpreterProcessTest {
   private static void addBootstrapCredentials(Map<String, String> envs) {
     envs.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV, CALLBACK_TOKEN);
     envs.put(InterpreterRpcSasl.COMMAND_TOKEN_ENV, COMMAND_TOKEN);
+  }
+
+  @Test
+  void exactResourceBundleRetiresOnlyProviderReturnedUids() throws Exception {
+    ensureProviderNamespace();
+    Pod pod = client.pods().inNamespace("default").resource(new PodBuilder()
+        .withNewMetadata().withName("exact-pod").withNamespace("default").endMetadata()
+        .withNewSpec().withServiceAccountName("default").endSpec()
+        .build()).create();
+    Service service = client.services().inNamespace("default").resource(new ServiceBuilder()
+        .withNewMetadata().withName("exact-service").withNamespace("default").endMetadata()
+        .withNewSpec().endSpec()
+        .build()).create();
+    String locator = K8sOwnedResourceRetirement.exactLocator(
+        "default", "exact-pod", pod.getMetadata().getUid(), "default",
+        List.of(pod, service));
+
+    K8sOwnedResourceRetirement.retire(
+        client, locator, System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+
+    assertNull(client.pods().inNamespace("default").withName("exact-pod").get());
+    assertNull(client.services().inNamespace("default").withName("exact-service").get());
+  }
+
+  @Test
+  void provisionalKubernetesNameNeverAuthorizesRecoveryDeletion() throws Exception {
+    ensureProviderNamespace();
+    Pod foreign = client.pods().inNamespace("default").resource(new PodBuilder()
+        .withNewMetadata().withName("foreign-pod").withNamespace("default").endMetadata()
+        .withNewSpec().withServiceAccountName("default").endSpec()
+        .build()).create();
+    ZeppelinConfiguration conf = ZeppelinConfiguration.load();
+    K8sStandardInterpreterLauncher launcher =
+        new K8sStandardInterpreterLauncher(conf, null, client);
+    String incarnation = "11111111-1111-1111-1111-111111111111";
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.KUBERNETES_POD,
+        "group",
+        incarnation,
+        "k8s-name:default:foreign-pod:" + incarnation + ":default",
+        K8sStandardInterpreterLauncher.providerAuthority(client, "default"));
+
+    assertThrows(IOException.class, () -> launcher.retireRecoveredProcess(
+        identity, System.nanoTime() + TimeUnit.SECONDS.toNanos(1)));
+
+    assertEquals(foreign.getMetadata().getUid(), client.pods().inNamespace("default")
+        .withName("foreign-pod").get().getMetadata().getUid());
+  }
+
+  @Test
+  void exactBundleDoesNotDeleteANameReplacementWithAnotherUid() throws Exception {
+    ensureProviderNamespace();
+    Pod pod = client.pods().inNamespace("default").resource(new PodBuilder()
+        .withNewMetadata().withName("owned-pod").withNamespace("default").endMetadata()
+        .withNewSpec().withServiceAccountName("default").endSpec()
+        .build()).create();
+    Service original = client.services().inNamespace("default").resource(new ServiceBuilder()
+        .withNewMetadata().withName("replaceable-service").withNamespace("default").endMetadata()
+        .withNewSpec().endSpec()
+        .build()).create();
+    String locator = K8sOwnedResourceRetirement.exactLocator(
+        "default", "owned-pod", pod.getMetadata().getUid(), "default",
+        List.of(pod, original));
+    client.services().inNamespace("default").withName("replaceable-service").delete();
+    Service replacement = client.services().inNamespace("default").resource(new ServiceBuilder()
+        .withNewMetadata().withName("replaceable-service").withNamespace("default").endMetadata()
+        .withNewSpec().endSpec()
+        .build()).create();
+
+    K8sOwnedResourceRetirement.retire(
+        client, locator, System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+
+    assertEquals(replacement.getMetadata().getUid(), client.services().inNamespace("default")
+        .withName("replaceable-service").get().getMetadata().getUid());
   }
 
   @Test
@@ -565,8 +643,9 @@ class K8sRemoteInterpreterProcessTest {
         "zeppelin.server.service", 12320, false, "spark-container:1.0",
         10000, 10, false, true);
     intp.setProviderIdentityAdmission(admitted -> {
-      assertTrue(admitted.getProviderIdentity().startsWith("k8s:default:"));
-      throw new IOException("simulated durable storage failure");
+      if (admitted.getProviderIdentity().startsWith("k8s:default:")) {
+        throw new IOException("simulated durable storage failure");
+      }
     });
 
     assertThrows(IOException.class, () -> intp.start("TestUser"));

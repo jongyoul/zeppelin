@@ -31,7 +31,6 @@ import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.lang.reflect.Field;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,7 +51,6 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -90,13 +88,34 @@ class DockerInterpreterProcessTest {
 
   // Stubs docker.inspectContainer(...).state() and returns the ContainerState mock
   // so each test can set running/paused/oomKilled/exitCode as needed.
-  private ContainerState stubContainerState(DockerClient mockDocker) throws Exception {
+  private ContainerState stubContainerState(
+      DockerInterpreterProcess intp, DockerClient mockDocker) throws Exception {
+    return stubOwnedContainerInfo(intp, mockDocker, true);
+  }
+
+  private ContainerState stubOwnedContainerInfo(
+      DockerInterpreterProcess intp, DockerClient mockDocker, boolean installContainerId)
+      throws Exception {
     ContainerInfo info = mock(ContainerInfo.class);
+    ContainerConfig config = mock(ContainerConfig.class);
     ContainerState state = mock(ContainerState.class);
     when(mockDocker.inspectContainer(anyString())).thenReturn(info);
     when(info.id()).thenReturn(CONTAINER_ID);
+    when(info.config()).thenReturn(config);
+    when(config.labels()).thenReturn(Map.of(
+        DockerInterpreterProcess.INCARNATION_LABEL, intp.getIncarnationId(),
+        DockerInterpreterProcess.GROUP_LABEL, "test_intp_group"));
     when(info.state()).thenReturn(state);
+    if (installContainerId) {
+      setContainerId(intp, CONTAINER_ID);
+    }
     return state;
+  }
+
+  private void setContainerId(DockerInterpreterProcess intp, String value) throws Exception {
+    Field containerId = DockerInterpreterProcess.class.getDeclaredField("containerId");
+    containerId.setAccessible(true);
+    containerId.set(intp, value);
   }
 
   private void stubDaemonIdentity(DockerClient mockDocker) throws Exception {
@@ -105,20 +124,20 @@ class DockerInterpreterProcessTest {
     when(mockDocker.info()).thenReturn(info);
   }
 
-  // #1: stop() must always close the DockerClient, even when killing the container
-  // fails, so the underlying HTTP socket / file descriptors are never leaked.
   @Test
-  void stop_alwaysClosesDockerClient_evenWhenKillContainerFails() throws Exception {
+  void stopPreservesClientForRetryWhenExactContainerKillFails() throws Exception {
     DockerInterpreterProcess intp = newProcess();
     DockerClient mockDocker = mock(DockerClient.class);
     AtomicInteger terminations = new AtomicInteger();
     intp.setTerminationListener(terminations::incrementAndGet);
     intp.docker = mockDocker;
-    doThrow(new RuntimeException("unexpected")).when(mockDocker).killContainer(anyString());
+    stubContainerState(intp, mockDocker);
+    doThrow(new DockerException("retryable")).when(mockDocker).killContainer(CONTAINER_ID);
+    doThrow(new DockerException("retryable")).when(mockDocker).removeContainer(CONTAINER_ID);
 
-    assertThrows(RuntimeException.class, intp::stop);
+    intp.stop();
 
-    verify(mockDocker, times(1)).close();
+    verify(mockDocker, never()).close();
     assertEquals(1, terminations.get());
   }
 
@@ -128,13 +147,15 @@ class DockerInterpreterProcessTest {
     DockerClient mockDocker = mock(DockerClient.class);
     doReturn(mockDocker).when(intp).createDockerClient(anyString(), anyLong());
     stubDaemonIdentity(mockDocker);
-    when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
         .thenReturn(ContainerCreation.builder().id(CONTAINER_ID).build());
     intp.setProviderIdentityAdmission(admitted -> {
-      assertEquals("docker:" + CONTAINER_ID, admitted.getProviderIdentity());
-      throw new IOException("simulated durable storage failure");
+      if (admitted.getProviderIdentity().startsWith("docker:")) {
+        assertEquals("docker:" + CONTAINER_ID, admitted.getProviderIdentity());
+        throw new IOException("simulated durable storage failure");
+      }
     });
+    stubOwnedContainerInfo(intp, mockDocker, false);
 
     assertThrows(IOException.class, () -> intp.start("user1"));
 
@@ -153,9 +174,9 @@ class DockerInterpreterProcessTest {
     doReturn(mockDocker).when(intp).createDockerClient(anyString(), anyLong());
     stubDaemonIdentity(mockDocker);
 
-    when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
         .thenReturn(ContainerCreation.builder().id(CONTAINER_ID).build());
+    stubOwnedContainerInfo(intp, mockDocker, false);
     // Container is created and started, then preparation (the first exec) fails.
     doThrow(new DockerException("exec failed"))
         .when(mockDocker).execCreate(anyString(), any(String[].class), any());
@@ -175,9 +196,9 @@ class DockerInterpreterProcessTest {
     doReturn(mockDocker).when(intp).createDockerClient(anyString(), anyLong());
     stubDaemonIdentity(mockDocker);
 
-    when(mockDocker.listContainers(any())).thenReturn(Collections.emptyList());
     when(mockDocker.createContainer(any(ContainerConfig.class), anyString()))
         .thenReturn(ContainerCreation.builder().id(CONTAINER_ID).build());
+    stubOwnedContainerInfo(intp, mockDocker, false);
     // Container is created and started, then preparation (the first exec) fails.
     doThrow(new DockerException("exec failed"))
         .when(mockDocker).execCreate(anyString(), any(String[].class), any());
@@ -198,7 +219,7 @@ class DockerInterpreterProcessTest {
     DockerInterpreterProcess intp = newProcess();
     DockerClient mockDocker = mock(DockerClient.class);
     intp.docker = mockDocker;
-    ContainerState state = stubContainerState(mockDocker);
+    ContainerState state = stubContainerState(intp, mockDocker);
     when(state.running()).thenReturn(true);
 
     assertTrue(intp.isAlive());
@@ -209,7 +230,7 @@ class DockerInterpreterProcessTest {
     DockerInterpreterProcess intp = newProcess();
     DockerClient mockDocker = mock(DockerClient.class);
     intp.docker = mockDocker;
-    ContainerState state = stubContainerState(mockDocker);
+    ContainerState state = stubContainerState(intp, mockDocker);
     when(state.running()).thenReturn(false);
 
     assertFalse(intp.isAlive());
@@ -220,15 +241,18 @@ class DockerInterpreterProcessTest {
     DockerInterpreterProcess intp = spy(newProcess());
     DockerClient mockDocker = mock(DockerClient.class);
     ContainerInfo info = mock(ContainerInfo.class);
+    ContainerConfig config = mock(ContainerConfig.class);
     ContainerState state = mock(ContainerState.class);
     intp.docker = mockDocker;
     when(mockDocker.inspectContainer(anyString())).thenReturn(info);
+    when(info.config()).thenReturn(config);
+    when(config.labels()).thenReturn(Map.of(
+        DockerInterpreterProcess.INCARNATION_LABEL, intp.getIncarnationId(),
+        DockerInterpreterProcess.GROUP_LABEL, "test_intp_group"));
     when(info.state()).thenReturn(state);
     when(state.running()).thenReturn(true);
     when(info.id()).thenReturn("original-id", "replacement-id");
-    Field containerId = DockerInterpreterProcess.class.getDeclaredField("containerId");
-    containerId.setAccessible(true);
-    containerId.set(intp, "original-id");
+    setContainerId(intp, "original-id");
     doReturn(true).when(intp).isAuthenticatedCommandEndpointCurrent();
 
     assertTrue(intp.isProviderIdentityCurrent("docker:original-id"));
@@ -277,11 +301,34 @@ class DockerInterpreterProcessTest {
   }
 
   @Test
+  void provisionalContainerNameNeverAuthorizesRecoveryDeletion() throws Exception {
+    DockerInterpreterLauncher launcher = spy(new DockerInterpreterLauncher(zConf, null));
+    DockerClient client = mock(DockerClient.class);
+    stubDaemonIdentity(client);
+    doReturn(client).when(launcher).createDockerClient(anyLong());
+    String incarnation = "11111111-1111-1111-1111-111111111111";
+    String authority = DockerInterpreterLauncher.providerAuthority(client, zConf);
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.DOCKER_CONTAINER,
+        "group",
+        incarnation,
+        "docker-name:group-" + incarnation + ":" + incarnation,
+        authority);
+
+    assertThrows(IOException.class, () -> launcher.retireRecoveredProcess(
+        identity, System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(1)));
+
+    verify(client, never()).inspectContainer(anyString());
+    verify(client, never()).killContainer(anyString());
+    verify(client, never()).removeContainer(anyString());
+  }
+
+  @Test
   void getErrorMessage_reportsOomKilled() throws Exception {
     DockerInterpreterProcess intp = newProcess();
     DockerClient mockDocker = mock(DockerClient.class);
     intp.docker = mockDocker;
-    ContainerState state = stubContainerState(mockDocker);
+    ContainerState state = stubContainerState(intp, mockDocker);
     when(state.oomKilled()).thenReturn(true);
     when(state.exitCode()).thenReturn(137L);
 

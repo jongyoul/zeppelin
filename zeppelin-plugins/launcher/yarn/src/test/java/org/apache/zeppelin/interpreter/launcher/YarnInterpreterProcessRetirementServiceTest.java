@@ -19,7 +19,11 @@ package org.apache.zeppelin.interpreter.launcher;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.yarn.api.records.ApplicationId;
+import org.apache.hadoop.yarn.api.records.ApplicationReport;
+import org.apache.hadoop.yarn.api.records.YarnApplicationState;
 import org.apache.hadoop.yarn.client.api.YarnClient;
 import org.apache.hadoop.yarn.conf.YarnConfiguration;
 import org.apache.hadoop.yarn.exceptions.ApplicationNotFoundException;
@@ -31,8 +35,42 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class YarnInterpreterProcessRetirementServiceTest {
+
+  @Test
+  void providerAssignedSubmittingApplicationIdIsRetiredWithoutGuessingAttempt() throws Exception {
+    YarnClient client = mock(YarnClient.class);
+    ApplicationId applicationId = ApplicationId.newInstance(123L, 1);
+    ApplicationReport running = mock(ApplicationReport.class);
+    ApplicationReport killed = mock(ApplicationReport.class);
+    FileSystem fileSystem = mock(FileSystem.class);
+    when(running.getYarnApplicationState()).thenReturn(YarnApplicationState.ACCEPTED);
+    when(killed.getYarnApplicationState()).thenReturn(YarnApplicationState.KILLED);
+    when(client.getApplicationReport(applicationId)).thenReturn(running, killed);
+    Path home = new Path("hdfs://cluster/user/zeppelin");
+    when(fileSystem.getHomeDirectory()).thenReturn(home);
+    when(fileSystem.delete(new Path(home + "/.zeppelinStaging", applicationId.toString()), true))
+        .thenReturn(true);
+    YarnConfiguration configuration = new YarnConfiguration();
+    String authority = InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION, "cluster-a");
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION,
+        "group",
+        "11111111-1111-1111-1111-111111111111",
+        "yarn-submitting:application_123_0001",
+        authority);
+    YarnInterpreterProcessRetirementService service =
+        new YarnInterpreterProcessRetirementService(() -> client, ignored -> fileSystem);
+
+    service.retire(identity, System.nanoTime() + TimeUnit.SECONDS.toNanos(1),
+        configuration, authority);
+
+    verify(client).killApplication(applicationId);
+    verify(client).stop();
+  }
 
   @Test
   void applicationNotFoundIsUnknownRatherThanAuthoritativeTerminalProof() throws Exception {

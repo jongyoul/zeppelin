@@ -54,7 +54,6 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
   private final ZeppelinConfiguration zConf;
   private volatile long lastUsedTimeInMillis = System.currentTimeMillis();
   private volatile boolean launchingInterpreterProcess;
-  private boolean providerRetirementAttempted;
   private ProcessState processState = ProcessState.EMPTY;
 
   /**
@@ -81,8 +80,16 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
         if (remoteInterpreterProcess != null
             && processState == ProcessState.RETIREMENT_PENDING) {
           if (remoteInterpreterProcess.isProviderRetirementPending()) {
-            throw new IOException(
-                "Previous interpreter launch retirement remains pending");
+            try {
+              // A fresh user attempt supplies a fresh bounded reconciliation budget while keeping
+              // the original admitted provider identity. Never return the failed cached process.
+              remoteInterpreterProcess.stop();
+            } catch (RuntimeException e) {
+              LOGGER.warn("Interpreter provider retirement retry remains pending", e);
+            }
+          }
+          if (remoteInterpreterProcess.isProviderRetirementPending()) {
+            throw new IOException("Previous interpreter launch retirement remains pending");
           }
           // A later authoritative provider notification may complete retirement. Persist that
           // terminal snapshot before allowing the next launch attempt; never return the dead
@@ -91,7 +98,6 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
               .onInterpreterClientStop(remoteInterpreterProcess);
           remoteInterpreterProcess = null;
           processState = ProcessState.EMPTY;
-          providerRetirementAttempted = false;
         }
         if (remoteInterpreterProcess == null) {
           launchingInterpreterProcess = true;
@@ -115,9 +121,9 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
             } catch (IOException | RuntimeException e) {
               if (startCompleted && remoteInterpreterProcess.isProviderRetirementPending()) {
                 try {
-                  // A post-admission init/checkpoint failure owns exactly one cleanup attempt.
-                  // A start() failure is cleaned by the provider's own launch state machine and
-                  // is deliberately not stopped a second time here.
+                  // A post-admission init/checkpoint failure owns this bounded cleanup attempt.
+                  // Later user or close attempts may retry the same admitted provider identity.
+                  // A start() failure is first handled by the provider's launch state machine.
                   remoteInterpreterProcess.stop();
                 } catch (RuntimeException retirementFailure) {
                   e.addSuppressed(retirementFailure);
@@ -134,7 +140,6 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
                 processState = ProcessState.EMPTY;
               } else {
                 processState = ProcessState.RETIREMENT_PENDING;
-                providerRetirementAttempted = true;
               }
             } else {
               processState = ProcessState.EMPTY;
@@ -230,11 +235,6 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
             .getInterpreterSettingManager().getInterpreterEventServer();
         String callbackToken = eventServer.getCallbackToken(id);
         if (process.isProviderRetirementPending()) {
-          if (providerRetirementAttempted) {
-            LOGGER.warn("Preserve interpreter group {} after exhausted retirement budget", id);
-            return;
-          }
-          providerRetirementAttempted = true;
           try {
             process.stop();
           } catch (RuntimeException e) {

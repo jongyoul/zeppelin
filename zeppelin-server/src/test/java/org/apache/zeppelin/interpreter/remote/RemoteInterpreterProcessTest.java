@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -71,6 +72,14 @@ class RemoteInterpreterProcessTest {
 
     assertNull(process.getProviderIdentity());
     assertFalse(process.isProviderIdentityCurrent("incarnation-only"));
+  }
+
+  @Test
+  void previousInitOverloadsRemainBinaryVisible() throws Exception {
+    assertNotNull(RemoteInterpreterProcess.class.getMethod(
+        "init", ZeppelinConfiguration.class));
+    assertNotNull(RemoteInterpreterProcess.class.getMethod(
+        "init", ZeppelinConfiguration.class, Map.class));
   }
 
   @Test

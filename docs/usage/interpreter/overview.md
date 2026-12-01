@@ -197,10 +197,27 @@ the upgrade. Do not rely on `bin/stop-interpreter.sh` as a replacement for a cle
 shutdown: it is an operator cleanup tool that uses the same durable provider records and also
 fails closed when terminal state cannot be proved.
 
+The portable local-process retirement contract is still an unresolved release boundary. A POSIX
+process group plus a snapshot of descendants cannot prove that a notebook process did not
+double-fork, call `setsid`, and escape that group. Requiring cgroup v2 globally would also break
+supported macOS, Windows, non-systemd, and non-delegated-container deployments. Therefore cgroup
+containment may only be added as an explicitly attested optional provider adapter; this candidate
+must not be described as release-ready until maintainers choose a portable containment contract or
+approve a separately reviewed compatibility policy. Ordinary Standard, Spark, and Flink behavior
+must not be silently narrowed as a substitute for that decision. Existing-process attachment also
+needs its own provider-issued incarnation and retirement locator; a local host locator cannot be
+silently substituted for an externally managed process.
+
 If restart reconciliation cannot verify the original provider authority or cannot prove an exact
 process terminal, Zeppelin preserves the record and blocks a replacement launch. An operator must
 restore access to the original provider and retry reconciliation rather than deleting the record
 while the process may still be live.
+
+Provider-operation timeouts mean `UNKNOWN` or `PENDING`, not cancellation. Docker container names
+and Kubernetes names or labels are durable blockers only; they are never deletion authority. A
+replacement is admitted only after the provider call returns an immutable container ID or the full
+set of Kubernetes resource UIDs. If the server restarts before receiving that result, preserve the
+ledger and reconcile through the original provider instead of deleting a same-name resource.
 
 ## Choose Interpreters
 

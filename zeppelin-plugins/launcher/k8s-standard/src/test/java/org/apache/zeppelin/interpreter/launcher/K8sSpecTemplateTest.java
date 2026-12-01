@@ -19,13 +19,35 @@ package org.apache.zeppelin.interpreter.launcher;
 import com.google.common.collect.ImmutableMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.Properties;
 
 import org.junit.jupiter.api.Test;
 
 class K8sSpecTemplateTest {
+  @Test
+  void stockServerManifestKeepsRecoveryDurableAndLauncherRbacComplete() throws IOException {
+    Path root = Path.of("").toAbsolutePath();
+    while (root != null && !Files.exists(root.resolve("k8s/zeppelin-server.yaml"))) {
+      root = root.getParent();
+    }
+    assertTrue(root != null, "Unable to locate the repository root");
+    String manifest = Files.readString(root.resolve("k8s/zeppelin-server.yaml"));
+
+    assertTrue(manifest.contains("type: Recreate"));
+    assertTrue(manifest.contains("ZEPPELIN_RECOVERY_DIR: /opt/zeppelin/recovery"));
+    assertTrue(manifest.contains("claimName: zeppelin-interpreter-recovery"));
+    assertTrue(manifest.contains("mountPath: /opt/zeppelin/recovery"));
+    assertTrue(manifest.contains("resources: [\"pods\", \"services\", \"configmaps\", "
+        + "\"serviceaccounts\"]"));
+    assertTrue(manifest.contains("resources: [\"ingresses\"]"));
+  }
+
   @Test
   void testRender() {
     // given template variables

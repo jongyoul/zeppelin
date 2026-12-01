@@ -16,12 +16,13 @@
  */
 package org.apache.zeppelin.interpreter.launcher;
 
-import java.io.IOException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -38,16 +39,32 @@ class ProviderOperationDeadlineTest {
   }
 
   @Test
-  void blockingProviderCallCannotOutliveAbsoluteDeadline() {
-    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100);
+  void timeoutReturnsPendingHandleWithoutCancellingLateProviderMutation() throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(25);
+    CountDownLatch operationStarted = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    long callStarted = System.nanoTime();
 
-    IOException failure = assertThrows(IOException.class, () ->
-        ProviderOperationDeadline.call(deadline, "blocked provider operation", () -> {
-          Thread.sleep(TimeUnit.SECONDS.toMillis(30));
-          return "unexpected";
+    ProviderOperationDeadline.PendingOperationException pending = assertThrows(
+        ProviderOperationDeadline.PendingOperationException.class, () ->
+        ProviderOperationDeadline.call(deadline, "late provider operation", () -> {
+          operationStarted.countDown();
+          release.await();
+          return "late";
         }));
 
-    assertTrue(failure.getMessage().contains("provider deadline"));
+    assertTrue(operationStarted.await(1, TimeUnit.SECONDS));
+    assertTrue(System.nanoTime() - callStarted < TimeUnit.SECONDS.toNanos(1));
+    assertTrue(pending.getMessage().contains("remains pending"));
+    assertFalse(pending.isComplete());
+
+    release.countDown();
+    long completionDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+    while (!pending.isComplete() && System.nanoTime() < completionDeadline) {
+      Thread.yield();
+    }
+    assertTrue(pending.isComplete());
+    assertEquals("late", pending.completedResult());
   }
 
   @Test

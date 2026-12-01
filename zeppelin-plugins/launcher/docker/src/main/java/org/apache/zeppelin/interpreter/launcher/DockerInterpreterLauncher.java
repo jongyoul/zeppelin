@@ -94,23 +94,32 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
   public void retireRecoveredProcess(InterpreterProcessLaunchIdentity identity,
                                      long deadlineNanos) throws IOException {
     if (!InterpreterProcessLaunchIdentity.DOCKER_CONTAINER.equals(identity.getProvider())
-        || !identity.getLocator().matches("docker:[0-9a-f]{12,64}")) {
+        || !InterpreterProcessLaunchIdentity.isValidLocator(
+            identity.getProvider(), identity.getLocator())) {
       super.retireRecoveredProcess(identity, deadlineNanos);
       return;
     }
-    String containerId = identity.getLocator().substring("docker:".length());
+    String containerId = identity.getLocator().startsWith("docker:")
+        ? identity.getLocator().substring("docker:".length()) : null;
     DockerClient client = createDockerClient(deadlineNanos);
     try {
       requireProviderAuthority(identity, ProviderOperationDeadline.call(
           deadlineNanos, "Docker provider authority attestation",
           () -> providerAuthority(client, zConf)));
+      if (containerId == null) {
+        // A caller-chosen name and labels are not provider ownership proof. A timed-out create
+        // without its returned container ID remains UNKNOWN and blocks replacement after restart.
+        throw new IOException(
+            "Docker container creation outcome is unknown without a provider-assigned ID");
+      }
+      final String retirementContainerId = containerId;
       IOException lastFailure = null;
       while (System.nanoTime() < deadlineNanos) {
         try {
           ContainerInfo info = ProviderOperationDeadline.call(
               deadlineNanos, "Docker container inspection",
-              () -> client.inspectContainer(containerId));
-          if (!containerId.equals(info.id())) {
+              () -> client.inspectContainer(retirementContainerId));
+          if (!retirementContainerId.equals(info.id())) {
             throw new IOException("Docker interpreter identity was replaced");
           }
         } catch (IOException e) {
@@ -121,7 +130,7 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
         }
         try {
           ProviderOperationDeadline.run(deadlineNanos, "Docker container kill", () -> {
-            client.killContainer(containerId);
+            client.killContainer(retirementContainerId);
             return null;
           });
         } catch (IOException e) {
@@ -132,7 +141,7 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
         }
         try {
           ProviderOperationDeadline.run(deadlineNanos, "Docker container removal", () -> {
-            client.removeContainer(containerId);
+            client.removeContainer(retirementContainerId);
             return null;
           });
         } catch (IOException e) {

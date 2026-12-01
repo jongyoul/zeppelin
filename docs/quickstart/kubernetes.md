@@ -106,7 +106,11 @@ kubectl apply -f zeppelin-server.yaml
 ```
 
 The stock Deployment uses the `Recreate` strategy intentionally. Authenticated interpreter IPC
-does not support overlapping Zeppelin server versions. For an upgrade, first scale the existing
+does not support overlapping Zeppelin server versions. It also mounts the
+`zeppelin-interpreter-recovery` PersistentVolumeClaim at `/opt/zeppelin/recovery`; the server Pod
+will remain Pending until the cluster can provision that durable volume. Do not replace it with an
+`emptyDir`, because interpreter Pods can outlive a server-container restart. For an upgrade, first
+scale the existing
 Deployment to zero and wait until the server Pod and every interpreter Pod have terminated. Then
 apply the new server and interpreter artifacts together and scale back to one replica:
 

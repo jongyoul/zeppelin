@@ -107,6 +107,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private Path stagingDir;
   private Path remoteCredentialPath;
   private Path remoteCredentialReadyPath;
+  private volatile ProviderOperationDeadline.PendingOperationException
+      pendingBootstrapPublication;
 
   // App files are world-wide readable and owner writable -> rw-r--r--
   private static final FsPermission APP_FILE_PERMISSION =
@@ -197,6 +199,12 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
           () -> yarnClient.createApplication());
       final GetNewApplicationResponse appResponse = yarnApplication.getNewApplicationResponse();
       this.appId = appResponse.getApplicationId();
+      providerIdentity = "yarn-submitting:" + appId;
+      setProviderAuthority(providerAuthority);
+      // The ResourceManager-assigned application ID is the durable operation identity. Persist it
+      // before staging or submission so a timed-out submit can be reconciled without guessing from
+      // application names or caller-supplied labels.
+      admitProviderIdentity();
       ApplicationSubmissionContext appContext = yarnApplication.getApplicationSubmissionContext();
       ApplicationSubmissionContext initialContext = appContext;
       appContext = ProviderOperationDeadline.call(
@@ -255,14 +263,17 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       isYarnAppRunning.set(true);
       // Persist the exact non-secret app/attempt locator before credential staging is removed.
       // Only after this succeeds may the waiting container receive its bootstrap credential.
-      markProviderIdentityRetirementPending();
-      setProviderAuthority(providerAuthority);
       admitProviderIdentity();
-      ProviderOperationDeadline.run(
-          launchAdmissionDeadlineNanos, "YARN bootstrap credential publication", () -> {
-            publishBootstrapCredential();
-            return null;
-          });
+      try {
+        ProviderOperationDeadline.run(
+            launchAdmissionDeadlineNanos, "YARN bootstrap credential publication", () -> {
+              publishBootstrapCredential();
+              return null;
+            });
+      } catch (ProviderOperationDeadline.PendingOperationException e) {
+        pendingBootstrapPublication = e;
+        throw e;
+      }
       awaitBootstrapCredentialConsumption(launchAdmissionDeadlineNanos);
     } catch (Exception e) {
       LOGGER.error("Fail to launch yarn interpreter process", e);
@@ -284,13 +295,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     } finally {
       if (stagingDir != null) {
         try {
-          boolean deleted = ProviderOperationDeadline.call(
-              launchDeadlineNanos, "YARN staging revocation",
-              () -> this.fs.delete(stagingDir, true));
-          if (!deleted) {
-            throw new IOException(
-                "YARN credential staging was not durably revoked; application killed");
-          }
+          reconcilePendingBootstrapPublication();
+          revokeStaging(launchDeadlineNanos);
         } catch (IOException e) {
           revokeSubmittedApplication(launchDeadlineNanos);
           throw e;
@@ -318,6 +324,29 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       retireExactApplication(deadlineNanos);
       isYarnAppRunning.set(false);
       markProviderIdentityTerminal();
+    }
+  }
+
+  private void reconcilePendingBootstrapPublication() throws IOException {
+    ProviderOperationDeadline.PendingOperationException pending = pendingBootstrapPublication;
+    if (pending == null) {
+      return;
+    }
+    if (!pending.isComplete()) {
+      throw new IOException("YARN bootstrap credential publication remains pending");
+    }
+    pending.completedResult();
+    pendingBootstrapPublication = null;
+  }
+
+  private void revokeStaging(long deadlineNanos) throws IOException {
+    ProviderOperationDeadline.call(
+        deadlineNanos, "YARN staging revocation", () -> this.fs.delete(stagingDir, true));
+    boolean remains = ProviderOperationDeadline.call(
+        deadlineNanos, "YARN staging revocation verification", () -> this.fs.exists(stagingDir));
+    if (remains) {
+      throw new IOException(
+          "YARN credential staging was not durably revoked; application remains blocked");
     }
   }
 
@@ -870,8 +899,15 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       if (appId != null) {
         retireExactApplication(retirementDeadlineNanos);
       }
+      reconcilePendingBootstrapPublication();
+      if (stagingDir != null) {
+        revokeStaging(retirementDeadlineNanos);
+      }
+      ProviderOperationDeadline.run(retirementDeadlineNanos, "YARN client shutdown", () -> {
+        yarnClient.stop();
+        return null;
+      });
       terminal = true;
-      yarnClient.stop();
       LOGGER.info("Remote process terminated");
     } catch (IOException e) {
       throw new IllegalStateException(
@@ -900,7 +936,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
           return;
         }
         String observed = providerIdentity(report);
-        if (!StringUtils.equals(providerIdentity, observed)) {
+        if (!providerIdentity.startsWith("yarn-submitting:")
+            && !StringUtils.equals(providerIdentity, observed)) {
           throw new IOException("YARN application attempt identity was replaced");
         }
         ProviderOperationDeadline.run(

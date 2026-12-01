@@ -31,6 +31,8 @@ data:
   ZEPPELIN_K8S_SPARK_CONTAINER_IMAGE: spark:3.5.8
   ZEPPELIN_K8S_CONTAINER_IMAGE: zeppelin-interpreter:0.13.0-SNAPSHOT
   ZEPPELIN_HOME: /opt/zeppelin
+  # Durable provider retirement records. The stock Deployment mounts a PVC at this path.
+  ZEPPELIN_RECOVERY_DIR: /opt/zeppelin/recovery
   ZEPPELIN_SERVER_RPC_PORTRANGE: 12320:12320
   # default value of 'master' property for spark interpreter.
   SPARK_MASTER: k8s://https://kubernetes.default.svc
@@ -115,6 +117,9 @@ spec:
           items:
           - key: nginx.conf
             path: nginx.conf
+      - name: interpreter-recovery
+        persistentVolumeClaim:
+          claimName: zeppelin-interpreter-recovery
       containers:
       - name: zeppelin-server
         image: zeppelin-server:0.13.0-SNAPSHOT
@@ -145,6 +150,9 @@ spec:
         envFrom:
         - configMapRef:
             name: zeppelin-server-conf-map
+        volumeMounts:
+        - name: interpreter-recovery
+          mountPath: /opt/zeppelin/recovery
       # volumeMounts:
       #  - name: zeppelin-server-notebook-volume     # configure this to persist notebook
       #    mountPath: /zeppelin/notebook
@@ -209,7 +217,7 @@ metadata:
   name: zeppelin-server-role
 rules:
 - apiGroups: [""]
-  resources: ["pods", "services", "configmaps"]
+  resources: ["pods", "services", "configmaps", "serviceaccounts"]
   verbs: ["create", "get", "update", "patch", "list", "delete", "watch"]
 - apiGroups: [""]
   resources: ["secrets"]
@@ -217,6 +225,9 @@ rules:
 - apiGroups: ["rbac.authorization.k8s.io"]
   resources: ["roles", "rolebindings"]
   verbs: ["bind", "create", "get", "update", "patch", "list", "delete", "watch"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["ingresses"]
+  verbs: ["create", "get", "list", "delete", "watch"]
 ---
 kind: RoleBinding
 apiVersion: rbac.authorization.k8s.io/v1
@@ -254,3 +265,14 @@ roleRef:
   kind: ClusterRole
   name: zeppelin-server-namespace-reader
   apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: zeppelin-interpreter-recovery
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

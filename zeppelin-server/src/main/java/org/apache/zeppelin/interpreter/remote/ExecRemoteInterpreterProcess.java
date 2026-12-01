@@ -429,10 +429,11 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   public void stop() {
     boolean terminal = false;
     InterpreterProcessLauncher launcher = interpreterProcessLauncher;
-    long retirementDeadline = launchState == LaunchState.RETIREMENT_PENDING
-        ? reservedLaunchDeadlineNanos
-        : deadlineAfterMillis(Math.max(
-            getConnectTimeout(), RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500L));
+    // Every explicit reconciliation attempt receives a fresh bounded budget while retaining the
+    // original admitted provider identity. An expired launch budget must not permanently disable
+    // in-process retirement retries.
+    long retirementDeadline = deadlineAfterMillis(Math.max(
+        getConnectTimeout(), RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500L));
     try {
       super.close();
       if (launcher == null) {

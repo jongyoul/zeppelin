@@ -14,6 +14,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+{% if zeppelin.k8s.interpreter.group.name == "spark" %}
+kind: ServiceAccount
+apiVersion: v1
+metadata:
+  name: {{zeppelin.k8s.interpreter.pod.name}}
+  namespace: {{zeppelin.k8s.interpreter.namespace}}
+---
+{% endif %}
 kind: Pod
 apiVersion: v1
 metadata:

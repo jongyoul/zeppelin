@@ -188,13 +188,14 @@ public final class InterpreterProcessLaunchIdentity {
     if (locator.startsWith("local:") || locator.startsWith("local-group:")) {
       return LOCAL_PROCESS;
     }
-    if (locator.startsWith("docker:")) {
+    if (locator.startsWith("docker:") || locator.startsWith("docker-name:")) {
       return DOCKER_CONTAINER;
     }
-    if (locator.startsWith("k8s:")) {
+    if (locator.startsWith("k8s:") || locator.startsWith("k8s-name:")
+        || locator.startsWith("k8s-secret-pending:")) {
       return KUBERNETES_POD;
     }
-    if (locator.startsWith("yarn:")) {
+    if (locator.startsWith("yarn:") || locator.startsWith("yarn-submitting:")) {
       return YARN_APPLICATION;
     }
     return null;
@@ -205,15 +206,24 @@ public final class InterpreterProcessLaunchIdentity {
       return false;
     }
     if (DOCKER_CONTAINER.equals(provider)) {
-      return locator.matches("docker:[0-9a-f]{12,64}");
+      return locator.matches("docker:[0-9a-f]{12,64}")
+          || locator.matches("docker-name:[a-z0-9][a-z0-9_.-]{0,127}:"
+              + "[0-9a-fA-F-]{36}");
     }
     if (KUBERNETES_POD.equals(provider)) {
       return locator.matches("k8s:[a-z0-9.-]{1,253}:[a-z0-9.-]{1,253}:"
-          + "[A-Za-z0-9_.-]{1,256}:[a-z0-9.-]{1,253}");
+          + "[A-Za-z0-9_.-]{1,256}:[a-z0-9.-]{1,253}"
+          + "(?::[A-Za-z0-9_-]{1,1600})?")
+          || locator.matches("k8s-name:[a-z0-9.-]{1,253}:[a-z0-9.-]{1,253}:"
+              + "[0-9a-fA-F-]{36}:[a-z0-9.-]{1,253}")
+          || locator.matches("k8s-secret-pending:[a-z0-9.-]{1,253}:"
+              + "[a-z0-9.-]{1,253}:[A-Za-z0-9_.-]{1,256}:[a-z0-9.-]{1,253}:"
+              + "[A-Za-z0-9_-]{1,1600}");
     }
     if (YARN_APPLICATION.equals(provider)) {
       return locator.matches(
-          "yarn:application_[0-9]+_[0-9]+:appattempt_[0-9]+_[0-9]+_[0-9]+");
+          "yarn:application_[0-9]+_[0-9]+:appattempt_[0-9]+_[0-9]+_[0-9]+")
+          || locator.matches("yarn-submitting:application_[0-9]+_[0-9]+");
     }
     if (!LOCAL_PROCESS.equals(provider)) {
       return false;

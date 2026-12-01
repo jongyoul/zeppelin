@@ -165,7 +165,7 @@ class ManagedInterpreterGroupTest {
   }
 
   @Test
-  void closePreservesGroupAndRecoveryRecordWithoutProviderTerminalProof() throws Exception {
+  void closeRetriesWhilePreservingGroupWithoutProviderTerminalProof() throws Exception {
     InterpreterSetting setting = mock(InterpreterSetting.class);
     InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
     RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
@@ -181,7 +181,7 @@ class ManagedInterpreterGroupTest {
     group.close();
     group.close();
 
-    verify(process, times(1)).stop();
+    verify(process, times(2)).stop();
     verify(recoveryStorage, never()).onInterpreterClientStop(process);
     verify(setting, never()).removeInterpreterGroup("pending", group);
     assertEquals(process, group.getInterpreterProcess());
@@ -269,13 +269,13 @@ class ManagedInterpreterGroupTest {
     assertThrows(IOException.class,
         () -> group.getOrCreateInterpreterProcess("user", properties));
 
-    verify(process, never()).stop();
+    verify(process, times(1)).stop();
     verify(setting, times(1)).createInterpreterProcess("failed", "user", properties);
     assertEquals(process, group.getInterpreterProcess());
   }
 
   @Test
-  void postAdmissionFailureRunsProviderCleanupExactlyOnce() throws Exception {
+  void postAdmissionFailureCanRetryProviderCleanupOnClose() throws Exception {
     InterpreterSetting setting = mock(InterpreterSetting.class);
     InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
     RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
@@ -295,7 +295,7 @@ class ManagedInterpreterGroupTest {
         () -> group.getOrCreateInterpreterProcess("user", properties));
     group.close();
 
-    verify(process, times(1)).stop();
+    verify(process, times(2)).stop();
     assertEquals(process, group.getInterpreterProcess());
   }
 

@@ -37,6 +37,7 @@ import java.util.Date;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
@@ -48,7 +49,6 @@ import com.spotify.docker.client.LogStream;
 import com.spotify.docker.client.ProgressHandler;
 import com.spotify.docker.client.exceptions.ContainerNotFoundException;
 import com.spotify.docker.client.exceptions.DockerException;
-import com.spotify.docker.client.messages.Container;
 import com.spotify.docker.client.messages.ContainerConfig;
 import com.spotify.docker.client.messages.ContainerCreation;
 import com.spotify.docker.client.messages.ContainerInfo;
@@ -94,9 +94,13 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
   DockerClient docker;
   private final String containerName;
   private volatile String containerId;
+  private volatile boolean containerCreationSubmitted;
+  private volatile ProviderOperationDeadline.PendingOperationException pendingContainerCreation;
   private String containerHost = "";
   private int containerPort = 0;
   private static final String DOCKER_INTP_JINJA = "/jinja_templates/docker-interpreter.jinja";
+  static final String INCARNATION_LABEL = "zeppelin.apache.org/interpreter-incarnation";
+  static final String GROUP_LABEL = "zeppelin.apache.org/interpreter-group";
 
   // Upload local zeppelin library to container, There are several benefits
   // Avoid the difference between the zeppelin version and the local in the container
@@ -144,7 +148,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     this.commandToken = this.envs.remove(InterpreterRpcSasl.COMMAND_TOKEN_ENV);
 
     this.zConf = zConf;
-    this.containerName = interpreterGroupId.toLowerCase();
+    this.containerName = containerName(interpreterGroupId, getIncarnationId());
 
     containerZeppelinHome = zConf.getString(ConfVars.ZEPPELIN_DOCKER_CONTAINER_HOME);
     containerSparkHome = zConf.getString(ConfVars.ZEPPELIN_DOCKER_CONTAINER_SPARK_HOME);
@@ -202,12 +206,10 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     String observedProviderAuthority = ProviderOperationDeadline.call(
         launchAdmissionDeadlineNanos, "Docker provider authority attestation",
         () -> DockerInterpreterLauncher.providerAuthority(docker, zConf));
-
-    ProviderOperationDeadline.run(
-        launchAdmissionDeadlineNanos, "Docker stale container reconciliation", () -> {
-          removeExistContainer(containerName);
-          return null;
-        });
+    // Persist a durable blocker before Docker can create anything. In-process reconciliation may
+    // later replace it with Docker's returned ID; after restart it never authorizes name deletion.
+    setProviderAuthority(observedProviderAuthority);
+    admitProviderIdentity();
 
     final Map<String, List<PortBinding>> portBindings = new HashMap<>();
 
@@ -256,6 +258,9 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
         .image(containerImage)
         .workingDir("/")
         .env(listEnv)
+        .labels(Map.of(
+            INCARNATION_LABEL, getIncarnationId(),
+            GROUP_LABEL, interpreterGroupId))
         .cmd("sh", "-c", sbStartCmd.toString())
         .build();
 
@@ -280,12 +285,12 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     // container has been created/started, roll it back so we don't leak an
     // orphaned container holding resources until the next launch reuses the name.
     try {
+      containerCreationSubmitted = true;
       final ContainerCreation containerCreation = ProviderOperationDeadline.call(
           launchAdmissionDeadlineNanos, "Docker container creation",
           () -> docker.createContainer(containerConfig, containerName));
       containerId = containerCreation.id();
-      markProviderIdentityRetirementPending();
-      setProviderAuthority(observedProviderAuthority);
+      // Replace the provisional name handle with the immutable provider-assigned container ID.
       admitProviderIdentity();
 
       // Start container
@@ -312,6 +317,15 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
                 false);
             return null;
           });
+    } catch (ProviderOperationDeadline.PendingOperationException e) {
+      if (StringUtils.isBlank(containerId)) {
+        pendingContainerCreation = e;
+      }
+      cleanupContainerQuietly(launchDeadlineNanos);
+      callbackToken = null;
+      commandToken = null;
+      notifyTermination();
+      throw e;
     } catch (IOException e) {
       cleanupContainerQuietly(launchDeadlineNanos);
       callbackToken = null;
@@ -476,32 +490,14 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
         }
       }
       try {
-        String retirementTarget = StringUtils.isBlank(containerId) ? containerName : containerId;
-        boolean existed = ProviderOperationDeadline.call(
-            retirementDeadlineNanos, "Docker interpreter container kill", () -> {
-              try {
-                docker.killContainer(retirementTarget);
-                return true;
-              } catch (ContainerNotFoundException e) {
-                return false;
-              }
-            });
-        if (existed) {
-          ProviderOperationDeadline.call(
-              retirementDeadlineNanos, "Docker interpreter container removal", () -> {
-                try {
-                  docker.removeContainer(retirementTarget);
-                  return true;
-                } catch (ContainerNotFoundException e) {
-                  return false;
-                }
-              });
-        }
+        retireExactContainer(retirementDeadlineNanos, "Docker interpreter");
         terminal = true;
       } catch (IOException e) {
         LOGGER.error(e.getMessage(), e);
       } finally {
-        docker.close();
+        if (terminal) {
+          docker.close();
+        }
       }
     } finally {
       callbackToken = null;
@@ -519,84 +515,117 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     return deadline < now ? Long.MAX_VALUE : deadline;
   }
 
+  private static String containerName(String groupId, String incarnationId) {
+    String safeGroup = groupId.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_.-]", "-");
+    safeGroup = safeGroup.replaceFirst("^[^a-z0-9]+", "");
+    if (safeGroup.isEmpty()) {
+      safeGroup = "zeppelin";
+    }
+    int maximumGroupLength = Math.max(1, 128 - incarnationId.length() - 1);
+    if (safeGroup.length() > maximumGroupLength) {
+      safeGroup = safeGroup.substring(0, maximumGroupLength);
+    }
+    return safeGroup + "-" + incarnationId.toLowerCase(Locale.ROOT);
+  }
+
   // Best-effort removal of a container that was (partially) created during start().
   private void cleanupContainerQuietly(long deadlineNanos) {
-    String retirementTarget = StringUtils.isBlank(containerId) ? containerName : containerId;
     boolean terminal = false;
     try {
-      terminal = !ProviderOperationDeadline.call(
-          deadlineNanos, "Failed Docker launch kill", () -> {
-            try {
-              docker.killContainer(retirementTarget);
-              return true;
-            } catch (ContainerNotFoundException e) {
-              return false;
-            }
-          });
-    } catch (IOException e) {
-      LOGGER.warn("Failed to kill container {} during cleanup", containerName, e);
-    }
-
-    try {
-      ProviderOperationDeadline.call(
-          deadlineNanos, "Failed Docker launch removal", () -> {
-            try {
-              docker.removeContainer(retirementTarget);
-              return true;
-            } catch (ContainerNotFoundException e) {
-              return false;
-            }
-          });
+      retireExactContainer(deadlineNanos, "Failed Docker launch");
       terminal = true;
     } catch (IOException e) {
-      LOGGER.warn("Failed to remove container {} during cleanup", containerName, e);
+      LOGGER.warn("Failed to reconcile container {} during cleanup", containerName, e);
     }
     if (terminal) {
       markProviderIdentityTerminal();
     }
   }
 
-  // Because docker can't create a container with the same name, it will cause the creation to fail.
-  // If the zeppelin service is abnormal and the container that was created is not closed properly,
-  // the container will not be created again.
-  private void removeExistContainer(String containerName) {
-    boolean isExist = false;
-    try {
-      final List<Container> containers
-          = docker.listContainers(DockerClient.ListContainersParam.allContainers());
-      for (Container container : containers) {
-        for (String name : container.names()) {
-          // because container name like '/md-shared', so need add '/'
-          if (StringUtils.equals(name, "/" + containerName)) {
-            isExist = true;
-            break;
-          }
-        }
-      }
-
-      if (isExist) {
-        LOGGER.info("kill exist container {}", containerName);
-        docker.killContainer(containerName);
-      }
-    } catch (InterruptedException e) {
-      LOGGER.error(e.getMessage(), e);
-      // Restore interrupted state...
-      Thread.currentThread().interrupt();
-    } catch (DockerException e) {
-      LOGGER.error(e.getMessage(), e);
-    } finally {
-      try {
-        if (isExist) {
-          docker.removeContainer(containerName);
-        }
-      } catch (InterruptedException e) {
-        LOGGER.error(e.getMessage(), e);
-        // Restore interrupted state...
-        Thread.currentThread().interrupt();
-      } catch (DockerException e) {
-        LOGGER.error(e.getMessage(), e);
-      }
+  private void retireExactContainer(long deadlineNanos, String description) throws IOException {
+    String retirementTarget = ProviderOperationDeadline.call(
+        deadlineNanos, description + " ownership inspection", this::resolveOwnedContainerTarget);
+    if (retirementTarget == null) {
+      return;
     }
+    IOException killFailure = null;
+    try {
+      ProviderOperationDeadline.call(deadlineNanos, description + " kill", () -> {
+        try {
+          docker.killContainer(retirementTarget);
+          return true;
+        } catch (ContainerNotFoundException e) {
+          return false;
+        }
+      });
+    } catch (IOException e) {
+      killFailure = e;
+    }
+    try {
+      ProviderOperationDeadline.call(deadlineNanos, description + " removal", () -> {
+        try {
+          docker.removeContainer(retirementTarget);
+          return true;
+        } catch (ContainerNotFoundException e) {
+          return false;
+        }
+      });
+    } catch (IOException removalFailure) {
+      if (killFailure != null) {
+        removalFailure.addSuppressed(killFailure);
+      }
+      throw removalFailure;
+    }
+  }
+
+  private String resolveOwnedContainerTarget()
+      throws DockerException, InterruptedException, IOException {
+    reconcilePendingContainerCreation();
+    if (StringUtils.isBlank(containerId)) {
+      if (containerCreationSubmitted) {
+        throw new IOException(
+            "Docker container creation outcome is unknown without a provider-assigned ID");
+      }
+      return null;
+    }
+    ContainerInfo info;
+    try {
+      info = docker.inspectContainer(containerId);
+    } catch (ContainerNotFoundException e) {
+      return null;
+    }
+    if (!containerId.equals(info.id()) || !isOwnedContainer(info)) {
+      throw new IOException("Refusing to retire a Docker container without exact ownership");
+    }
+    return info.id();
+  }
+
+  private void reconcilePendingContainerCreation() throws IOException {
+    ProviderOperationDeadline.PendingOperationException pending = pendingContainerCreation;
+    if (pending == null || !StringUtils.isBlank(containerId)) {
+      return;
+    }
+    if (!pending.isComplete()) {
+      throw new IOException("Docker container creation remains pending");
+    }
+    Object result = pending.completedResult();
+    if (!(result instanceof ContainerCreation)
+        || StringUtils.isBlank(((ContainerCreation) result).id())) {
+      throw new IOException("Docker container creation completed without an exact provider ID");
+    }
+    containerId = ((ContainerCreation) result).id();
+    pendingContainerCreation = null;
+    // Persist the provider-assigned ID before any exact-ID retirement attempt. A failed durable
+    // replacement leaves the provisional admission intact and replacement launch blocked.
+    admitProviderIdentity();
+  }
+
+  private boolean isOwnedContainer(ContainerInfo info) {
+    Map<String, String> labels = info == null || info.config() == null
+        ? null : info.config().labels();
+    return labels != null
+        && getIncarnationId().equals(labels.get(INCARNATION_LABEL))
+        && interpreterGroupId.equals(labels.get(GROUP_LABEL));
   }
 
   @Override
@@ -612,11 +641,15 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
   @Override
   public boolean isAlive() {
     DockerClient client = docker;
-    if (client == null) {
+    if (client == null || StringUtils.isBlank(containerId)) {
       return false;
     }
     try {
-      ContainerState state = client.inspectContainer(containerName).state();
+      ContainerInfo info = client.inspectContainer(containerId);
+      if (!isOwnedContainer(info)) {
+        return false;
+      }
+      ContainerState state = info.state();
       boolean alive = Boolean.TRUE.equals(state.running()) || Boolean.TRUE.equals(state.paused());
       if (!alive && dockerStarted.get()) {
         notifyTermination();
@@ -642,7 +675,9 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
   @Override
   public String getProviderIdentity() {
-    return StringUtils.isBlank(containerId) ? null : "docker:" + containerId;
+    return StringUtils.isBlank(containerId)
+        ? "docker-name:" + containerName + ":" + getIncarnationId()
+        : "docker:" + containerId;
   }
 
   @Override
@@ -655,7 +690,13 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       return false;
     }
     try {
-      ContainerInfo info = client.inspectContainer(containerName);
+      if (StringUtils.isBlank(containerId)) {
+        return false;
+      }
+      ContainerInfo info = client.inspectContainer(containerId);
+      if (!isOwnedContainer(info)) {
+        return false;
+      }
       ContainerState state = info.state();
       return expectedIdentity.equals("docker:" + info.id())
           && (Boolean.TRUE.equals(state.running()) || Boolean.TRUE.equals(state.paused()))
@@ -675,7 +716,10 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       return null;
     }
     try {
-      ContainerState state = client.inspectContainer(containerName).state();
+      if (StringUtils.isBlank(containerId)) {
+        return null;
+      }
+      ContainerState state = client.inspectContainer(containerId).state();
       return describeContainerFailure(state);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
