@@ -20,8 +20,8 @@ metadata:
   namespace: {{zeppelin.k8s.namespace}}
   name: {{zeppelin.k8s.interpreter.pod.name}}
   labels:
-    app: {{zeppelin.k8s.interpreter.pod.name}}
-    interpreterGroupId: {{zeppelin.k8s.interpreter.group.id}}
+    app: {{zeppelin.k8s.interpreter.pod.label}}
+    interpreterGroupId: {{zeppelin.k8s.interpreter.group.label}}
     interpreterSettingName: {{zeppelin.k8s.interpreter.setting.name}}
   {% if zeppelin.k8s.interpreter.user %}
     user: {{ zeppelin.k8s.interpreter.user }}
@@ -106,7 +106,7 @@ spec:
       port: 4040
     {% endif %}
   selector:
-    app: {{zeppelin.k8s.interpreter.pod.name}}
+    app: {{zeppelin.k8s.interpreter.pod.label}}
 {% if zeppelin.k8s.interpreter.group.name == "spark" %}
 ---
 kind: Role

@@ -164,12 +164,18 @@ public class K8sUtils {
       if (result.isEmpty() || !Character.isLetterOrDigit(result.charAt(0))) {
         result = ZEPPELIN + result;
       }
-      // 253 - 7 (suffix) = 246
-      if (result.length() > 246 - ZEPPELIN.length()) {
-        result = result.substring(0, 246 - ZEPPELIN.length());
+      // The generated name is reused by the stock template for a Service and label values,
+      // whose portable DNS-label bound is 63 characters. Reserve seven characters for the
+      // separator and random suffix when requested.
+      int maximumBaseLength = MAX_LABEL_VALUE_LENGTH - (randomSuffix ? 7 : 0);
+      if (result.length() > maximumBaseLength) {
+        result = result.substring(0, maximumBaseLength);
       }
       if (!Character.isLetterOrDigit(result.charAt(result.length() - 1))) {
-        result = result + ZEPPELIN;
+        result = result.replaceAll("[^a-z0-9]+$", "");
+      }
+      if (result.isEmpty()) {
+        result = ZEPPELIN;
       }
     }
     return randomSuffix ? result + "-" + RandomStringUtils.randomAlphabetic(6).toLowerCase() : result;

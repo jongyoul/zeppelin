@@ -742,7 +742,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
         object.getMetadata().setLabels(new HashMap<>());
       }
       object.getMetadata().getLabels().put(INCARNATION_LABEL, getIncarnationId());
-      object.getMetadata().getLabels().put(GROUP_LABEL, getInterpreterGroupId());
+      object.getMetadata().getLabels().put(GROUP_LABEL, getInterpreterGroupLabel());
       if (object instanceof Pod && podName.equals(object.getMetadata().getName())) {
         configureBootstrap((Pod) object);
         bootstrapPodConfigured = true;
@@ -897,7 +897,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
           .withName(getBootstrapSecretName())
           .withNamespace(interpreterNamespace)
           .addToLabels(INCARNATION_LABEL, getIncarnationId())
-          .addToLabels(GROUP_LABEL, getInterpreterGroupId())
+          .addToLabels(GROUP_LABEL, getInterpreterGroupLabel())
         .endMetadata()
         .withType("Opaque")
         .withImmutable(true)
@@ -1009,6 +1009,11 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
         ? podName.substring(0, maximumPodPrefixLength) : podName) + suffix;
   }
 
+  private String getInterpreterGroupLabel() {
+    String label = K8sUtils.generateK8sLabelValue(getInterpreterGroupId());
+    return StringUtils.isEmpty(label) ? "zeppelin" : label;
+  }
+
   @VisibleForTesting
   void confirmBootstrapBindingForTesting() {
     synchronized (started) {
@@ -1070,10 +1075,13 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     }
     k8sProperties.put("zeppelin.k8s.interpreter.namespace", getInterpreterNamespace());
     k8sProperties.put("zeppelin.k8s.interpreter.pod.name", getPodName());
+    k8sProperties.put("zeppelin.k8s.interpreter.pod.label",
+        K8sUtils.generateK8sLabelValue(getPodName()));
     k8sProperties.put("zeppelin.k8s.interpreter.serviceAccount", getServiceAccount());
     k8sProperties.put("zeppelin.k8s.interpreter.container.name", interpreterGroupName.toLowerCase());
     k8sProperties.put("zeppelin.k8s.interpreter.container.image", containerImage);
     k8sProperties.put("zeppelin.k8s.interpreter.group.id", getInterpreterGroupId());
+    k8sProperties.put("zeppelin.k8s.interpreter.group.label", getInterpreterGroupLabel());
     k8sProperties.put("zeppelin.k8s.interpreter.group.name", interpreterGroupName);
     k8sProperties.put("zeppelin.k8s.interpreter.setting.name", getInterpreterSettingName());
     k8sProperties.put("zeppelin.k8s.interpreter.localRepo", getLocalRepoDir());

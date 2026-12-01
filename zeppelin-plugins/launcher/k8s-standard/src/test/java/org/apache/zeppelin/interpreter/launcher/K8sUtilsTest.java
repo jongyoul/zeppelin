@@ -67,7 +67,10 @@ class K8sUtilsTest {
     assertEquals("test", K8sUtils.generateK8sName("...test....", false));
     assertEquals("test", K8sUtils.generateK8sName("Test", false));
 
-    assertEquals(253 - "zeppelin".length() , K8sUtils.generateK8sName(RandomStringUtils.randomAlphabetic(260), true).length());
+    assertEquals(63,
+        K8sUtils.generateK8sName(RandomStringUtils.randomAlphabetic(260), true).length());
+    assertEquals(63,
+        K8sUtils.generateK8sName(RandomStringUtils.randomAlphabetic(260), false).length());
   }
 
   @Test

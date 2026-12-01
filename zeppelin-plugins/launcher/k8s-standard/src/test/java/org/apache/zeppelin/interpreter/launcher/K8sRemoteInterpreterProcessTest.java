@@ -52,6 +52,7 @@ import org.apache.zeppelin.interpreter.remote.RemoteInterpreterManagedProcess;
 import org.junit.jupiter.api.Test;
 
 import io.fabric8.kubernetes.api.model.GenericKubernetesResource;
+import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.api.model.NamespaceBuilder;
 import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
@@ -61,6 +62,7 @@ import io.fabric8.kubernetes.api.model.Service;
 import io.fabric8.kubernetes.api.model.ServiceAccount;
 import io.fabric8.kubernetes.api.model.ServiceAccountBuilder;
 import io.fabric8.kubernetes.api.model.ServiceBuilder;
+import io.fabric8.kubernetes.api.model.SecretBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
@@ -252,6 +254,66 @@ class K8sRemoteInterpreterProcessTest {
         maximumUid, "default", serviceContext));
     assertThrows(IOException.class, () -> K8sOwnedResourceRetirement.receipt(
         oversizedUid, "default", serviceContext));
+  }
+
+  @Test
+  void boundedExpandedReceiptCanExceedTheLegacyLocatorLimit() throws Exception {
+    String podName = "p".repeat(63);
+    String podUid = "00000000-0000-0000-0000-000000000000";
+    Pod pod = new PodBuilder()
+        .withNewMetadata()
+          .withName(podName)
+          .withNamespace("default")
+          .withUid(podUid)
+          .withResourceVersion("pod-version")
+        .endMetadata()
+        .withNewSpec().withServiceAccountName("workload-identity").endSpec()
+        .build();
+    List<HasMetadata> requestedResources = new ArrayList<>();
+    List<ResourceDefinitionContext> contexts = new ArrayList<>();
+    requestedResources.add(pod);
+    contexts.add(ResourceDefinitionContext.fromResourceType(Pod.class));
+    for (int index = 0; index < 9; index++) {
+      requestedResources.add(new ServiceBuilder()
+          .withNewMetadata()
+            .withName("expanded-service-" + index)
+            .withNamespace("default")
+            .withUid(String.format("00000000-0000-0000-0000-%012d", index + 1))
+            .withResourceVersion("service-version-" + index)
+          .endMetadata()
+          .withNewSpec().endSpec()
+          .build());
+      contexts.add(ResourceDefinitionContext.fromResourceType(Service.class));
+    }
+    String bootstrapSecretName = podName
+        + "-bootstrap-11111111-1111-1111-1111-111111111111";
+    K8sOwnedResourceRetirement.validateReceiptCapacity(
+        "default", podName, "workload-identity", bootstrapSecretName,
+        requestedResources, contexts);
+    List<HasMetadata> admittedResources = new ArrayList<>(requestedResources);
+    admittedResources.add(new SecretBuilder()
+        .withNewMetadata()
+          .withName(bootstrapSecretName)
+          .withNamespace("default")
+          .withUid("00000000-0000-0000-0000-000000000010")
+          .withResourceVersion("secret-version")
+        .endMetadata()
+        .build());
+
+    String locator = K8sOwnedResourceRetirement.exactLocator(
+        "default", podName, podUid, "workload-identity", admittedResources);
+
+    assertTrue(locator.length() > 2048);
+    assertTrue(locator.length() < 4096);
+    assertTrue(K8sOwnedResourceRetirement.isExactBundleLocator(locator));
+    assertTrue(InterpreterProcessLaunchIdentity.isValidLocator(
+        InterpreterProcessLaunchIdentity.KUBERNETES_POD, locator));
+    InterpreterProcessLaunchIdentity launchIdentity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.KUBERNETES_POD, "expanded-group",
+        "11111111-1111-1111-1111-111111111111", locator,
+        InterpreterProcessLaunchIdentity.providerAuthority(
+            InterpreterProcessLaunchIdentity.KUBERNETES_POD, "test-provider"));
+    assertTrue(launchIdentity.hasProviderAuthority());
   }
 
   @Test
@@ -466,9 +528,11 @@ class K8sRemoteInterpreterProcessTest {
     // then
     assertEquals("default", p.get("zeppelin.k8s.interpreter.namespace"));
     assertEquals(intp.getPodName(), p.get("zeppelin.k8s.interpreter.pod.name"));
+    assertEquals(intp.getPodName(), p.get("zeppelin.k8s.interpreter.pod.label"));
     assertEquals("sh", p.get("zeppelin.k8s.interpreter.container.name"));
     assertEquals("interpreter-container:1.0", p.get("zeppelin.k8s.interpreter.container.image"));
     assertEquals("shared_process", p.get("zeppelin.k8s.interpreter.group.id"));
+    assertEquals("sharedprocess", p.get("zeppelin.k8s.interpreter.group.label"));
     assertEquals("sh", p.get("zeppelin.k8s.interpreter.group.name"));
     assertEquals("shell", p.get("zeppelin.k8s.interpreter.setting.name"));
     assertTrue(p.containsKey("zeppelin.k8s.interpreter.localRepo"));
@@ -839,26 +903,36 @@ class K8sRemoteInterpreterProcessTest {
         "zeppelin.server.service", 12320, false, "spark-container:1.0",
         10000, 10, false, true);
     intp.setProviderIdentityAdmission(admitted -> { });
-    assertTrue(intp.getPodName().length() > 83);
-    ExecutorService service = Executors.newSingleThreadExecutor();
-    service.submit(new PodStatusSimulator(
+    assertEquals(63, intp.getPodName().length());
+    ExecutorService simulator = Executors.newSingleThreadExecutor();
+    simulator.submit(new PodStatusSimulator(
         client, intp.getInterpreterNamespace(), intp.getPodName(), intp));
 
     intp.start("TestUser");
 
-    assertTrue(intp.getProviderIdentity().length() > 2048);
     assertTrue(InterpreterProcessLaunchIdentity.isValidLocator(
         InterpreterProcessLaunchIdentity.KUBERNETES_POD, intp.getProviderIdentity()));
     assertNotNull(new InterpreterProcessLaunchIdentity(
         InterpreterProcessLaunchIdentity.KUBERNETES_POD, longInterpreterGroupId,
         intp.getIncarnationId(), intp.getProviderIdentity(), intp.getProviderAuthority()));
     Pod pod = client.pods().inNamespace("default").withName(intp.getPodName()).get();
+    String podLabel = pod.getMetadata().getLabels().get("app");
+    String groupLabel = pod.getMetadata().getLabels().get("interpreterGroupId");
+    assertEquals(intp.getPodName(), podLabel);
+    assertEquals(K8sUtils.generateK8sLabelValue(longInterpreterGroupId), groupLabel);
+    assertTrue(pod.getMetadata().getLabels().values().stream()
+        .allMatch(value -> value.length() <= 63));
+    assertEquals(groupLabel, pod.getMetadata().getLabels().get(
+        K8sRemoteInterpreterProcess.GROUP_LABEL));
+    assertTrue(pod.getSpec().getContainers().get(0).getArgs().contains(longInterpreterGroupId));
     assertEquals("workload-identity", pod.getSpec().getServiceAccountName());
+    assertEquals(podLabel, client.services().inNamespace("default")
+        .withName(intp.getPodName()).get().getSpec().getSelector().get("app"));
     assertEquals("workload-identity", client.rbac().roleBindings().inNamespace("default")
         .withName(intp.getPodName()).get().getSubjects().get(0).getName());
     intp.stop();
-    service.shutdown();
-    assertTrue(service.awaitTermination(5, TimeUnit.SECONDS));
+    simulator.shutdown();
+    assertTrue(simulator.awaitTermination(5, TimeUnit.SECONDS));
     assertEquals(external.getMetadata().getUid(), client.serviceAccounts().inNamespace("default")
         .withName("workload-identity").get().getMetadata().getUid());
   }
