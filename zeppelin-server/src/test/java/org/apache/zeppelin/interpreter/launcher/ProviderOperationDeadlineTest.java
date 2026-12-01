@@ -111,6 +111,58 @@ class ProviderOperationDeadlineTest {
 
       assertTrue(exhausted.getMessage().contains("before submission"));
       assertFalse(rejectedOperationRan.get());
+      assertEquals("retired", ProviderOperationDeadline.callCleanup(
+          System.nanoTime() + TimeUnit.SECONDS.toNanos(1),
+          "exact provider cleanup", () -> "retired"));
+    } finally {
+      release.countDown();
+      long completionDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      for (ProviderOperationDeadline.PendingOperationException operation : pending) {
+        while (!operation.isComplete() && System.nanoTime() < completionDeadline) {
+          Thread.yield();
+        }
+        assertTrue(operation.isComplete());
+        operation.completedResult();
+      }
+    }
+  }
+
+  @Test
+  void exhaustedCleanupPoolRejectsBeforeTheRejectedOperationCanMutate() throws Exception {
+    CountDownLatch started = new CountDownLatch(
+        ProviderOperationDeadline.MAX_PENDING_CLEANUP_OPERATIONS);
+    CountDownLatch release = new CountDownLatch(1);
+    List<ProviderOperationDeadline.PendingOperationException> pending = new ArrayList<>();
+    try {
+      for (int index = 0;
+           index < ProviderOperationDeadline.MAX_PENDING_CLEANUP_OPERATIONS;
+           index++) {
+        pending.add(assertThrows(ProviderOperationDeadline.PendingOperationException.class, () ->
+            ProviderOperationDeadline.callCleanup(
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50),
+                "cleanup pool occupant", () -> {
+                  started.countDown();
+                  release.await();
+                  return null;
+                })));
+      }
+      assertTrue(started.await(1, TimeUnit.SECONDS));
+      AtomicBoolean rejectedOperationRan = new AtomicBoolean();
+
+      ProviderOperationDeadline.CapacityExhaustedException exhausted = assertThrows(
+          ProviderOperationDeadline.CapacityExhaustedException.class, () ->
+              ProviderOperationDeadline.callCleanup(
+                  System.nanoTime() + TimeUnit.SECONDS.toNanos(1),
+                  "rejected cleanup operation", () -> {
+                    rejectedOperationRan.set(true);
+                    return null;
+                  }));
+
+      assertTrue(exhausted.getMessage().contains("before submission"));
+      assertFalse(rejectedOperationRan.get());
+      assertEquals("admitted", ProviderOperationDeadline.call(
+          System.nanoTime() + TimeUnit.SECONDS.toNanos(1),
+          "independent admission operation", () -> "admitted"));
     } finally {
       release.countDown();
       long completionDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);

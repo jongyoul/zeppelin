@@ -30,14 +30,23 @@ import java.util.concurrent.TimeoutException;
 /** Enforces one caller-owned absolute deadline at a blocking provider API boundary. */
 public final class ProviderOperationDeadline {
   static final int MAX_PENDING_PROVIDER_OPERATIONS = 32;
+  static final int MAX_PENDING_CLEANUP_OPERATIONS = 8;
   private static final ThreadFactory PROVIDER_THREADS = runnable -> {
     Thread thread = new Thread(runnable, "zeppelin-provider-operation");
+    thread.setDaemon(true);
+    return thread;
+  };
+  private static final ThreadFactory CLEANUP_THREADS = runnable -> {
+    Thread thread = new Thread(runnable, "zeppelin-provider-cleanup");
     thread.setDaemon(true);
     return thread;
   };
   private static final ExecutorService PROVIDER_OPERATIONS = new ThreadPoolExecutor(
       0, MAX_PENDING_PROVIDER_OPERATIONS, 60, TimeUnit.SECONDS,
       new SynchronousQueue<>(), PROVIDER_THREADS, new ThreadPoolExecutor.AbortPolicy());
+  private static final ExecutorService CLEANUP_OPERATIONS = new ThreadPoolExecutor(
+      0, MAX_PENDING_CLEANUP_OPERATIONS, 60, TimeUnit.SECONDS,
+      new SynchronousQueue<>(), CLEANUP_THREADS, new ThreadPoolExecutor.AbortPolicy());
 
   /**
    * A provider call is still running after the caller's bounded wait expired.
@@ -101,12 +110,32 @@ public final class ProviderOperationDeadline {
   public static <T> T call(long absoluteDeadlineNanos,
                            String description,
                            Operation<T> operation) throws IOException {
+    return call(PROVIDER_OPERATIONS, absoluteDeadlineNanos, description, operation);
+  }
+
+  /**
+   * Runs exact-identity retirement outside the admission pool.
+   *
+   * <p>This pool is separately bounded, so admission exhaustion cannot prevent a caller from
+   * retiring an already admitted provider identity. Cleanup exhaustion remains fail closed and a
+   * later stop/recovery attempt can retry with the same durable identity.</p>
+   */
+  public static <T> T callCleanup(long absoluteDeadlineNanos,
+                                  String description,
+                                  Operation<T> operation) throws IOException {
+    return call(CLEANUP_OPERATIONS, absoluteDeadlineNanos, description, operation);
+  }
+
+  private static <T> T call(ExecutorService executor,
+                            long absoluteDeadlineNanos,
+                            String description,
+                            Operation<T> operation) throws IOException {
     if (absoluteDeadlineNanos - System.nanoTime() <= 0) {
       throw new IOException(description + " exceeded its provider deadline");
     }
     Future<T> future;
     try {
-      future = PROVIDER_OPERATIONS.submit(operation::call);
+      future = executor.submit(operation::call);
     } catch (RejectedExecutionException e) {
       throw new CapacityExhaustedException(
           "Provider operation capacity is exhausted before submission", e);
@@ -145,5 +174,11 @@ public final class ProviderOperationDeadline {
                          String description,
                          Operation<Void> operation) throws IOException {
     call(absoluteDeadlineNanos, description, operation);
+  }
+
+  public static void runCleanup(long absoluteDeadlineNanos,
+                                String description,
+                                Operation<Void> operation) throws IOException {
+    callCleanup(absoluteDeadlineNanos, description, operation);
   }
 }

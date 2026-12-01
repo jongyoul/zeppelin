@@ -225,6 +225,10 @@ it does not authorize deletion of the unresolved name. If the server restarts be
 result, preserve the ledger and reconcile through the original provider instead of deleting a
 same-name resource. Provider-operation capacity exhaustion rejects the new operation before its
 callable begins; it never turns already pending work into terminal proof.
+Exact Docker and Kubernetes retirement uses a separately bounded cleanup executor, so admission
+pool exhaustion cannot consume the worker needed to retire an already admitted immutable provider
+identity. Cleanup exhaustion remains fail closed and a later stop or recovery attempt reuses the
+same durable identity.
 
 One recovery ledger supports one Zeppelin server writer at a time. The stock Kubernetes deployment
 uses `Recreate`, and coordinated upgrades must keep the old server fully stopped. If two JVMs race

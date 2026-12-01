@@ -330,8 +330,10 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       // pre-submission state so cleanup can prove that no container needs reconciliation.
       if (StringUtils.isBlank(containerId)) {
         containerCreationSubmitted = false;
+        markProviderIdentityTerminal();
+      } else {
+        cleanupContainerQuietly(launchDeadlineNanos);
       }
-      cleanupContainerQuietly(launchDeadlineNanos);
       callbackToken = null;
       commandToken = null;
       notifyTermination();
@@ -562,14 +564,14 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
   }
 
   private void retireExactContainer(long deadlineNanos, String description) throws IOException {
-    String retirementTarget = ProviderOperationDeadline.call(
+    String retirementTarget = ProviderOperationDeadline.callCleanup(
         deadlineNanos, description + " ownership inspection", this::resolveOwnedContainerTarget);
     if (retirementTarget == null) {
       return;
     }
     IOException killFailure = null;
     try {
-      ProviderOperationDeadline.call(deadlineNanos, description + " kill", () -> {
+      ProviderOperationDeadline.callCleanup(deadlineNanos, description + " kill", () -> {
         try {
           docker.killContainer(retirementTarget);
           return true;
@@ -581,7 +583,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       killFailure = e;
     }
     try {
-      ProviderOperationDeadline.call(deadlineNanos, description + " removal", () -> {
+      ProviderOperationDeadline.callCleanup(deadlineNanos, description + " removal", () -> {
         try {
           docker.removeContainer(retirementTarget);
           return true;

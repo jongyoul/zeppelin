@@ -38,6 +38,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -48,7 +49,9 @@ import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterManagedProcess;
 import org.junit.jupiter.api.Test;
 
+import io.fabric8.kubernetes.api.model.GenericKubernetesResource;
 import io.fabric8.kubernetes.api.model.NamespaceBuilder;
+import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodBuilder;
 import io.fabric8.kubernetes.api.model.PodStatus;
@@ -57,6 +60,7 @@ import io.fabric8.kubernetes.api.model.ServiceAccount;
 import io.fabric8.kubernetes.api.model.ServiceAccountBuilder;
 import io.fabric8.kubernetes.api.model.ServiceBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
 
 @EnableKubernetesMockClient(https = false, crud = true)
@@ -92,6 +96,61 @@ class K8sRemoteInterpreterProcessTest {
 
     assertNull(client.pods().inNamespace("default").withName("exact-pod").get());
     assertNull(client.services().inNamespace("default").withName("exact-service").get());
+  }
+
+  @Test
+  void exactResourceRetirementUsesDedicatedCleanupWhenAdmissionPoolIsSaturated()
+      throws Exception {
+    ensureProviderNamespace();
+    Pod pod = client.pods().inNamespace("default").resource(new PodBuilder()
+        .withNewMetadata().withName("saturated-pod").withNamespace("default").endMetadata()
+        .withNewSpec().withServiceAccountName("default").endSpec()
+        .build()).create();
+    Service service = client.services().inNamespace("default").resource(new ServiceBuilder()
+        .withNewMetadata().withName("saturated-service").withNamespace("default").endMetadata()
+        .withNewSpec().endSpec()
+        .build()).create();
+    String locator = K8sOwnedResourceRetirement.exactLocator(
+        "default", "saturated-pod", pod.getMetadata().getUid(), "default",
+        List.of(pod, service));
+    K8sStandardInterpreterLauncher launcher = new K8sStandardInterpreterLauncher(
+        ZeppelinConfiguration.load(), null, client);
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.KUBERNETES_POD, "group",
+        "11111111-1111-1111-1111-111111111111", locator,
+        K8sStandardInterpreterLauncher.providerAuthority(client, "default"));
+
+    try (SaturatedAdmissionPool ignored = new SaturatedAdmissionPool()) {
+      launcher.retireRecoveredProcess(
+          identity, System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+    }
+
+    assertNull(client.pods().inNamespace("default").withName("saturated-pod").get());
+    assertNull(client.services().inNamespace("default").withName("saturated-service").get());
+  }
+
+  @Test
+  void saturatedAdmissionPoolRejectsKubernetesLaunchBeforeAnyResourceSideEffect()
+      throws Exception {
+    ensureProviderNamespace();
+    Map<String, String> envs = new HashMap<>();
+    addBootstrapCredentials(envs);
+    URL url = Thread.currentThread().getContextClassLoader()
+        .getResource("k8s-specs/interpreter-spec.yaml");
+    K8sRemoteInterpreterProcess intp = new K8sRemoteInterpreterProcess(
+        client, "default", new File(url.getPath()), "interpreter-container:1.0",
+        "saturated_process", "sh", "shell", new Properties(), envs,
+        "zeppelin.server.service", 12320, false, "spark-container:1.0",
+        10000, 10, false, true);
+    intp.setProviderIdentityAdmission(admitted -> { });
+
+    try (SaturatedAdmissionPool ignored = new SaturatedAdmissionPool()) {
+      assertThrows(ProviderOperationDeadline.CapacityExhaustedException.class,
+          () -> intp.start("TestUser"));
+    }
+
+    assertNull(client.pods().inNamespace("default").withName(intp.getPodName()).get());
+    assertTrue(client.services().inNamespace("default").list().getItems().isEmpty());
   }
 
   @Test
@@ -691,6 +750,88 @@ class K8sRemoteInterpreterProcessTest {
   }
 
   @Test
+  void providerDiscoveredGenericResourceReceiptIsRetiredByExactGvr()
+      throws Exception {
+    ensureProviderNamespace();
+    installNamespacedWidgetCrd();
+    Map<String, String> envs = new HashMap<>();
+    envs.put("SERVICE_DOMAIN", "mydomain");
+    addBootstrapCredentials(envs);
+    URL url = Thread.currentThread().getContextClassLoader()
+        .getResource("k8s-specs/generic-manifest");
+    K8sRemoteInterpreterProcess intp = new K8sRemoteInterpreterProcess(
+        client, "default", new File(url.getPath()), "interpreter-container:1.0",
+        "generic_process", "sh", "shell", new Properties(), envs,
+        "zeppelin.server.service", 12320, false, "spark-container:1.0",
+        10000, 10, false, true);
+    intp.setProviderIdentityAdmission(admitted -> { });
+    ExecutorService service = Executors.newSingleThreadExecutor();
+    service.submit(new PodStatusSimulator(
+        client, intp.getInterpreterNamespace(), intp.getPodName(), intp));
+
+    intp.start("TestUser");
+
+    ResourceDefinitionContext widgetContext = new ResourceDefinitionContext.Builder()
+        .withGroup("example.test")
+        .withVersion("v1")
+        .withPlural("widgets")
+        .withKind("Widget")
+        .withNamespaced(true)
+        .build();
+    GenericKubernetesResource widget = client.genericKubernetesResources(widgetContext)
+        .inNamespace("default").withName(intp.getPodName()).get();
+    assertNotNull(widget);
+    assertTrue(K8sOwnedResourceRetirement.containsReceipt(
+        intp.getProviderIdentity(), "example.test/v1", "widgets", "Widget", true,
+        intp.getPodName(), widget.getMetadata().getUid(),
+        widget.getMetadata().getResourceVersion()));
+
+    intp.stop();
+    service.shutdown();
+    assertTrue(service.awaitTermination(5, TimeUnit.SECONDS));
+    assertNull(client.genericKubernetesResources(widgetContext).inNamespace("default")
+        .withName(intp.getPodName()).get());
+  }
+
+  @Test
+  void wrongPersistedGvrCannotTreatALiveCustomResourceAsAbsent() throws Exception {
+    ensureProviderNamespace();
+    installNamespacedWidgetCrd();
+    ResourceDefinitionContext widgetContext = new ResourceDefinitionContext.Builder()
+        .withGroup("example.test")
+        .withVersion("v1")
+        .withPlural("widgets")
+        .withKind("Widget")
+        .withNamespaced(true)
+        .build();
+    GenericKubernetesResource requested = new GenericKubernetesResource();
+    requested.setApiVersion("example.test/v1");
+    requested.setKind("Widget");
+    requested.setMetadata(new ObjectMetaBuilder()
+        .withNamespace("default")
+        .withName("live-widget")
+        .build());
+    GenericKubernetesResource widget = client.genericKubernetesResources(widgetContext)
+        .inNamespace("default").resource(requested).create();
+    ResourceDefinitionContext wrongContext = new ResourceDefinitionContext.Builder()
+        .withGroup("example.test")
+        .withVersion("v1")
+        .withPlural("genericresources")
+        .withKind("Widget")
+        .withNamespaced(true)
+        .build();
+    String locator = K8sOwnedResourceRetirement.partialLocatorFromReceipts(
+        "default", "default", List.of(K8sOwnedResourceRetirement.receipt(
+            widget, "default", wrongContext)));
+
+    assertThrows(IOException.class, () -> K8sOwnedResourceRetirement.retire(
+        client, locator, System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
+
+    assertEquals(widget.getMetadata().getUid(), client.genericKubernetesResources(widgetContext)
+        .inNamespace("default").withName("live-widget").get().getMetadata().getUid());
+  }
+
+  @Test
   void partialMultiFileCreatePersistsEveryReceiptBeforeTheNextSideEffect() throws Exception {
     ensureProviderNamespace();
     Properties properties = new Properties();
@@ -853,6 +994,47 @@ class K8sRemoteInterpreterProcessTest {
 
   }
 
+  private static final class SaturatedAdmissionPool implements AutoCloseable {
+    private final CountDownLatch release = new CountDownLatch(1);
+    private final List<ProviderOperationDeadline.PendingOperationException> pending =
+        new ArrayList<>();
+
+    private SaturatedAdmissionPool() throws Exception {
+      CountDownLatch started = new CountDownLatch(
+          ProviderOperationDeadline.MAX_PENDING_PROVIDER_OPERATIONS);
+      for (int index = 0;
+           index < ProviderOperationDeadline.MAX_PENDING_PROVIDER_OPERATIONS;
+           index++) {
+        try {
+          ProviderOperationDeadline.call(
+              System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50),
+              "saturated admission operation", () -> {
+                started.countDown();
+                release.await();
+                return null;
+              });
+          throw new AssertionError("Admission operation unexpectedly completed");
+        } catch (ProviderOperationDeadline.PendingOperationException e) {
+          pending.add(e);
+        }
+      }
+      assertTrue(started.await(1, TimeUnit.SECONDS));
+    }
+
+    @Override
+    public void close() throws Exception {
+      release.countDown();
+      long completionDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      for (ProviderOperationDeadline.PendingOperationException operation : pending) {
+        while (!operation.isComplete() && System.nanoTime() < completionDeadline) {
+          Thread.yield();
+        }
+        assertTrue(operation.isComplete());
+        operation.completedResult();
+      }
+    }
+  }
+
   class PodStatusSimulator implements Runnable {
 
     private final KubernetesClient client;
@@ -921,6 +1103,31 @@ class K8sRemoteInterpreterProcessTest {
           .endMetadata()
           .build()).create();
     }
+  }
+
+  private void installNamespacedWidgetCrd() {
+    String crd = String.join("\n",
+        "apiVersion: apiextensions.k8s.io/v1",
+        "kind: CustomResourceDefinition",
+        "metadata:",
+        "  name: widgets.example.test",
+        "spec:",
+        "  group: example.test",
+        "  scope: Namespaced",
+        "  names:",
+        "    plural: widgets",
+        "    singular: widget",
+        "    kind: Widget",
+        "  versions:",
+        "  - name: v1",
+        "    served: true",
+        "    storage: true",
+        "    schema:",
+        "      openAPIV3Schema:",
+        "        type: object",
+        "        x-kubernetes-preserve-unknown-fields: true",
+        "");
+    client.resource(crd).create();
   }
 
   private K8sRemoteInterpreterProcess createProcessForLabelTest() {

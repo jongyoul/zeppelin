@@ -170,7 +170,7 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
       throw new IOException("Kubernetes interpreter retirement locator is invalid");
     }
     String namespace = fields[1];
-    requireProviderAuthority(identity, callProviderBeforeDeadline(
+    requireProviderAuthority(identity, callCleanupBeforeDeadline(
         client, deadlineNanos, "Kubernetes provider authority attestation",
         () -> providerAuthority(client, namespace)));
     if (identity.getLocator().startsWith("k8s-name:")
@@ -222,6 +222,19 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
       providerClient.getConfiguration().setRequestTimeout(remainingMillis);
     }
     return ProviderOperationDeadline.call(deadlineNanos, description, operation);
+  }
+
+  static <T> T callCleanupBeforeDeadline(
+      KubernetesClient providerClient,
+      long deadlineNanos,
+      String description,
+      ProviderOperationDeadline.Operation<T> operation) throws IOException {
+    int remainingMillis = ProviderOperationDeadline.remainingMillis(deadlineNanos);
+    if (providerClient.getConfiguration() != null) {
+      providerClient.getConfiguration().setConnectionTimeout(remainingMillis);
+      providerClient.getConfiguration().setRequestTimeout(remainingMillis);
+    }
+    return ProviderOperationDeadline.callCleanup(deadlineNanos, description, operation);
   }
 
 }

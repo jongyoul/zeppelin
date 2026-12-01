@@ -329,6 +329,11 @@ RBAC managed by the operator. A custom template that explicitly creates addition
 those resources part of the interpreter incarnation, and Zeppelin records and retires only the
 exact provider-returned UIDs from that create operation.
 
+For a generic custom resource, Zeppelin resolves the exact API group/version, kind, plural, and
+scope from Kubernetes discovery before it creates any manifest object. The immutable recovery
+receipt then includes that GVR together with the provider-returned UID and creation
+`resourceVersion`; the Java model class name is never used to guess a retirement endpoint.
+
 The server creates a short-lived bootstrap Secret for each interpreter launch. Its service account
 therefore needs `create`, `get`, and `delete` on Secrets in every interpreter namespace, but does
 not need `list`, `watch`, or `update`. The stock `zeppelin-server-role` contains exactly those

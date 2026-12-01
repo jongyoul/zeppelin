@@ -17,6 +17,7 @@
 package org.apache.zeppelin.interpreter.launcher;
 
 import com.spotify.docker.client.DockerClient;
+import com.spotify.docker.client.ProgressHandler;
 import com.spotify.docker.client.exceptions.DockerException;
 import com.spotify.docker.client.messages.ContainerConfig;
 import com.spotify.docker.client.messages.ContainerCreation;
@@ -31,10 +32,13 @@ import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -139,6 +143,41 @@ class DockerInterpreterProcessTest {
 
     verify(mockDocker, never()).close();
     assertEquals(1, terminations.get());
+  }
+
+  @Test
+  void stopUsesDedicatedCleanupWhenAdmissionPoolIsSaturated() throws Exception {
+    DockerInterpreterProcess intp = newProcess();
+    DockerClient mockDocker = mock(DockerClient.class);
+    intp.docker = mockDocker;
+    stubContainerState(intp, mockDocker);
+
+    try (SaturatedAdmissionPool ignored = new SaturatedAdmissionPool()) {
+      intp.stop();
+    }
+
+    verify(mockDocker).killContainer(CONTAINER_ID);
+    verify(mockDocker).removeContainer(CONTAINER_ID);
+    verify(mockDocker).close();
+    assertFalse(intp.isProviderRetirementPending());
+  }
+
+  @Test
+  void saturatedAdmissionPoolRejectsDockerLaunchBeforeAnyProviderSideEffect()
+      throws Exception {
+    DockerInterpreterProcess intp = spy(newProcess());
+    DockerClient mockDocker = mock(DockerClient.class);
+    doReturn(mockDocker).when(intp).createDockerClient(anyString(), anyLong());
+
+    try (SaturatedAdmissionPool ignored = new SaturatedAdmissionPool()) {
+      assertThrows(ProviderOperationDeadline.CapacityExhaustedException.class,
+          () -> intp.start("user1"));
+    }
+
+    verify(mockDocker, never()).info();
+    verify(mockDocker, never()).pull(anyString(), any(ProgressHandler.class));
+    verify(mockDocker, never()).createContainer(any(ContainerConfig.class), anyString());
+    verify(mockDocker, never()).startContainer(anyString());
   }
 
   @Test
@@ -446,5 +485,46 @@ class DockerInterpreterProcessTest {
     assertTrue(mapEnv.containsKey("ZEPPELIN_FORCE_STOP"));
     assertTrue(mapEnv.containsKey("SPARK_HOME"));
     assertTrue(mapEnv.containsKey("MY_ENV1"));
+  }
+
+  private static final class SaturatedAdmissionPool implements AutoCloseable {
+    private final CountDownLatch release = new CountDownLatch(1);
+    private final List<ProviderOperationDeadline.PendingOperationException> pending =
+        new ArrayList<>();
+
+    private SaturatedAdmissionPool() throws Exception {
+      CountDownLatch started = new CountDownLatch(
+          ProviderOperationDeadline.MAX_PENDING_PROVIDER_OPERATIONS);
+      for (int index = 0;
+           index < ProviderOperationDeadline.MAX_PENDING_PROVIDER_OPERATIONS;
+           index++) {
+        try {
+          ProviderOperationDeadline.call(
+              System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50),
+              "saturated admission operation", () -> {
+                started.countDown();
+                release.await();
+                return null;
+              });
+          throw new AssertionError("Admission operation unexpectedly completed");
+        } catch (ProviderOperationDeadline.PendingOperationException e) {
+          pending.add(e);
+        }
+      }
+      assertTrue(started.await(1, TimeUnit.SECONDS));
+    }
+
+    @Override
+    public void close() throws Exception {
+      release.countDown();
+      long completionDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      for (ProviderOperationDeadline.PendingOperationException operation : pending) {
+        while (!operation.isComplete() && System.nanoTime() < completionDeadline) {
+          Thread.yield();
+        }
+        assertTrue(operation.isComplete());
+        operation.completedResult();
+      }
+    }
   }
 }

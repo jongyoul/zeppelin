@@ -21,9 +21,15 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.commons.lang3.StringUtils;
+
+import io.fabric8.kubernetes.api.model.APIResource;
+import io.fabric8.kubernetes.api.model.APIResourceList;
 import io.fabric8.kubernetes.api.model.DeleteOptions;
 import io.fabric8.kubernetes.api.model.DeleteOptionsBuilder;
 import io.fabric8.kubernetes.api.model.GenericKubernetesResource;
@@ -45,7 +51,16 @@ final class K8sOwnedResourceRetirement {
                              String podUid,
                              String serviceAccount,
                              List<HasMetadata> resources) throws IOException {
-    List<ResourceIdentity> identities = identities(namespace, resources);
+    return exactLocatorFromReceipts(namespace, podName, podUid, serviceAccount,
+        typedReceipts(namespace, resources));
+  }
+
+  static String exactLocatorFromReceipts(String namespace,
+                                         String podName,
+                                         String podUid,
+                                         String serviceAccount,
+                                         List<ResourceReceipt> receipts) throws IOException {
+    List<ResourceIdentity> identities = identities(receipts);
     boolean exactPodPresent = false;
     for (ResourceIdentity identity : identities) {
       if ("Pod".equals(identity.kind) && podName.equals(identity.name)
@@ -70,7 +85,14 @@ final class K8sOwnedResourceRetirement {
   static String partialLocator(String namespace,
                                String serviceAccount,
                                List<HasMetadata> resources) throws IOException {
-    List<ResourceIdentity> identities = identities(namespace, resources);
+    return partialLocatorFromReceipts(namespace, serviceAccount,
+        typedReceipts(namespace, resources));
+  }
+
+  static String partialLocatorFromReceipts(String namespace,
+                                           String serviceAccount,
+                                           List<ResourceReceipt> receipts) throws IOException {
+    List<ResourceIdentity> identities = identities(receipts);
     if (identities.stream().anyMatch(identity -> "Pod".equals(identity.kind))) {
       throw new IOException("Kubernetes partial identity unexpectedly contains a Pod");
     }
@@ -82,17 +104,43 @@ final class K8sOwnedResourceRetirement {
     return locator;
   }
 
-  private static List<ResourceIdentity> identities(String namespace,
-                                                   List<HasMetadata> resources)
+  private static List<ResourceReceipt> typedReceipts(String namespace,
+                                                     List<HasMetadata> resources)
       throws IOException {
     if (resources == null || resources.isEmpty()) {
       throw new IOException("Kubernetes resource identity bundle is empty");
     }
-    List<ResourceIdentity> identities = new ArrayList<>();
+    List<ResourceReceipt> receipts = new ArrayList<>();
     for (HasMetadata resource : resources) {
-      identities.add(ResourceIdentity.from(resource, namespace));
+      if (resource instanceof GenericKubernetesResource) {
+        throw new IOException(
+            "Generic Kubernetes resources require provider-discovered GVR metadata");
+      }
+      receipts.add(receipt(resource, namespace,
+          ResourceDefinitionContext.fromResourceType(resource.getClass())));
+    }
+    return receipts;
+  }
+
+  private static List<ResourceIdentity> identities(List<ResourceReceipt> receipts)
+      throws IOException {
+    if (receipts == null || receipts.isEmpty()) {
+      throw new IOException("Kubernetes resource identity bundle is empty");
+    }
+    List<ResourceIdentity> identities = new ArrayList<>();
+    for (ResourceReceipt receipt : receipts) {
+      if (receipt == null) {
+        throw new IOException("Kubernetes resource receipt is missing");
+      }
+      identities.add(receipt.identity);
     }
     return identities;
+  }
+
+  static ResourceReceipt receipt(HasMetadata resource,
+                                 String namespace,
+                                 ResourceDefinitionContext context) throws IOException {
+    return new ResourceReceipt(ResourceIdentity.from(resource, namespace, context));
   }
 
   private static String encode(List<ResourceIdentity> identities) throws IOException {
@@ -104,8 +152,10 @@ final class K8sOwnedResourceRetirement {
       plain.append(identity.apiVersion).append('\t')
           .append(identity.plural).append('\t')
           .append(identity.kind).append('\t')
+          .append(identity.namespaced ? "N" : "C").append('\t')
           .append(identity.name).append('\t')
-          .append(identity.uid);
+          .append(identity.uid).append('\t')
+          .append(identity.resourceVersion);
     }
     String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(
         plain.toString().getBytes(StandardCharsets.UTF_8));
@@ -115,13 +165,15 @@ final class K8sOwnedResourceRetirement {
     return encoded;
   }
 
-  static String pendingResourceDescriptor(HasMetadata resource) throws IOException {
+  static String pendingResourceDescriptor(HasMetadata resource,
+                                          ResourceDefinitionContext context) throws IOException {
     if (resource == null || resource.getMetadata() == null
         || resource.getApiVersion() == null || resource.getKind() == null
-        || resource.getMetadata().getName() == null) {
+        || resource.getMetadata().getName() == null || context == null) {
       throw new IOException("Kubernetes pending resource identity is incomplete");
     }
-    String plain = resource.getApiVersion() + "\t" + resource.getKind() + "\t"
+    String plain = resource.getApiVersion() + "\t" + context.getPlural() + "\t"
+        + resource.getKind() + "\t" + (context.isNamespaceScoped() ? "N" : "C") + "\t"
         + resource.getMetadata().getName();
     String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(
         plain.getBytes(StandardCharsets.UTF_8));
@@ -131,20 +183,34 @@ final class K8sOwnedResourceRetirement {
     return encoded;
   }
 
-  static void validateRequestedResource(HasMetadata resource, String namespace)
+  static void validateRequestedResource(HasMetadata resource,
+                                        String namespace,
+                                        ResourceDefinitionContext context)
       throws IOException {
-    if (resource == null || resource.getMetadata() == null
-        || !namespace.equals(resource.getMetadata().getNamespace())) {
+    if (resource == null || resource.getMetadata() == null || context == null
+        || (context.isNamespaceScoped()
+            && !namespace.equals(resource.getMetadata().getNamespace()))
+        || (!context.isNamespaceScoped()
+            && StringUtils.isNotBlank(resource.getMetadata().getNamespace()))) {
       throw new IOException("Kubernetes requested resource namespace is inconsistent");
     }
-    new ResourceIdentity(resource.getApiVersion(), resource.getPlural(), resource.getKind(),
-        resource.getMetadata().getName(), "pending-provider-uid");
+    new ResourceIdentity(resource.getApiVersion(), context.getPlural(), resource.getKind(),
+        context.isNamespaceScoped(), resource.getMetadata().getName(),
+        "pending-provider-uid", "pending-provider-resource-version");
   }
 
   static void retire(KubernetesClient client,
                      String locator,
                      long deadlineNanos) throws IOException {
     ParsedLocator parsed = parse(locator);
+    Set<String> verifiedGvrs = new HashSet<>();
+    for (ResourceIdentity identity : parsed.resources) {
+      String gvr = identity.apiVersion + "\u0000" + identity.plural + "\u0000"
+          + identity.kind + "\u0000" + identity.namespaced;
+      if (verifiedGvrs.add(gvr)) {
+        verifyProviderGvr(client, identity, deadlineNanos);
+      }
+    }
     while (System.nanoTime() < deadlineNanos) {
       List<ResourceIdentity> remaining = new ArrayList<>();
       for (ResourceIdentity identity : parsed.resources) {
@@ -160,10 +226,13 @@ final class K8sOwnedResourceRetirement {
       }
       remaining.sort(Comparator.comparingInt(K8sOwnedResourceRetirement::retirementOrder));
       for (ResourceIdentity identity : remaining) {
+        // resourceVersion is immutable receipt evidence from the create response, but it is not a
+        // deletion precondition: legitimate controller/status updates advance it. UID is the
+        // provider-enforced incarnation boundary that prevents deleting a replacement object.
         DeleteOptions options = new DeleteOptionsBuilder()
             .withPreconditions(new PreconditionsBuilder().withUid(identity.uid).build())
             .build();
-        K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
+        K8sStandardInterpreterLauncher.callCleanupBeforeDeadline(
             client, deadlineNanos, "Kubernetes exact resource deletion", () -> {
               client.raw(resourcePath(parsed.namespace, identity), "DELETE", options);
               return null;
@@ -178,6 +247,34 @@ final class K8sOwnedResourceRetirement {
       }
     }
     throw new IOException("Kubernetes exact resources did not terminate before deadline");
+  }
+
+  private static void verifyProviderGvr(KubernetesClient client,
+                                        ResourceIdentity identity,
+                                        long deadlineNanos) throws IOException {
+    APIResourceList discovered = K8sStandardInterpreterLauncher.callCleanupBeforeDeadline(
+        client, deadlineNanos, "Kubernetes retirement GVR discovery",
+        () -> client.getApiResources(identity.apiVersion));
+    if (discovered == null || discovered.getResources() == null
+        || !identity.apiVersion.equals(discovered.getGroupVersion())) {
+      throw new IOException("Kubernetes provider did not return the persisted API group/version");
+    }
+    APIResource matched = null;
+    for (APIResource candidate : discovered.getResources()) {
+      if (candidate != null && identity.kind.equals(candidate.getKind())
+          && StringUtils.isNotBlank(candidate.getName())
+          && candidate.getName().indexOf('/') < 0) {
+        if (matched != null) {
+          throw new IOException("Kubernetes provider returned an ambiguous persisted GVR");
+        }
+        matched = candidate;
+      }
+    }
+    if (matched == null || matched.getNamespaced() == null
+        || !identity.plural.equals(matched.getName())
+        || identity.namespaced != matched.getNamespaced()) {
+      throw new IOException("Kubernetes persisted GVR does not match provider discovery");
+    }
   }
 
   static boolean isExactBundleLocator(String locator) {
@@ -197,15 +294,38 @@ final class K8sOwnedResourceRetirement {
     }
   }
 
+  static boolean containsReceipt(String locator,
+                                 String apiVersion,
+                                 String plural,
+                                 String kind,
+                                 boolean namespaced,
+                                 String name,
+                                 String uid,
+                                 String resourceVersion) {
+    try {
+      return parse(locator).resources.stream().anyMatch(identity ->
+          identity.apiVersion.equals(apiVersion) && identity.plural.equals(plural)
+              && identity.kind.equals(kind) && identity.namespaced == namespaced
+              && identity.name.equals(name) && identity.uid.equals(uid)
+              && identity.resourceVersion.equals(resourceVersion));
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
   private static GenericKubernetesResource observe(KubernetesClient client,
                                                     String namespace,
                                                     ResourceIdentity identity,
                                                     long deadlineNanos) throws IOException {
     ResourceDefinitionContext context = resourceContext(identity);
-    return K8sStandardInterpreterLauncher.callProviderBeforeDeadline(
-        client, deadlineNanos, "Kubernetes exact resource inspection",
-        () -> client.genericKubernetesResources(context).inNamespace(namespace)
-            .withName(identity.name).get());
+    return K8sStandardInterpreterLauncher.callCleanupBeforeDeadline(
+        client, deadlineNanos, "Kubernetes exact resource inspection", () -> {
+          if (identity.namespaced) {
+            return client.genericKubernetesResources(context).inNamespace(namespace)
+                .withName(identity.name).get();
+          }
+          return client.genericKubernetesResources(context).withName(identity.name).get();
+        });
   }
 
   private static ResourceDefinitionContext resourceContext(ResourceIdentity identity) {
@@ -221,17 +341,18 @@ final class K8sOwnedResourceRetirement {
         .withVersion(version)
         .withPlural(identity.plural)
         .withKind(identity.kind)
-        .withNamespaced(true)
+        .withNamespaced(identity.namespaced)
         .build();
   }
 
   private static String resourcePath(String namespace, ResourceIdentity identity) {
     int separator = identity.apiVersion.indexOf('/');
+    String namespacePath = identity.namespaced ? "/namespaces/" + namespace : "";
     if (separator < 0) {
-      return "/api/" + identity.apiVersion + "/namespaces/" + namespace + "/"
+      return "/api/" + identity.apiVersion + namespacePath + "/"
           + identity.plural + "/" + identity.name;
     }
-    return "/apis/" + identity.apiVersion + "/namespaces/" + namespace + "/"
+    return "/apis/" + identity.apiVersion + namespacePath + "/"
         + identity.plural + "/" + identity.name;
   }
 
@@ -259,11 +380,15 @@ final class K8sOwnedResourceRetirement {
     List<ResourceIdentity> resources = new ArrayList<>();
     for (String line : new String(decoded, StandardCharsets.UTF_8).split("\\n", -1)) {
       String[] identity = line.split("\\t", -1);
-      if (identity.length != 5) {
+      if (identity.length != 7) {
         throw new IOException("Kubernetes exact resource entry is invalid");
       }
+      if (!"N".equals(identity[3]) && !"C".equals(identity[3])) {
+        throw new IOException("Kubernetes resource scope is invalid");
+      }
       resources.add(new ResourceIdentity(
-          identity[0], identity[1], identity[2], identity[3], identity[4]));
+          identity[0], identity[1], identity[2], "N".equals(identity[3]),
+          identity[4], identity[5], identity[6]));
     }
     boolean podPresent = full && resources.stream().anyMatch(resource ->
         "Pod".equals(resource.kind) && fields[2].equals(resource.name)
@@ -304,40 +429,72 @@ final class K8sOwnedResourceRetirement {
     }
   }
 
+  static final class ResourceReceipt {
+    private final ResourceIdentity identity;
+
+    private ResourceReceipt(ResourceIdentity identity) {
+      this.identity = identity;
+    }
+  }
+
   private static final class ResourceIdentity {
     private final String apiVersion;
     private final String plural;
     private final String kind;
+    private final boolean namespaced;
     private final String name;
     private final String uid;
+    private final String resourceVersion;
 
     private ResourceIdentity(String apiVersion,
                              String plural,
                              String kind,
+                             boolean namespaced,
                              String name,
-                             String uid) throws IOException {
+                             String uid,
+                             String resourceVersion) throws IOException {
       if (apiVersion == null || !apiVersion.matches("[A-Za-z0-9.-]+(?:/[A-Za-z0-9.-]+)?")
           || plural == null || !plural.matches("[a-z0-9.-]{1,253}")
           || kind == null || !kind.matches("[A-Za-z][A-Za-z0-9]{0,127}")
           || name == null || !name.matches("[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
-          || uid == null || !uid.matches("[A-Za-z0-9_.-]{1,256}")) {
+          || uid == null || !uid.matches("[A-Za-z0-9_.-]{1,256}")
+          || !isSafeOpaqueField(resourceVersion, 512)) {
         throw new IOException("Kubernetes resource identity is incomplete");
       }
       this.apiVersion = apiVersion;
       this.plural = plural;
       this.kind = kind;
+      this.namespaced = namespaced;
       this.name = name;
       this.uid = uid;
+      this.resourceVersion = resourceVersion;
     }
 
-    private static ResourceIdentity from(HasMetadata resource, String namespace)
+    private static ResourceIdentity from(HasMetadata resource,
+                                         String namespace,
+                                         ResourceDefinitionContext context)
         throws IOException {
       ObjectMeta metadata = resource == null ? null : resource.getMetadata();
-      if (metadata == null || !namespace.equals(metadata.getNamespace())) {
+      if (metadata == null || context == null
+          || (context.isNamespaceScoped() && !namespace.equals(metadata.getNamespace()))
+          || (!context.isNamespaceScoped() && StringUtils.isNotBlank(metadata.getNamespace()))) {
         throw new IOException("Kubernetes resource namespace is inconsistent");
       }
-      return new ResourceIdentity(resource.getApiVersion(), resource.getPlural(),
-          resource.getKind(), metadata.getName(), metadata.getUid());
+      String contextApiVersion = context.getGroup() == null || context.getGroup().isEmpty()
+          ? context.getVersion() : context.getGroup() + "/" + context.getVersion();
+      if (!resource.getApiVersion().equals(contextApiVersion)
+          || !resource.getKind().equals(context.getKind())) {
+        throw new IOException("Kubernetes provider GVR does not match the created resource");
+      }
+      return new ResourceIdentity(resource.getApiVersion(), context.getPlural(),
+          resource.getKind(), context.isNamespaceScoped(), metadata.getName(), metadata.getUid(),
+          metadata.getResourceVersion());
     }
+  }
+
+  private static boolean isSafeOpaqueField(String value, int maximumLength) {
+    return value != null && !value.isEmpty() && value.length() <= maximumLength
+        && value.indexOf('\n') < 0 && value.indexOf('\r') < 0
+        && value.indexOf('\t') < 0 && value.indexOf('\0') < 0;
   }
 }

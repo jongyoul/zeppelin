@@ -185,6 +185,10 @@ ordinary overlap; if separate JVMs nevertheless race to publish the same immutab
 ledger preserves the conflicting provider records and fails closed. Kubernetes multi-resource
 launches similarly persist each provider-returned UID before the next create request. A pending
 create name remains a blocker, never deletion authority, even when earlier receipts are exact.
+Generic Kubernetes receipts use provider discovery for the exact GVR and persist the returned UID
+and creation resourceVersion; a Java runtime class name is not accepted as provider identity.
+Admission and exact-identity cleanup have separate bounded worker pools, and exhaustion of either
+one remains fail closed without cancelling an already running provider call.
 
 **Insecure-default ruling (recorded).** The PMC has ruled that every insecure
 §5a default above is a *dev-convenience / by-design* choice, not the supported

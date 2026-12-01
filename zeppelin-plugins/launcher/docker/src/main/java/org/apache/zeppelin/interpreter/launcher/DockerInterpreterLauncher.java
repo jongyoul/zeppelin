@@ -103,7 +103,7 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
         ? identity.getLocator().substring("docker:".length()) : null;
     DockerClient client = createDockerClient(deadlineNanos);
     try {
-      requireProviderAuthority(identity, ProviderOperationDeadline.call(
+      requireProviderAuthority(identity, ProviderOperationDeadline.callCleanup(
           deadlineNanos, "Docker provider authority attestation",
           () -> providerAuthority(client, zConf)));
       if (containerId == null) {
@@ -116,7 +116,7 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
       IOException lastFailure = null;
       while (System.nanoTime() < deadlineNanos) {
         try {
-          ContainerInfo info = ProviderOperationDeadline.call(
+          ContainerInfo info = ProviderOperationDeadline.callCleanup(
               deadlineNanos, "Docker container inspection",
               () -> client.inspectContainer(retirementContainerId));
           if (!retirementContainerId.equals(info.id())) {
@@ -129,7 +129,7 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
           lastFailure = e;
         }
         try {
-          ProviderOperationDeadline.run(deadlineNanos, "Docker container kill", () -> {
+          ProviderOperationDeadline.runCleanup(deadlineNanos, "Docker container kill", () -> {
             client.killContainer(retirementContainerId);
             return null;
           });
@@ -140,7 +140,7 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
           lastFailure = e;
         }
         try {
-          ProviderOperationDeadline.run(deadlineNanos, "Docker container removal", () -> {
+          ProviderOperationDeadline.runCleanup(deadlineNanos, "Docker container removal", () -> {
             client.removeContainer(retirementContainerId);
             return null;
           });
