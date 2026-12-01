@@ -93,6 +93,7 @@ import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -113,6 +114,12 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   private static final int CALLBACK_TOKEN_BYTES = 32;
   private static final int MAX_LIBRARY_ENTRIES = 10_000;
   private static final int MAX_QUEUED_ACTIONS_PER_EXECUTION = 32;
+  private static final Set<ExecutionCallbackClass> ASYNC_CALLBACK_CLASSES =
+      Collections.unmodifiableSet(EnumSet.of(
+          ExecutionCallbackClass.OUTPUT_MUTATION,
+          ExecutionCallbackClass.ANGULAR_MUTATION,
+          ExecutionCallbackClass.RUNTIME_INFO,
+          ExecutionCallbackClass.CONFIG_MUTATION));
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private static final ThreadLocal<String> AUTHENTICATED_INTERPRETER_GROUP = new ThreadLocal<>();
   private static final ThreadLocal<CallbackCredential> AUTHENTICATED_CREDENTIAL =
@@ -134,6 +141,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   private final Map<String, ExecutionIdentity> executionsByAuthenticationId =
       new ConcurrentHashMap<>();
   private final Map<String, ExecutionIdentity> executionsById = new ConcurrentHashMap<>();
+  private final Map<ExecutionSourceKey, ExecutionIdentity> executionsBySource =
+      new ConcurrentHashMap<>();
   private final Map<String, QueuedExecutionAuthorization> queuedAuthorizations =
       new ConcurrentHashMap<>();
   private final Semaphore libraryReadPermits = new Semaphore(2, true);
@@ -419,8 +428,14 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         group.getInterpreterSetting().getId(), context.getNoteId(), context.getParagraphId(),
         subject, note, paragraph, authorizationRevision,
         EnumSet.allOf(ExecutionCallbackClass.class));
-    executionsById.put(identity.executionId, identity);
-    executionsByAuthenticationId.put(identity.authenticationId, identity);
+    synchronized (authorization) {
+      executionsById.put(identity.executionId, identity);
+      executionsByAuthenticationId.put(identity.authenticationId, identity);
+      ExecutionIdentity previous = executionsBySource.put(identity.sourceKey, identity);
+      if (previous != null && previous != identity) {
+        revokeExecution(previous);
+      }
+    }
     return new ExecutionRegistration(identity);
   }
 
@@ -434,10 +449,12 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
       if (identity.state == ExecutionState.REVOKED) {
         return false;
       }
-      if (identity.state == ExecutionState.DRAINING) {
+      if (identity.state == ExecutionState.DRAINING
+          || identity.state == ExecutionState.ASYNC_ACTIVE) {
         return isExecutionValid(identity, true);
       }
-      identity.state = ExecutionState.DRAINING;
+      identity.state = identity.asyncRetained
+          ? ExecutionState.ASYNC_ACTIVE : ExecutionState.DRAINING;
     }
     AuthorizationService authorization =
         interpreterSettingManager.getNotebook().getAuthorizationService();
@@ -466,13 +483,18 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         interpreterSettingManager.getNotebook().getAuthorizationService();
     synchronized (authorization) {
       boolean current = isExecutionValid(identity, true);
+      boolean published = false;
       try {
         if (current) {
           terminalPublisher.run();
+          identity.terminalPublished = true;
+          published = true;
         }
         return current;
       } finally {
-        revokeExecution(identity);
+        if (!published || identity.state != ExecutionState.ASYNC_ACTIVE) {
+          revokeExecution(identity);
+        }
       }
     }
   }
@@ -532,11 +554,18 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   private void revokeExecution(ExecutionIdentity identity) {
+    revokeExecution(identity, true);
+  }
+
+  private void revokeExecution(ExecutionIdentity identity, boolean closeAuthenticatedConnections) {
     identity.state = ExecutionState.REVOKED;
     revokeQueuedAuthorizations(identity);
     executionsById.remove(identity.executionId, identity);
     executionsByAuthenticationId.remove(identity.authenticationId, identity);
-    closeConnections(identity.connections);
+    executionsBySource.remove(identity.sourceKey, identity);
+    if (closeAuthenticatedConnections) {
+      closeConnections(identity.connections);
+    }
   }
 
   private void revokeQueuedAuthorizations(ExecutionIdentity identity) {
@@ -586,6 +615,51 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     }
   }
 
+  private void retainAsyncExecution(ExecutionIdentity identity)
+      throws InterpreterRPCException {
+    synchronized (identity) {
+      if (identity.state != ExecutionState.ACTIVE
+          || !isExecutionValid(identity, false)) {
+        throw new InterpreterRPCException(
+            "Interpreter execution is unavailable for asynchronous retention");
+      }
+      identity.asyncRetained = true;
+    }
+  }
+
+  private void releaseAsyncExecution(ExecutionIdentity identity)
+      throws InterpreterRPCException {
+    boolean terminalPublished;
+    synchronized (identity) {
+      if (identity.state == ExecutionState.ACTIVE) {
+        // The asynchronous task completed before interpret() returned. Let the ordinary terminal
+        // path drain and revoke after the response is published.
+        identity.asyncRetained = false;
+        return;
+      }
+      if (identity.state != ExecutionState.ASYNC_ACTIVE) {
+        throw new InterpreterRPCException(
+            "Interpreter asynchronous execution is no longer active");
+      }
+      identity.asyncRetained = false;
+      identity.state = ExecutionState.DRAINING;
+      terminalPublished = identity.terminalPublished;
+    }
+    try {
+      revokeQueuedAuthorizations(identity);
+      runner.run();
+      if (isExecutionValid(identity, true)) {
+        listener.checkpointOutput(identity.noteId, identity.paragraphId);
+      }
+    } finally {
+      if (terminalPublished) {
+        // Return the release acknowledgement before the interpreter closes its local pool. The
+        // identity maps are already removed, so this transport cannot authorize another request.
+        revokeExecution(identity, false);
+      }
+    }
+  }
+
   private ExecutionIdentity requireExecution(String noteId,
                                               String paragraphId,
                                               ExecutionCallbackClass callbackClass)
@@ -597,6 +671,11 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     if (callbackClass == null || !identity.allowedCallbacks.contains(callbackClass)) {
       throw new InterpreterRPCException(
           "Interpreter execution callback class is not permitted");
+    }
+    if (identity.state == ExecutionState.ASYNC_ACTIVE
+        && !ASYNC_CALLBACK_CLASSES.contains(callbackClass)) {
+      throw new InterpreterRPCException(
+          "Interpreter asynchronous callback class is not permitted");
     }
     if (noteId != null && !StringUtils.equals(identity.noteId, noteId)) {
       throw new InterpreterRPCException("Callback note does not match the live execution");
@@ -725,6 +804,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   private boolean isExecutionValid(ExecutionIdentity identity, boolean allowDraining) {
     if (identity == null || executionsById.get(identity.executionId) != identity
         || !(identity.state == ExecutionState.ACTIVE
+            || identity.state == ExecutionState.ASYNC_ACTIVE
             || (allowDraining && identity.state == ExecutionState.DRAINING))) {
       return false;
     }
@@ -736,6 +816,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         && queuedAuthorizations.get(authorization.id) == authorization
         && executionsById.get(authorization.identity.executionId) == authorization.identity
         && (authorization.identity.state == ExecutionState.ACTIVE
+            || authorization.identity.state == ExecutionState.ASYNC_ACTIVE
             || authorization.identity.state == ExecutionState.DRAINING)
         && isExecutionIncarnationValid(authorization.identity);
   }
@@ -1225,6 +1306,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   private enum ExecutionState {
     ACTIVE,
+    ASYNC_ACTIVE,
     DRAINING,
     REVOKED
   }
@@ -1250,6 +1332,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     private final String settingId;
     private final String noteId;
     private final String paragraphId;
+    private final ExecutionSourceKey sourceKey;
     private final AuthenticationInfo subject;
     private final Note note;
     private final Paragraph paragraph;
@@ -1258,6 +1341,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     private final Map<ResourceId, ResourceTargetLease> issuedResources =
         new ConcurrentHashMap<>();
     private volatile ExecutionState state = ExecutionState.ACTIVE;
+    private volatile boolean asyncRetained;
+    private volatile boolean terminalPublished;
     private final Set<TTransport> connections = ConcurrentHashMap.newKeySet();
     private int queuedActions;
 
@@ -1284,6 +1369,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
       this.settingId = settingId;
       this.noteId = noteId;
       this.paragraphId = paragraphId;
+      this.sourceKey = new ExecutionSourceKey(
+          processCredential.interpreterGroupId, noteId, paragraphId, subject.getUser());
       this.subject = subject;
       this.note = note;
       this.paragraph = paragraph;
@@ -1292,6 +1379,44 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
           EnumSet.copyOf(allowedCallbacks));
       this.authenticationId = RemoteInterpreterEventClient.callbackAuthenticationId(
           processCredential.interpreterGroupId, token);
+    }
+  }
+
+  /** Exact logical source key; components are never joined into a forgeable delimiter string. */
+  private static final class ExecutionSourceKey {
+    private final String interpreterGroupId;
+    private final String noteId;
+    private final String paragraphId;
+    private final String principal;
+
+    private ExecutionSourceKey(String interpreterGroupId,
+                               String noteId,
+                               String paragraphId,
+                               String principal) {
+      this.interpreterGroupId = interpreterGroupId;
+      this.noteId = noteId;
+      this.paragraphId = paragraphId;
+      this.principal = principal;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      if (this == other) {
+        return true;
+      }
+      if (!(other instanceof ExecutionSourceKey)) {
+        return false;
+      }
+      ExecutionSourceKey that = (ExecutionSourceKey) other;
+      return Objects.equals(interpreterGroupId, that.interpreterGroupId)
+          && Objects.equals(noteId, that.noteId)
+          && Objects.equals(paragraphId, that.paragraphId)
+          && Objects.equals(principal, that.principal);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(interpreterGroupId, noteId, paragraphId, principal);
     }
   }
 
@@ -1688,6 +1813,22 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         }.getType());
     String noteId = paraInfos.get("noteId");
     String paraId = paraInfos.get("paraId");
+    String asyncControl = paraInfos.get(RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL);
+    if (asyncControl != null) {
+      withExecution(ExecutionCallbackClass.RUNTIME_INFO,
+          noteId, paraId, execution -> {
+            if (RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN.equals(asyncControl)) {
+              retainAsyncExecution(execution);
+            } else if (RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE.equals(asyncControl)) {
+              releaseAsyncExecution(execution);
+            } else {
+              throw new InterpreterRPCException(
+                  "Interpreter asynchronous callback control is invalid");
+            }
+            return null;
+          });
+      return;
+    }
     withExecution(ExecutionCallbackClass.RUNTIME_INFO,
         noteId, paraId, execution -> {
       String settingId =

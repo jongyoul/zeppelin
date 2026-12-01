@@ -66,6 +66,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -85,6 +86,9 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   public static final String CALLBACK_TOKEN_PROPERTY = "zeppelin.interpreter.event.token";
   public static final String INTERPRETER_GROUP_PROPERTY = "zeppelin.interpreter.group.id";
   public static final String EXECUTION_TOKEN_PROPERTY = "zeppelin.interpreter.execution.token";
+  public static final String ASYNC_CALLBACK_CONTROL = "zeppelin.internal.async.callback";
+  public static final String ASYNC_CALLBACK_RETAIN = "retain";
+  public static final String ASYNC_CALLBACK_RELEASE = "release";
 
   public static final String SASL_MECHANISM = "DIGEST-MD5";
   public static final String SASL_PROTOCOL = "zeppelin";
@@ -565,6 +569,27 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
     } catch (Exception e) {
       LOGGER.warn("Fail to onParaInfosReceived: {}", infos, e);
     }
+  }
+
+  /** Retains the current authenticated execution for explicitly asynchronous callbacks. */
+  void retainAsyncExecution(String noteId, String paragraphId) {
+    sendAsyncExecutionControl(noteId, paragraphId, ASYNC_CALLBACK_RETAIN);
+  }
+
+  /** Releases a previously retained asynchronous execution. */
+  void releaseAsyncExecution(String noteId, String paragraphId) {
+    sendAsyncExecutionControl(noteId, paragraphId, ASYNC_CALLBACK_RELEASE);
+  }
+
+  private void sendAsyncExecutionControl(String noteId, String paragraphId, String control) {
+    Map<String, String> infos = new HashMap<>();
+    infos.put("noteId", noteId);
+    infos.put("paraId", paragraphId);
+    infos.put(ASYNC_CALLBACK_CONTROL, control);
+    callRemoteFunction(client -> {
+      client.sendParagraphInfo(intpGroupId, GSON.toJson(infos));
+      return null;
+    });
   }
 
   @Override

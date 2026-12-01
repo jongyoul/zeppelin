@@ -467,6 +467,70 @@ class RemoteInterpreterEventServerAuthenticationTest {
   }
 
   @Test
+  void concurrentTerminalRevocationCannotLeaveRegistrationCredentialActive()
+      throws Exception {
+    String bootstrapToken = eventServer.issueCallbackToken(OTHER_GROUP_ID);
+    RemoteInterpreterProcess secondProcess = mock(RemoteInterpreterProcess.class);
+    ManagedInterpreterGroup secondGroup = mock(ManagedInterpreterGroup.class);
+    InterpreterSetting secondSetting = mock(InterpreterSetting.class);
+    CountDownLatch registrationInsideProviderProof = new CountDownLatch(1);
+    CountDownLatch releaseProviderProof = new CountDownLatch(1);
+    when(secondProcess.getInterpreterGroupId()).thenReturn(OTHER_GROUP_ID);
+    when(secondProcess.getIncarnationId())
+        .thenReturn("33333333-3333-3333-3333-333333333333");
+    when(secondProcess.getProviderIdentity()).thenReturn("local:4321:8765:100");
+    when(secondProcess.isProviderIdentityCurrent("local:4321:8765:100")).thenReturn(true);
+    doAnswer(invocation -> {
+      registrationInsideProviderProof.countDown();
+      releaseProviderProof.await();
+      return null;
+    }).when(secondProcess).prepareRegistrationEndpoint("127.0.0.1", 23456);
+    when(secondGroup.getInterpreterProcess()).thenReturn(secondProcess);
+    when(secondGroup.getInterpreterSetting()).thenReturn(secondSetting);
+    when(manager.getInterpreterGroupById(OTHER_GROUP_ID)).thenReturn(secondGroup);
+    eventServer.bindCallbackCredential(
+        OTHER_GROUP_ID, bootstrapToken, secondProcess, OWNER);
+    RegisterInfo registration = new RegisterInfo("127.0.0.1", 23456, OTHER_GROUP_ID);
+    AtomicReference<Throwable> unexpected = new AtomicReference<>();
+
+    Thread registering = new Thread(() -> {
+      try (RemoteInterpreterEventClient bootstrap = new RemoteInterpreterEventClient(
+          eventServer.getHost(), eventServer.getPort(), 1, OTHER_GROUP_ID, bootstrapToken)) {
+        bootstrap.registerInterpreterProcess(registration);
+      } catch (RuntimeException expectedBootstrapRotation) {
+        // The bootstrap transport is intentionally closed during the committed rotation.
+      } catch (Throwable failure) {
+        unexpected.set(failure);
+      }
+    }, "concurrent-registration");
+    Thread revoking = new Thread(() -> {
+      try {
+        eventServer.revokeCallbackCredential(OTHER_GROUP_ID, secondProcess);
+      } catch (Throwable failure) {
+        unexpected.set(failure);
+      }
+    }, "concurrent-terminal-revocation");
+
+    registering.start();
+    assertTrue(registrationInsideProviderProof.await(5, TimeUnit.SECONDS));
+    revoking.start();
+    releaseProviderProof.countDown();
+    registering.join(TimeUnit.SECONDS.toMillis(5));
+    revoking.join(TimeUnit.SECONDS.toMillis(5));
+    assertFalse(registering.isAlive());
+    assertFalse(revoking.isAlive());
+    assertNull(unexpected.get());
+
+    String runtimeToken = RemoteInterpreterEventClient.deriveRuntimeCallbackToken(
+        bootstrapToken, registration);
+    try (RemoteInterpreterEventClient runtime = new RemoteInterpreterEventClient(
+        eventServer.getHost(), eventServer.getPort(), 1, OTHER_GROUP_ID, runtimeToken)) {
+      assertThrows(RuntimeException.class,
+          () -> runtime.registerInterpreterProcess(registration));
+    }
+  }
+
+  @Test
   void delayedUnregisterCannotRetireSameIdReplacementGroup() {
     ManagedInterpreterGroup replacementGroup = mock(ManagedInterpreterGroup.class);
     RemoteInterpreterProcess replacementProcess = mock(RemoteInterpreterProcess.class);
@@ -568,6 +632,56 @@ class RemoteInterpreterEventServerAuthenticationTest {
           eq(OWNER), any(org.apache.zeppelin.common.Message.class));
       verify(connectionManager, never()).broadcast(eq(NOTE_ID),
           any(org.apache.zeppelin.common.Message.class));
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void globalAngularUpdateAndRemoveRejectAclNoteAndGroupReplacement() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    AngularObject<String> initial = new AngularObject<>(
+        "global-value", "initial", null, null, null);
+    AngularObject<String> updated = new AngularObject<>(
+        "global-value", "updated", null, null, null);
+    AngularObject<String> local = new AngularObject<>(
+        "global-value", "initial", null, null, null);
+    when(angularObjectRegistry.get("global-value", null, null)).thenReturn(local);
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.addAngularObject(GROUP_ID, initial.toJson());
+        remote.updateAngularObject(GROUP_ID, updated.toJson());
+        remote.removeAngularObject(GROUP_ID, null, null, "global-value");
+        return null;
+      });
+
+      verify(angularObjectRegistry).add("global-value", "initial", null, null);
+      assertEquals("updated", local.get());
+      verify(angularObjectRegistry).remove("global-value", null, null);
+
+      authorizationRevision.set("2:1");
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.addAngularObject(GROUP_ID, initial.toJson());
+        return null;
+      }));
+
+      authorizationRevision.set("1:1");
+      Note replacement = new Note();
+      replacement.setId(NOTE_ID);
+      replacement.getParagraphs().add(new Paragraph(PARAGRAPH_ID, replacement, null));
+      currentNote.set(replacement);
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.updateAngularObject(GROUP_ID, updated.toJson());
+        return null;
+      }));
+
+      currentNote.set(note);
+      ManagedInterpreterGroup replacementGroup = mock(ManagedInterpreterGroup.class);
+      when(manager.getInterpreterGroupById(GROUP_ID)).thenReturn(replacementGroup);
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.removeAngularObject(GROUP_ID, null, null, "global-value");
+        return null;
+      }));
     } finally {
       eventServer.completeExecution(execution);
     }
@@ -919,6 +1033,130 @@ class RemoteInterpreterEventServerAuthenticationTest {
           execution, () -> callbackOrder.add("terminal")));
 
       assertEquals(List.of("checkpoint", "terminal"), callbackOrder);
+      assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
+    }
+  }
+
+  @Test
+  void explicitAsyncLeaseRetainsOnlyFlinkCallbackClassesUntilRelease() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
+                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
+                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN + "\"}");
+        return null;
+      });
+
+      assertTrue(eventServer.prepareExecutionCompletion(execution));
+      assertTrue(eventServer.publishTerminalAndRevoke(execution, () -> { }));
+      client.updateParagraphConfig(
+          NOTE_ID, PARAGRAPH_ID, Collections.singletonMap("checkpoint", "retained"));
+      assertEquals("retained", paragraph.getConfig().get("checkpoint"));
+
+      assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, Collections.emptyList(), Collections.emptyList(), PARAGRAPH_ID));
+        return null;
+      }));
+
+      client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
+                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
+                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE + "\"}");
+        return null;
+      });
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.updateParagraphConfig(
+            NOTE_ID, PARAGRAPH_ID, Collections.singletonMap("checkpoint", "forged"));
+        return null;
+      }));
+    }
+  }
+
+  @Test
+  void newExecutionRevokesRetainedLeaseForSameSourceIncarnation() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration first = beginExecution();
+    try (RemoteInterpreterEventClient firstClient = executionClient(first)) {
+      firstClient.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
+                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
+                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN + "\"}");
+        return null;
+      });
+      assertTrue(eventServer.prepareExecutionCompletion(first));
+      assertTrue(eventServer.publishTerminalAndRevoke(first, () -> { }));
+
+      RemoteInterpreterEventServer.ExecutionRegistration replacement = beginExecution();
+      try (RemoteInterpreterEventClient replacementClient = executionClient(replacement)) {
+        assertThrows(RuntimeException.class, () -> firstClient.callRemoteFunction(remote -> {
+          remote.updateParagraphConfig(
+              NOTE_ID, PARAGRAPH_ID, Collections.singletonMap("stale", "true"));
+          return null;
+        }));
+        replacementClient.updateParagraphConfig(
+            NOTE_ID, PARAGRAPH_ID, Collections.singletonMap("current", "true"));
+        assertEquals("true", paragraph.getConfig().get("current"));
+      } finally {
+        eventServer.completeExecution(replacement);
+      }
+    }
+  }
+
+  @Test
+  void exactSessionCloseRevokesRetainedAsyncLeaseBeforeSameIdRecreation() throws Exception {
+    List<Interpreter> exactSession = sessionIncarnation.get();
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
+                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
+                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN + "\"}");
+        return null;
+      });
+      assertTrue(eventServer.prepareExecutionCompletion(execution));
+      assertTrue(eventServer.publishTerminalAndRevoke(execution, () -> { }));
+
+      eventServer.revokeExecutionsForSession(group, SESSION_ID, exactSession);
+      sessionIncarnation.set(Collections.singletonList(mock(Interpreter.class)));
+
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.updateParagraphConfig(
+            NOTE_ID, PARAGRAPH_ID, Collections.singletonMap("stale", "true"));
+        return null;
+      }));
+    }
+  }
+
+  @Test
+  void asyncReleaseBeforeTerminalStillPublishesThenRevokes() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    AtomicBoolean terminalPublished = new AtomicBoolean();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
+                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
+                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN + "\"}");
+        return null;
+      });
+      assertTrue(eventServer.prepareExecutionCompletion(execution));
+      client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
+                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
+                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE + "\"}");
+        return null;
+      });
+
+      assertTrue(eventServer.publishTerminalAndRevoke(
+          execution, () -> terminalPublished.set(true)));
+      assertTrue(terminalPublished.get());
       assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
     }
   }

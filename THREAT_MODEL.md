@@ -214,13 +214,19 @@ retirement-pending in its managed group, so ordinary group close cannot tombston
 retained launcher reporting bounded termination. This compatibility path does not
 resolve the local containment boundary or make this candidate release-ready.
 
-Interpreter output and result helpers may create child threads. The current execution context is
-inherited by those child threads, but it resolves only an execution-scoped callback binding that is
-removed and whose transport is closed at terminal state. This propagation is a compatibility
-mechanism, not a cross-principal security boundary; per-principal process isolation remains the
-boundary against reflective access inside the JVM. Global Angular objects remain global only within
-that principal's exact interpreter group. Callback-driven browser updates are multicast solely to
-that subject and only for readable notes that resolve to the same group object.
+Interpreter output and result helpers may create asynchronous work. A helper that must outlive
+`interpret()` acquires an explicit execution callback lease before returning and releases it when
+the exact asynchronous job ends; worker threads bind that retained context explicitly rather than
+relying on thread creation or executor inheritance. After paragraph terminal publication, a
+retained lease permits only output, Angular, paragraph-config, and runtime-info callbacks. It never
+permits paragraph execution, resource access, or paragraph-list reads. Release drains and
+checkpoints output before revocation, while cancel, session/process teardown, ACL or object
+replacement, and a new execution for the same source revoke the old lease. A lost release response
+cannot restore authority. This propagation is a compatibility mechanism, not a cross-principal
+security boundary; per-principal process isolation remains the boundary against reflective access
+inside the JVM. Global Angular objects remain global only within that principal's exact interpreter
+group. Callback-driven browser updates are multicast solely to that subject and only for readable
+notes that resolve to the same group object.
 
 The restart ledger is a single-server-writer contract. Coordinated `Recreate` deployment prevents
 ordinary overlap; if separate JVMs nevertheless race to publish the same immutable generation, the

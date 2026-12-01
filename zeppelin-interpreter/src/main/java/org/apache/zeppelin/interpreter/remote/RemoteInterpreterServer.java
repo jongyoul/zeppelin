@@ -884,6 +884,7 @@ public class RemoteInterpreterServer extends Thread
           throws InterpreterRPCException, TException {
     RemoteInterpreterEventClient executionClient = null;
     InterpreterContext context = null;
+    ExecutionCallbackBinding executionBinding = null;
     try {
       if (LOGGER.isDebugEnabled()) {
         LOGGER.debug("st:\n{}", st);
@@ -907,8 +908,8 @@ public class RemoteInterpreterServer extends Thread
           interpreterGroupId, executionToken);
       context = convert(scopedContext, getExecutionCallbackFacade());
       context.setInterpreterClassName(intp.getClassName());
-      ExecutionCallbackBinding executionBinding =
-          new ExecutionCallbackBinding(executionClient);
+      executionBinding = new ExecutionCallbackBinding(executionClient, context);
+      context.setAsyncCallbackLeaseSupplier(executionBinding::retainAsyncCallbacks);
       if (executionCallbackClients.putIfAbsent(context, executionBinding) != null) {
         throw new InterpreterRPCException("Interpreter execution callback is already registered");
       }
@@ -965,13 +966,9 @@ public class RemoteInterpreterServer extends Thread
       LOGGER.error("Internal error when interpret code", e);
       throw new InterpreterRPCException(e.toString());
     } finally {
-      if (context != null && executionClient != null) {
-        ExecutionCallbackBinding binding = executionCallbackClients.get(context);
-        if (binding != null && binding.client == executionClient) {
-          executionCallbackClients.remove(context, binding);
-        }
-      }
-      if (executionClient != null) {
+      if (executionBinding != null) {
+        executionBinding.finishInterpret();
+      } else if (executionClient != null) {
         executionClient.close();
       }
     }
@@ -1124,6 +1121,10 @@ public class RemoteInterpreterServer extends Thread
           LOGGER.error("Fail to unregister yarn app", e);
         }
       }
+      for (ExecutionCallbackBinding binding :
+          new ArrayList<>(executionCallbackClients.values())) {
+        binding.closeLocal();
+      }
       // Try to unregister the interpreter process in case the interpreter process exit unpredictable via ShutdownHook
       if (intpEventClient != null && CAUSE_SHUTDOWN_HOOK.equals(cause)) {
         try {
@@ -1175,11 +1176,94 @@ public class RemoteInterpreterServer extends Thread
     }
   }
 
-  private static final class ExecutionCallbackBinding {
+  private final class ExecutionCallbackBinding {
     private final RemoteInterpreterEventClient client;
+    private final InterpreterContext context;
+    private int asyncRetainers;
+    private boolean retentionPublished;
+    private boolean interpretFinished;
+    private boolean closed;
 
-    private ExecutionCallbackBinding(RemoteInterpreterEventClient client) {
+    private ExecutionCallbackBinding(RemoteInterpreterEventClient client,
+                                     InterpreterContext context) {
       this.client = client;
+      this.context = context;
+    }
+
+    private InterpreterContext.AsyncCallbackLease retainAsyncCallbacks() {
+      synchronized (this) {
+        if (closed || interpretFinished) {
+          throw new IllegalStateException("Interpreter execution callback is no longer active");
+        }
+        if (!retentionPublished) {
+          client.retainAsyncExecution(context.getNoteId(), context.getParagraphId());
+          retentionPublished = true;
+        }
+        asyncRetainers++;
+      }
+      return new InterpreterContext.AsyncCallbackLease() {
+        private boolean released;
+
+        @Override
+        public synchronized void close() {
+          if (!released) {
+            released = true;
+            releaseAsyncCallbacks();
+          }
+        }
+      };
+    }
+
+    private void releaseAsyncCallbacks() {
+      boolean releaseRemote = false;
+      synchronized (this) {
+        if (closed || asyncRetainers == 0) {
+          return;
+        }
+        asyncRetainers--;
+        releaseRemote = interpretFinished && asyncRetainers == 0;
+      }
+      if (releaseRemote) {
+        releaseRemoteAndClose();
+      }
+    }
+
+    private void finishInterpret() {
+      boolean closeNow;
+      boolean releaseRemote;
+      synchronized (this) {
+        interpretFinished = true;
+        closeNow = asyncRetainers == 0;
+        releaseRemote = closeNow && retentionPublished;
+      }
+      if (releaseRemote) {
+        releaseRemoteAndClose();
+      } else if (closeNow) {
+        closeLocal();
+      }
+    }
+
+    private void releaseRemoteAndClose() {
+      try {
+        client.releaseAsyncExecution(context.getNoteId(), context.getParagraphId());
+      } catch (RuntimeException e) {
+        // A lost release response cannot re-authorize the local process. The server also revokes
+        // this execution on replacement, session close, credential rotation, or process teardown.
+        LOGGER.warn("Unable to release retained interpreter callback execution", e);
+      } finally {
+        closeLocal();
+      }
+    }
+
+    private void closeLocal() {
+      synchronized (this) {
+        if (closed) {
+          return;
+        }
+        closed = true;
+      }
+      executionCallbackClients.remove(context, this);
+      client.close();
     }
 
     private void bindCurrentThread() {

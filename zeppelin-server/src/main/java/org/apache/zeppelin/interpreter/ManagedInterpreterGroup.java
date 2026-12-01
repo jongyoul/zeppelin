@@ -30,7 +30,9 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Collectors;
 
@@ -55,6 +57,7 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
   private volatile long lastUsedTimeInMillis = System.currentTimeMillis();
   private volatile boolean launchingInterpreterProcess;
   private ProcessState processState = ProcessState.EMPTY;
+  private boolean closing;
 
   /**
    * Create InterpreterGroup with given id and interpreterSetting, used in ZeppelinServer
@@ -213,14 +216,27 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
   @Override
   public void close() {
     LOGGER.info("Close InterpreterGroup: {}", id);
-    List<String> sessionIds = new ArrayList<>(sessions.keySet());
-    if (sessionIds.isEmpty()) {
-      closeProcessIfUnused();
-      return;
+    Map<String, List<Interpreter>> sessionsToClose = new LinkedHashMap<>();
+    synchronized (this) {
+      closing = true;
+      for (Map.Entry<String, List<Interpreter>> entry : sessions.entrySet()) {
+        if (sessions.remove(entry.getKey(), entry.getValue())) {
+          sessionsToClose.put(entry.getKey(), entry.getValue());
+        }
+      }
     }
-    for (String sessionId : sessionIds) {
-      close(sessionId);
+
+    InterpreterSettingManager manager = interpreterSetting == null
+        ? null : interpreterSetting.getInterpreterSettingManager();
+    RemoteInterpreterEventServer eventServer =
+        manager == null ? null : manager.getInterpreterEventServer();
+    for (Map.Entry<String, List<Interpreter>> entry : sessionsToClose.entrySet()) {
+      if (eventServer != null) {
+        eventServer.revokeExecutionsForSession(this, entry.getKey(), entry.getValue());
+      }
+      close(entry.getValue());
     }
+    closeProcessIfUnused();
   }
 
   /**
@@ -342,6 +358,9 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
   }
 
   public synchronized List<Interpreter> getOrCreateSession(String user, String sessionId) {
+    if (closing) {
+      throw new IllegalStateException("Interpreter group is closing");
+    }
     if (sessions.containsKey(sessionId)) {
       return sessions.get(sessionId);
     } else {

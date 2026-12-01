@@ -26,6 +26,7 @@ import org.apache.zeppelin.user.AuthenticationInfo;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * Interpreter context
@@ -36,6 +37,17 @@ public class InterpreterContext {
   // transport closed when the exact execution finishes.
   private static final ThreadLocal<InterpreterContext> threadIC = new InheritableThreadLocal<>();
   public InterpreterOutput out;
+
+  /**
+   * Revocable authority for callbacks that intentionally outlive interpret(). Implementations
+   * must release the exact execution binding when the asynchronous operation ends.
+   */
+  public interface AsyncCallbackLease extends AutoCloseable {
+    @Override
+    void close();
+  }
+
+  private static final AsyncCallbackLease NOOP_ASYNC_CALLBACK_LEASE = () -> { };
 
   public static InterpreterContext get() {
     return threadIC.get();
@@ -79,6 +91,7 @@ public class InterpreterContext {
   private Map<String, Integer> progressMap;
   private Map<String, String> localProperties = new HashMap<>();
   private RemoteInterpreterEventClient intpEventClient;
+  private Supplier<AsyncCallbackLease> asyncCallbackLeaseSupplier;
 
   /**
    * Builder class for InterpreterContext
@@ -154,6 +167,12 @@ public class InterpreterContext {
 
     public Builder setIntpEventClient(RemoteInterpreterEventClient intpEventClient) {
       context.intpEventClient = intpEventClient;
+      return this;
+    }
+
+    public Builder setAsyncCallbackLeaseSupplier(
+        Supplier<AsyncCallbackLease> asyncCallbackLeaseSupplier) {
+      context.asyncCallbackLeaseSupplier = asyncCallbackLeaseSupplier;
       return this;
     }
 
@@ -289,6 +308,20 @@ public class InterpreterContext {
 
   public void setIntpEventClient(RemoteInterpreterEventClient intpEventClient) {
     this.intpEventClient = intpEventClient;
+  }
+
+  /**
+   * Retains this exact execution's authenticated callback binding for asynchronous interpreter
+   * work. Local in-process contexts need no transport retention and receive a no-op lease.
+   */
+  public AsyncCallbackLease retainAsyncCallbacks() {
+    return asyncCallbackLeaseSupplier == null
+        ? NOOP_ASYNC_CALLBACK_LEASE : asyncCallbackLeaseSupplier.get();
+  }
+
+  public void setAsyncCallbackLeaseSupplier(
+      Supplier<AsyncCallbackLease> asyncCallbackLeaseSupplier) {
+    this.asyncCallbackLeaseSupplier = asyncCallbackLeaseSupplier;
   }
 
   public InterpreterOutput out() {

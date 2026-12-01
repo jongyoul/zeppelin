@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -36,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class RemoteInterpreterProcessTest {
@@ -130,6 +132,27 @@ class RemoteInterpreterProcessTest {
     process.stop();
     assertFalse(process.isProviderRetirementPending());
     assertEquals(2, notifications.get());
+  }
+
+  @Test
+  void windowsPostIdentityAbortUsesRetainedLauncherNotPosixRetirement() throws Exception {
+    ExecRemoteInterpreterProcess process = new ExecRemoteInterpreterProcess(
+        1, "localhost", ":", "/tmp/interpreter", "/tmp/repo", new HashMap<>(),
+        5_000, 1, "setting", "group", false, "interpreter.cmd");
+    ExecRemoteInterpreterProcess.InterpreterProcessLauncher launcher = mock(
+        ExecRemoteInterpreterProcess.InterpreterProcessLauncher.class);
+    InterpreterProcessLaunchIdentity windowsIdentity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.LOCAL_PROCESS, "group",
+        "11111111-1111-1111-1111-111111111111", "local:123:456:789",
+        InterpreterProcessLaunchIdentity.localProviderAuthority());
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    process.setWindowsPreparedLaunchForTesting(launcher, windowsIdentity, deadlineNanos);
+
+    process.abortPreparedStart();
+
+    verify(launcher).stop();
+    verify(launcher).waitForTerminationUntil(deadlineNanos);
+    assertFalse(process.isProviderRetirementPending());
   }
 
   @Test

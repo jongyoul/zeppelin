@@ -386,7 +386,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
         if (admissionRemainingNanos <= 0) {
           LOGGER.info("Interpreter docker creation is time out in {} seconds",
               getConnectTimeout() / 1000);
-          cleanupContainerQuietly(launchDeadlineNanos);
+          publishLaunchCleanup(cleanupContainerQuietly(launchDeadlineNanos));
           throw new IOException(
               "Launching zeppelin interpreter on docker is time out, kill it now");
         }
@@ -398,7 +398,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
         } catch (InterruptedException e) {
           // Restore interrupted state...
           Thread.currentThread().interrupt();
-          cleanupContainerQuietly(launchDeadlineNanos);
+          publishLaunchCleanup(cleanupContainerQuietly(launchDeadlineNanos));
           throw new IOException("Remote interpreter is not accessible", e);
         }
       }
@@ -419,13 +419,13 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
           LOGGER.error(e.getMessage(), e);
           // Restore interrupted state...
           Thread.currentThread().interrupt();
-          cleanupContainerQuietly(launchDeadlineNanos);
+          publishLaunchCleanup(cleanupContainerQuietly(launchDeadlineNanos));
           throw new IOException("Interrupted while verifying Docker interpreter endpoint", e);
         }
       }
     }
     if (!endpointReady) {
-      cleanupContainerQuietly(launchDeadlineNanos);
+      publishLaunchCleanup(cleanupContainerQuietly(launchDeadlineNanos));
       throw new IOException("Docker interpreter endpoint was not ready before deadline");
     }
   }

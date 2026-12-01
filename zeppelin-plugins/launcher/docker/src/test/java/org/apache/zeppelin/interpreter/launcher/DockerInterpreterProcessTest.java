@@ -32,6 +32,7 @@ import org.apache.zeppelin.interpreter.remote.RemoteInterpreterEventClient;
 import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -278,6 +279,62 @@ class DockerInterpreterProcessTest {
     // removeContainer must still fire despite the kill failure.
     verify(mockDocker).killContainer(anyString());
     verify(mockDocker).removeContainer(anyString());
+  }
+
+  @Test
+  void readinessCleanupPublishesTerminalOnlyAfterExactContainerRemoval() throws Exception {
+    DockerInterpreterProcess process = newProcess();
+    DockerClient docker = mock(DockerClient.class);
+    AtomicInteger notifications = new AtomicInteger();
+    process.setTerminationListener(notifications::incrementAndGet);
+    process.docker = docker;
+    stubOwnedContainerInfo(process, docker, true);
+
+    boolean terminal = invokeReadinessCleanup(process);
+    publishLaunchCleanup(process, terminal);
+
+    assertTrue(terminal);
+    assertFalse(process.isProviderRetirementPending());
+    assertEquals(1, notifications.get());
+    verify(docker).killContainer(CONTAINER_ID);
+    verify(docker).removeContainer(CONTAINER_ID);
+  }
+
+  @Test
+  void readinessCleanupFailurePublishesPendingAndPreservesOwnership() throws Exception {
+    DockerInterpreterProcess process = newProcess();
+    DockerClient docker = mock(DockerClient.class);
+    AtomicInteger notifications = new AtomicInteger();
+    process.setTerminationListener(notifications::incrementAndGet);
+    process.docker = docker;
+    stubOwnedContainerInfo(process, docker, true);
+    doThrow(new DockerException("kill failed")).when(docker).killContainer(CONTAINER_ID);
+    doThrow(new DockerException("remove failed")).when(docker).removeContainer(CONTAINER_ID);
+
+    boolean terminal = invokeReadinessCleanup(process);
+    publishLaunchCleanup(process, terminal);
+
+    assertFalse(terminal);
+    assertTrue(process.isProviderRetirementPending());
+    assertEquals(1, notifications.get());
+    assertEquals("docker:" + CONTAINER_ID, process.getProviderIdentity());
+  }
+
+  private static boolean invokeReadinessCleanup(DockerInterpreterProcess process)
+      throws Exception {
+    Method cleanup = DockerInterpreterProcess.class.getDeclaredMethod(
+        "cleanupContainerQuietly", long.class);
+    cleanup.setAccessible(true);
+    return (Boolean) cleanup.invoke(
+        process, System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
+  }
+
+  private static void publishLaunchCleanup(DockerInterpreterProcess process, boolean terminal)
+      throws Exception {
+    Method publish = DockerInterpreterProcess.class.getDeclaredMethod(
+        "publishLaunchCleanup", boolean.class);
+    publish.setAccessible(true);
+    publish.invoke(process, terminal);
   }
 
   // isAlive() reflects the container's actual state from the Docker daemon,

@@ -422,7 +422,7 @@ class RemoteInterpreterServerTest {
   }
 
   @Test
-  void callbackFacadePropagatesToExecutionChildrenAndRevokesWithBinding()
+  void callbackFacadeRetainsExplicitAsyncChildAndRevokesOnLeaseRelease()
       throws Exception {
     RemoteInterpreterServer server = new RemoteInterpreterServer(
         "localhost", RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(),
@@ -443,9 +443,10 @@ class RemoteInterpreterServerTest {
     Class<?> bindingClass = Class.forName(
         RemoteInterpreterServer.class.getName() + "$ExecutionCallbackBinding");
     Constructor<?> constructor = bindingClass.getDeclaredConstructor(
-        RemoteInterpreterEventClient.class);
+        RemoteInterpreterServer.class, RemoteInterpreterEventClient.class,
+        InterpreterContext.class);
     constructor.setAccessible(true);
-    Object binding = constructor.newInstance(victimClient);
+    Object binding = constructor.newInstance(server, victimClient, victimContext);
 
     Field clientsField = RemoteInterpreterServer.class.getDeclaredField(
         "executionCallbackClients");
@@ -453,6 +454,15 @@ class RemoteInterpreterServerTest {
     Map<InterpreterContext, Object> clients =
         (Map<InterpreterContext, Object>) clientsField.get(server);
     clients.put(victimContext, binding);
+
+    Method retain = bindingClass.getDeclaredMethod("retainAsyncCallbacks");
+    retain.setAccessible(true);
+    InterpreterContext.AsyncCallbackLease lease =
+        (InterpreterContext.AsyncCallbackLease) retain.invoke(binding);
+    Method finish = bindingClass.getDeclaredMethod("finishInterpret");
+    finish.setAccessible(true);
+    finish.invoke(binding);
+    assertEquals(binding, clients.get(victimContext));
 
     try {
       InterpreterContext.set(victimContext);
@@ -470,7 +480,11 @@ class RemoteInterpreterServerTest {
       assertNull(childFailure.get());
       verify(victimClient).getParagraphList("victim", "victim-note");
 
-      clients.remove(victimContext, binding);
+      lease.close();
+      verify(victimClient).retainAsyncExecution("victim-note", "victim-paragraph");
+      verify(victimClient).releaseAsyncExecution("victim-note", "victim-paragraph");
+      verify(victimClient).close();
+      assertFalse(clients.containsKey(victimContext));
       assertThrows(IllegalStateException.class,
           () -> victimContext.getIntpEventClient().getParagraphList(
               "victim", "victim-note"));

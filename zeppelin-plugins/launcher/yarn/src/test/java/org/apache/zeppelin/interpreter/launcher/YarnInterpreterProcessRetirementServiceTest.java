@@ -17,6 +17,9 @@
 package org.apache.zeppelin.interpreter.launcher;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -35,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -159,6 +163,108 @@ class YarnInterpreterProcessRetirementServiceTest {
     verify(client).getApplicationReport(applicationId);
     verify(client).killApplication(applicationId);
     verify(client).stop();
+  }
+
+  @Test
+  void launchBundleWaitsForLateBootstrapAndStagingOperationsBeforeTerminalCleanup()
+      throws Exception {
+    YarnRemoteInterpreterProcess process = mock(
+        YarnRemoteInterpreterProcess.class, CALLS_REAL_METHODS);
+    YarnClient client = mock(YarnClient.class);
+    FileSystem fileSystem = mock(FileSystem.class);
+    Path staging = new Path("hdfs://cluster/user/zeppelin/.zeppelinStaging/application_1_0001");
+    when(fileSystem.delete(staging, true)).thenReturn(true);
+    when(fileSystem.exists(staging)).thenReturn(false);
+
+    CountDownLatch publicationRelease = new CountDownLatch(1);
+    CountDownLatch deletionRelease = new CountDownLatch(1);
+    ProviderOperationDeadline.PendingOperationException pendingPublication = pendingOperation(
+        false, publicationRelease, () -> null);
+    ProviderOperationDeadline.PendingOperationException pendingDeletion = pendingOperation(
+        true, deletionRelease, () -> fileSystem.delete(staging, true));
+    setField(process, "yarnClient", client);
+    setField(process, "fs", fileSystem);
+    setField(process, "stagingDir", staging);
+    setField(process, "pendingBootstrapPublication", pendingPublication);
+    setField(process, "pendingStagingDeletion", pendingDeletion);
+
+    assertThrows(IOException.class, () -> retireLaunchBundle(
+        process, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)));
+    verify(client, never()).stop();
+
+    publicationRelease.countDown();
+    deletionRelease.countDown();
+    awaitCompletion(pendingPublication);
+    awaitCompletion(pendingDeletion);
+    retireLaunchBundle(process, System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
+
+    verify(fileSystem).delete(staging, true);
+    verify(fileSystem).exists(staging);
+    verify(client).stop();
+    assertTrue((Boolean) getField(process, "applicationRetired"));
+    assertTrue(getField(process, "stagingDir") == null);
+  }
+
+  private static ProviderOperationDeadline.PendingOperationException pendingOperation(
+      boolean cleanup,
+      CountDownLatch release,
+      ProviderOperationDeadline.Operation<?> operation) throws Exception {
+    try {
+      if (cleanup) {
+        ProviderOperationDeadline.callCleanup(
+            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50),
+            "test pending YARN cleanup", () -> {
+              release.await();
+              return operation.call();
+            });
+      } else {
+        ProviderOperationDeadline.call(
+            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50),
+            "test pending YARN publication", () -> {
+              release.await();
+              return operation.call();
+            });
+      }
+      throw new AssertionError("Provider operation unexpectedly completed");
+    } catch (ProviderOperationDeadline.PendingOperationException e) {
+      return e;
+    }
+  }
+
+  private static void awaitCompletion(
+      ProviderOperationDeadline.PendingOperationException operation) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (!operation.isComplete() && System.nanoTime() < deadline) {
+      Thread.yield();
+    }
+    assertTrue(operation.isComplete());
+  }
+
+  private static void retireLaunchBundle(YarnRemoteInterpreterProcess process, long deadline)
+      throws Exception {
+    Method method = YarnRemoteInterpreterProcess.class.getDeclaredMethod(
+        "retireLaunchBundle", long.class);
+    method.setAccessible(true);
+    try {
+      method.invoke(process, deadline);
+    } catch (InvocationTargetException e) {
+      if (e.getCause() instanceof Exception) {
+        throw (Exception) e.getCause();
+      }
+      throw e;
+    }
+  }
+
+  private static void setField(Object target, String name, Object value) throws Exception {
+    Field field = YarnRemoteInterpreterProcess.class.getDeclaredField(name);
+    field.setAccessible(true);
+    field.set(target, value);
+  }
+
+  private static Object getField(Object target, String name) throws Exception {
+    Field field = YarnRemoteInterpreterProcess.class.getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(target);
   }
 
   private static final class SaturatedAdmissionPool implements AutoCloseable {

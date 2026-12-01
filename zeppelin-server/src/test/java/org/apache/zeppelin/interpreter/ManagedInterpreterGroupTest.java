@@ -37,6 +37,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -163,6 +164,36 @@ class ManagedInterpreterGroupTest {
           + "open(). opener.alive=" + opener.isAlive() + ", closer.alive=" + closer.isAlive()
           + ", jvmDetectedMonitorDeadlock=" + (deadlocked != null));
     }
+  }
+
+  @Test
+  @Timeout(30)
+  void fullCloseAtomicallyRejectsSessionRecreationAndRevokesExactSession() throws Exception {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    when(setting.getInterpreterSettingManager()).thenReturn(manager);
+    when(manager.getInterpreterEventServer()).thenReturn(eventServer);
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("closing", setting, zConf);
+    LockProbeInterpreter probe = new LockProbeInterpreter(new Properties());
+    probe.setInterpreterGroup(group);
+    List<Interpreter> exactSession = new ArrayList<>();
+    exactSession.add(probe);
+    group.sessions.put("same-id", exactSession);
+
+    Thread closer = new Thread(group::close, "full-group-close");
+    synchronized (probe) {
+      closer.start();
+      assertTrue(probe.closeReached.await(5, TimeUnit.SECONDS));
+      assertThrows(IllegalStateException.class,
+          () -> group.getOrCreateSession("user", "same-id"));
+    }
+    closer.join(TimeUnit.SECONDS.toMillis(10));
+
+    assertFalse(closer.isAlive());
+    verify(eventServer).revokeExecutionsForSession(
+        group, "same-id", exactSession);
+    verify(setting).removeInterpreterGroup("closing", group);
   }
 
   @Test

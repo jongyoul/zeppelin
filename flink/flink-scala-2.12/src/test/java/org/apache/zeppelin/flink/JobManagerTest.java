@@ -18,8 +18,20 @@
 package org.apache.zeppelin.flink;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import org.apache.flink.api.common.JobID;
+import org.apache.flink.core.execution.JobClient;
+import org.apache.zeppelin.interpreter.InterpreterContext;
 import org.junit.jupiter.api.Test;
+
+import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 class JobManagerTest {
 
@@ -39,5 +51,32 @@ class JobManagerTest {
 
     richDuration = JobManager.toRichTimeDuration(24 * 60 * 60 + 60 + 1);
     assertEquals("1 days 0 hours 1 minutes 1 seconds", richDuration);
+  }
+
+  @Test
+  void progressPollerExplicitlyBindsAndReleasesAsyncCallbackLease() throws Exception {
+    Properties properties = new Properties();
+    properties.setProperty("zeppelin.flink.job.check_interval", "60000");
+    JobManager manager = new JobManager("http://127.0.0.1:1", "", properties);
+    CountDownLatch released = new CountDownLatch(1);
+    AtomicBoolean releasedFromExactContext = new AtomicBoolean();
+    AtomicReference<InterpreterContext> exactContext = new AtomicReference<>();
+    InterpreterContext context = InterpreterContext.builder()
+        .setNoteId("note")
+        .setParagraphId("paragraph")
+        .build();
+    exactContext.set(context);
+    context.setAsyncCallbackLeaseSupplier(() -> () -> {
+      releasedFromExactContext.set(InterpreterContext.get() == exactContext.get());
+      released.countDown();
+    });
+    JobClient jobClient = mock(JobClient.class);
+    when(jobClient.getJobID()).thenReturn(new JobID());
+
+    manager.addJob(context, jobClient);
+    manager.removeJob("paragraph");
+
+    assertTrue(released.await(5, TimeUnit.SECONDS));
+    assertTrue(releasedFromExactContext.get());
   }
 }

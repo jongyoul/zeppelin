@@ -137,12 +137,13 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
           getInterpreterGroupId(), getIncarnationId(), locator,
           InterpreterProcessLaunchIdentity.localProviderAuthority());
       setProviderAuthority(reservedLaunchIdentity.getProviderAuthority());
+      // From this point the retained launcher is the only exact authority for the Windows child.
+      // Publish pending before any further validation can fail so the managed group cannot discard
+      // a live child that still needs bounded launcher-owned retirement.
+      markProviderIdentityRetirementPending();
       if (!isProviderIdentityCurrent(locator)) {
         throw new IOException("Windows interpreter process identity changed during launch");
       }
-      // Windows has no durable restart-retirement adapter yet, but the live managed group still
-      // owns this exact launcher and must drive it through the ordinary bounded stop path.
-      markProviderIdentityRetirementPending();
       detectAndMonitorYarnApplication();
       launchState = LaunchState.RELEASED;
     } catch (IOException | RuntimeException e) {
@@ -261,7 +262,32 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     }
     InterpreterProcessLauncher launcher = interpreterProcessLauncher;
     IOException failure = null;
-    if (reservedLaunchIdentity != null && reservedLaunchDeadlineNanos != 0) {
+    if (windowsCompatibilityLaunch && launcher != null) {
+      // A Windows locator is not a POSIX process-group identity. Retire only through the exact
+      // ProcessLauncher object retained from creation, and never mint a new abort budget.
+      if (reservedLaunchDeadlineNanos == 0
+          || System.nanoTime() >= reservedLaunchDeadlineNanos) {
+        markProviderIdentityRetirementPending();
+        launchState = LaunchState.RETIREMENT_PENDING;
+        launchRetirementFailure = new IOException(
+            "Windows interpreter launch deadline expired before launcher retirement");
+        failure = launchRetirementFailure;
+      } else {
+        try {
+          launcherCleanupPerformed = true;
+          launcher.stop();
+          launcher.waitForTerminationUntil(reservedLaunchDeadlineNanos);
+          launchState = LaunchState.TERMINAL;
+          interpreterProcessLauncher = null;
+          markProviderIdentityTerminal();
+        } catch (IOException e) {
+          markProviderIdentityRetirementPending();
+          launchState = LaunchState.RETIREMENT_PENDING;
+          launchRetirementFailure = e;
+          failure = e;
+        }
+      }
+    } else if (reservedLaunchIdentity != null && reservedLaunchDeadlineNanos != 0) {
       try {
         new InterpreterProcessRetirementService().retire(
             reservedLaunchIdentity, reservedLaunchDeadlineNanos);
@@ -583,6 +609,15 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     this.interpreterProcessLauncher = launcher;
     this.windowsCompatibilityLaunch = true;
     markProviderIdentityRetirementPending();
+  }
+
+  @VisibleForTesting
+  void setWindowsPreparedLaunchForTesting(InterpreterProcessLauncher launcher,
+                                          InterpreterProcessLaunchIdentity identity,
+                                          long deadlineNanos) {
+    setWindowsCompatibilityLauncherForTesting(launcher);
+    this.reservedLaunchIdentity = identity;
+    this.reservedLaunchDeadlineNanos = deadlineNanos;
   }
 
   @Override

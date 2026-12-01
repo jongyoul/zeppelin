@@ -226,11 +226,14 @@ callback classes. Removing and recreating the same session ID cannot revive an o
 paragraph and server-local resource targets are rechecked as the same objects at
 final use; a remote resource remains bound to the exact owning process incarnation.
 
-Interpreter helpers that create child threads inherit the current execution context so supported
-asynchronous output paths continue to work. Those threads resolve only the exact live execution
-binding; completion removes the binding and closes its transport. Global Angular objects are scoped
-to that principal's interpreter group, and callback-driven UI updates are sent only to that user for
-readable notes using the same group.
+Interpreter helpers that intentionally outlive `interpret()` must acquire and release an explicit
+execution callback lease. Workers bind that exact context even when threads are reused. After the
+paragraph terminal state is published, the retained lease allows only output, Angular,
+paragraph-config, and runtime-info callbacks; it cannot run paragraphs, enumerate paragraphs, or
+access resources. Completion drains and checkpoints output and then revokes the lease. Cancel,
+session/process teardown, ACL or note/paragraph replacement, and a new execution of the same source
+also revoke it. Global Angular objects are scoped to that principal's interpreter group, and
+callback-driven UI updates are sent only to that user for readable notes using the same group.
 
 On Windows, ordinary interpreters continue to use `bin/interpreter.cmd`. Bootstrap credentials are
 delivered through owner-only ACL-protected files and IPC remains authenticated and confidential.

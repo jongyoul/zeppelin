@@ -76,10 +76,18 @@ public class JobManager {
       LOGGER.warn("The value of checkInterval must be positive {}", checkInterval);
       return;
     }
-    FlinkJobProgressPoller thread = new FlinkJobProgressPoller(flinkWebUrl, jobClient.getJobID(), context, checkInterval);
-    thread.setName("JobProgressPoller-Thread-" + paragraphId);
-    thread.start();
-    this.jobProgressPollerMap.put(jobClient.getJobID(), thread);
+    InterpreterContext.AsyncCallbackLease callbackLease = context.retainAsyncCallbacks();
+    try {
+      FlinkJobProgressPoller thread = new FlinkJobProgressPoller(
+          flinkWebUrl, jobClient.getJobID(), context, checkInterval, callbackLease);
+      thread.setName("JobProgressPoller-Thread-" + paragraphId);
+      this.jobProgressPollerMap.put(jobClient.getJobID(), thread);
+      thread.start();
+    } catch (RuntimeException e) {
+      callbackLease.close();
+      this.jobs.remove(paragraphId, jobClient);
+      throw e;
+    }
   }
 
   public void removeJob(String paragraphId) {
@@ -203,86 +211,101 @@ public class JobManager {
     private boolean isFirstPoll = true;
     private long checkInterval;
     private String latestCheckpointPath;
+    private final InterpreterContext.AsyncCallbackLease callbackLease;
 
-    FlinkJobProgressPoller(String flinkWebUrl, JobID jobId, InterpreterContext context, long checkInterval) {
+    FlinkJobProgressPoller(String flinkWebUrl, JobID jobId, InterpreterContext context,
+                           long checkInterval,
+                           InterpreterContext.AsyncCallbackLease callbackLease) {
       this.flinkWebUrl = flinkWebUrl;
       this.jobId = jobId;
       this.context = context;
-      this.isStreamingInsertInto = context.getLocalProperties().containsKey("flink.streaming.insert_into");
+      this.isStreamingInsertInto =
+          context.getLocalProperties().containsKey("flink.streaming.insert_into");
       this.checkInterval = checkInterval;
+      this.callbackLease = callbackLease;
     }
 
     @Override
     public void run() {
-      while (!Thread.currentThread().isInterrupted() && running.get()) {
+      // Executor/thread inheritance is not an authority boundary. Bind the exact retained context
+      // explicitly so this remains correct if the poller implementation later reuses workers.
+      InterpreterContext.set(context);
+      try {
+        while (!Thread.currentThread().isInterrupted() && running.get()) {
 
-        JsonNode rootNode = null;
-        try {
-          synchronized (running) {
-            running.wait(checkInterval);
-          }
-          rootNode = Unirest.get(flinkWebUrl + "/jobs/" + jobId.toString())
-                  .asJson().getBody();
-          JSONArray vertices = rootNode.getObject().getJSONArray("vertices");
-          int totalTasks = 0;
-          int finishedTasks = 0;
-          for (int i = 0; i < vertices.length(); ++i) {
-            JSONObject vertex = vertices.getJSONObject(i);
-            totalTasks += vertex.getInt("parallelism");
-            finishedTasks += vertex.getJSONObject("tasks").getInt("FINISHED");
-          }
-          LOGGER.debug("Total tasks:{}", totalTasks);
-          LOGGER.debug("Finished tasks:{}", finishedTasks);
-          if (finishedTasks != 0) {
-            this.progress = finishedTasks * 100 / totalTasks;
-            LOGGER.debug("Progress: {}", this.progress);
-          }
-          String jobState = rootNode.getObject().getString("state");
-          if (jobState.equalsIgnoreCase("finished")) {
-            break;
-          }
-          long duration = rootNode.getObject().getLong("duration") / 1000;
-
-          if (isStreamingInsertInto) {
-            if (isFirstPoll) {
-              StringBuilder builder = new StringBuilder("%angular ");
-              builder.append("<h1>Duration: {{duration}} </h1>");
-              builder.append("\n%text ");
-              context.out.clear(false);
-              context.out.write(builder.toString());
-              context.out.flush();
-              isFirstPoll = false;
+          JsonNode rootNode = null;
+          try {
+            synchronized (running) {
+              running.wait(checkInterval);
             }
-            context.getAngularObjectRegistry().add("duration",
-                    toRichTimeDuration(duration),
-                    context.getNoteId(),
-                    context.getParagraphId());
-          }
+            rootNode = Unirest.get(flinkWebUrl + "/jobs/" + jobId.toString())
+                    .asJson().getBody();
+            JSONArray vertices = rootNode.getObject().getJSONArray("vertices");
+            int totalTasks = 0;
+            int finishedTasks = 0;
+            for (int i = 0; i < vertices.length(); ++i) {
+              JSONObject vertex = vertices.getJSONObject(i);
+              totalTasks += vertex.getInt("parallelism");
+              finishedTasks += vertex.getJSONObject("tasks").getInt("FINISHED");
+            }
+            LOGGER.debug("Total tasks:{}", totalTasks);
+            LOGGER.debug("Finished tasks:{}", finishedTasks);
+            if (finishedTasks != 0) {
+              this.progress = finishedTasks * 100 / totalTasks;
+              LOGGER.debug("Progress: {}", this.progress);
+            }
+            String jobState = rootNode.getObject().getString("state");
+            if (jobState.equalsIgnoreCase("finished")) {
+              break;
+            }
+            long duration = rootNode.getObject().getLong("duration") / 1000;
 
-          // fetch checkpoints info and save the latest checkpoint into paragraph's config.
-          rootNode = Unirest.get(flinkWebUrl + "/jobs/" + jobId.toString() + "/checkpoints")
-                  .asJson().getBody();
-          if (rootNode.getObject().has("latest")) {
-            JSONObject latestObject = rootNode.getObject().getJSONObject("latest");
-            if (latestObject.has("completed") && latestObject.get("completed") instanceof JSONObject) {
-              JSONObject completedObject = latestObject.getJSONObject("completed");
-              if (completedObject.has("external_path")) {
-                String checkpointPath = completedObject.getString("external_path");
-                LOGGER.debug("Latest checkpoint path: {}", checkpointPath);
-                if (!StringUtils.isBlank(checkpointPath) && !checkpointPath.equals(latestCheckpointPath)) {
-                  Map<String, String> config = new HashMap<>();
-                  config.put(LATEST_CHECKPOINT_PATH, checkpointPath);
-                  LOGGER.info("Update latest checkpoint path: {}", checkpointPath);
-                  context.getIntpEventClient().updateParagraphConfig(
-                          context.getNoteId(), context.getParagraphId(), config);
-                  latestCheckpointPath = checkpointPath;
+            if (isStreamingInsertInto) {
+              if (isFirstPoll) {
+                StringBuilder builder = new StringBuilder("%angular ");
+                builder.append("<h1>Duration: {{duration}} </h1>");
+                builder.append("\n%text ");
+                context.out.clear(false);
+                context.out.write(builder.toString());
+                context.out.flush();
+                isFirstPoll = false;
+              }
+              context.getAngularObjectRegistry().add("duration",
+                      toRichTimeDuration(duration),
+                      context.getNoteId(),
+                      context.getParagraphId());
+            }
+
+            // fetch checkpoints info and save the latest checkpoint into paragraph's config.
+            rootNode = Unirest.get(flinkWebUrl + "/jobs/" + jobId.toString() + "/checkpoints")
+                    .asJson().getBody();
+            if (rootNode.getObject().has("latest")) {
+              JSONObject latestObject = rootNode.getObject().getJSONObject("latest");
+              if (latestObject.has("completed")
+                  && latestObject.get("completed") instanceof JSONObject) {
+                JSONObject completedObject = latestObject.getJSONObject("completed");
+                if (completedObject.has("external_path")) {
+                  String checkpointPath = completedObject.getString("external_path");
+                  LOGGER.debug("Latest checkpoint path: {}", checkpointPath);
+                  if (!StringUtils.isBlank(checkpointPath)
+                      && !checkpointPath.equals(latestCheckpointPath)) {
+                    Map<String, String> config = new HashMap<>();
+                    config.put(LATEST_CHECKPOINT_PATH, checkpointPath);
+                    LOGGER.info("Update latest checkpoint path: {}", checkpointPath);
+                    context.getIntpEventClient().updateParagraphConfig(
+                            context.getNoteId(), context.getParagraphId(), config);
+                    latestCheckpointPath = checkpointPath;
+                  }
                 }
               }
             }
+          } catch (Exception e) {
+            LOGGER.error("Fail to poll flink job progress via rest api", e);
           }
-        } catch (Exception e) {
-          LOGGER.error("Fail to poll flink job progress via rest api", e);
         }
+      } finally {
+        callbackLease.close();
+        InterpreterContext.remove();
       }
     }
 

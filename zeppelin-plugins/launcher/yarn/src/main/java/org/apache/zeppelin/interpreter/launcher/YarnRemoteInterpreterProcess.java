@@ -101,6 +101,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private YarnClient yarnClient;
   private ApplicationId appId;
   private volatile String providerIdentity;
+  private volatile boolean applicationRetired;
   private final String providerAuthority;
   private volatile long launchDeadlineNanos;
   private volatile long launchAdmissionDeadlineNanos;
@@ -109,6 +110,9 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private Path remoteCredentialReadyPath;
   private volatile ProviderOperationDeadline.PendingOperationException
       pendingBootstrapPublication;
+  private volatile ProviderOperationDeadline.PendingOperationException pendingStagingDeletion;
+  private volatile ProviderOperationDeadline.PendingOperationException pendingStagingInspection;
+  private volatile ProviderOperationDeadline.PendingOperationException pendingClientShutdown;
 
   // App files are world-wide readable and owner writable -> rw-r--r--
   private static final FsPermission APP_FILE_PERMISSION =
@@ -275,16 +279,18 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         throw e;
       }
       awaitBootstrapCredentialConsumption(launchAdmissionDeadlineNanos);
+      // Credential publication is part of the admitted provider bundle. A successful launch is
+      // not complete until any timed-out publication has resolved and private staging is gone.
+      reconcilePendingBootstrapPublication();
+      revokeStaging(launchDeadlineNanos);
     } catch (Exception e) {
       LOGGER.error("Fail to launch yarn interpreter process", e);
-      boolean terminal = appId == null;
-      if (appId != null) {
-        try {
-          revokeSubmittedApplication(launchDeadlineNanos);
-          terminal = stagingDir == null;
-        } catch (Exception cleanupFailure) {
-          e.addSuppressed(cleanupFailure);
-        }
+      boolean terminal = false;
+      try {
+        retireLaunchBundle(launchDeadlineNanos);
+        terminal = true;
+      } catch (Exception cleanupFailure) {
+        e.addSuppressed(cleanupFailure);
       }
       callbackToken = null;
       commandToken = null;
@@ -295,16 +301,6 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         notifyRetirementPending();
       }
       throw new IOException(e);
-    } finally {
-      if (stagingDir != null) {
-        try {
-          reconcilePendingBootstrapPublication();
-          revokeStaging(launchDeadlineNanos);
-        } catch (IOException e) {
-          revokeSubmittedApplication(launchDeadlineNanos);
-          throw e;
-        }
-      }
     }
   }
 
@@ -321,13 +317,17 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   }
 
   private void revokeSubmittedApplication(long deadlineNanos) throws IOException {
+    if (applicationRetired || appId == null) {
+      applicationRetired = true;
+      return;
+    }
     if (providerIdentity == null) {
       killSubmittedApplication(deadlineNanos);
     } else {
       retireExactApplication(deadlineNanos);
       isYarnAppRunning.set(false);
-      markProviderIdentityTerminal();
     }
+    applicationRetired = true;
   }
 
   private void reconcilePendingBootstrapPublication() throws IOException {
@@ -338,19 +338,124 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     if (!pending.isComplete()) {
       throw new IOException("YARN bootstrap credential publication remains pending");
     }
-    pending.completedResult();
-    pendingBootstrapPublication = null;
+    try {
+      pending.completedResult();
+    } finally {
+      pendingBootstrapPublication = null;
+    }
   }
 
   private void revokeStaging(long deadlineNanos) throws IOException {
-    ProviderOperationDeadline.callCleanup(
-        deadlineNanos, "YARN staging revocation", () -> this.fs.delete(stagingDir, true));
-    boolean remains = ProviderOperationDeadline.callCleanup(
-        deadlineNanos, "YARN staging revocation verification", () -> this.fs.exists(stagingDir));
+    if (stagingDir == null) {
+      return;
+    }
+    if (pendingStagingDeletion != null) {
+      if (!pendingStagingDeletion.isComplete()) {
+        throw new IOException("YARN staging revocation remains pending");
+      }
+      try {
+        pendingStagingDeletion.completedResult();
+      } finally {
+        pendingStagingDeletion = null;
+      }
+    } else {
+      try {
+        ProviderOperationDeadline.callCleanup(
+            deadlineNanos, "YARN staging revocation", () -> this.fs.delete(stagingDir, true));
+      } catch (ProviderOperationDeadline.PendingOperationException e) {
+        pendingStagingDeletion = e;
+        throw e;
+      }
+    }
+    boolean remains;
+    if (pendingStagingInspection != null) {
+      if (!pendingStagingInspection.isComplete()) {
+        throw new IOException("YARN staging revocation verification remains pending");
+      }
+      try {
+        remains = (Boolean) pendingStagingInspection.completedResult();
+      } finally {
+        pendingStagingInspection = null;
+      }
+    } else {
+      try {
+        remains = ProviderOperationDeadline.callCleanup(
+            deadlineNanos, "YARN staging revocation verification", () -> this.fs.exists(stagingDir));
+      } catch (ProviderOperationDeadline.PendingOperationException e) {
+        pendingStagingInspection = e;
+        throw e;
+      }
+    }
     if (remains) {
       throw new IOException(
           "YARN credential staging was not durably revoked; application remains blocked");
     }
+    stagingDir = null;
+    remoteCredentialPath = null;
+    remoteCredentialReadyPath = null;
+  }
+
+  /** Retires the exact application, credential staging, and client as one provider bundle. */
+  private void retireLaunchBundle(long deadlineNanos) throws IOException {
+    IOException failure = null;
+    try {
+      revokeSubmittedApplication(deadlineNanos);
+    } catch (IOException e) {
+      failure = e;
+    }
+    boolean publicationReconciled = false;
+    try {
+      reconcilePendingBootstrapPublication();
+      publicationReconciled = true;
+    } catch (IOException e) {
+      failure = appendFailure(failure, e);
+    }
+    if (publicationReconciled) {
+      try {
+        revokeStaging(deadlineNanos);
+      } catch (IOException e) {
+        failure = appendFailure(failure, e);
+      }
+    }
+    if (failure == null) {
+      shutdownYarnClient(deadlineNanos);
+      isYarnAppRunning.set(false);
+    }
+    if (failure != null) {
+      throw failure;
+    }
+  }
+
+  private void shutdownYarnClient(long deadlineNanos) throws IOException {
+    if (pendingClientShutdown != null) {
+      if (!pendingClientShutdown.isComplete()) {
+        throw new IOException("YARN client shutdown remains pending");
+      }
+      try {
+        pendingClientShutdown.completedResult();
+      } finally {
+        pendingClientShutdown = null;
+      }
+      return;
+    }
+    try {
+      ProviderOperationDeadline.runCleanup(
+          deadlineNanos, "YARN client shutdown", () -> {
+            yarnClient.stop();
+            return null;
+          });
+    } catch (ProviderOperationDeadline.PendingOperationException e) {
+      pendingClientShutdown = e;
+      throw e;
+    }
+  }
+
+  private static IOException appendFailure(IOException current, IOException additional) {
+    if (current == null) {
+      return additional;
+    }
+    current.addSuppressed(additional);
+    return current;
   }
 
   private ApplicationReport getApplicationReport(ApplicationId appId) throws YarnException, IOException {
@@ -899,18 +1004,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         super.close();
       }
 
-      if (appId != null) {
-        retireExactApplication(retirementDeadlineNanos);
-      }
-      reconcilePendingBootstrapPublication();
-      if (stagingDir != null) {
-        revokeStaging(retirementDeadlineNanos);
-      }
-      ProviderOperationDeadline.runCleanup(
-          retirementDeadlineNanos, "YARN client shutdown", () -> {
-        yarnClient.stop();
-        return null;
-      });
+      retireLaunchBundle(retirementDeadlineNanos);
       terminal = true;
       LOGGER.info("Remote process terminated");
     } catch (IOException e) {
