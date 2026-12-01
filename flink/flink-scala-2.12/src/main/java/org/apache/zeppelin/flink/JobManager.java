@@ -46,7 +46,7 @@ public class JobManager {
   public static final String SAVEPOINT_DIR = "savepointDir";
 
 
-  private Map<String, JobClient> jobs = new HashMap<>();
+  private Map<String, JobClient> jobs = new ConcurrentHashMap<>();
   private ConcurrentHashMap<JobID, FlinkJobProgressPoller> jobProgressPollerMap =
           new ConcurrentHashMap<>();
   private String flinkWebUrl;
@@ -65,27 +65,37 @@ public class JobManager {
 
   public void addJob(InterpreterContext context, JobClient jobClient) {
     String paragraphId = context.getParagraphId();
-    JobClient previousJobClient = this.jobs.put(paragraphId, jobClient);
-    if (previousJobClient != null) {
-      LOGGER.warn("There's another Job {} that is associated with paragraph {}",
-              jobClient.getJobID(), paragraphId);
-      return;
-    }
     long checkInterval = Long.parseLong(properties.getProperty("zeppelin.flink.job.check_interval", "1000"));
     if (checkInterval < 0) {
       LOGGER.warn("The value of checkInterval must be positive {}", checkInterval);
       return;
     }
-    InterpreterContext.AsyncCallbackLease callbackLease = context.retainAsyncCallbacks();
+    JobClient previousJobClient = this.jobs.putIfAbsent(paragraphId, jobClient);
+    if (previousJobClient != null) {
+      LOGGER.warn("There's another Job {} that is associated with paragraph {}",
+              jobClient.getJobID(), paragraphId);
+      return;
+    }
+    InterpreterContext.AsyncCallbackLease callbackLease = null;
+    FlinkJobProgressPoller thread = null;
     try {
-      FlinkJobProgressPoller thread = new FlinkJobProgressPoller(
+      callbackLease = context.retainAsyncCallbacks();
+      thread = new FlinkJobProgressPoller(
           flinkWebUrl, jobClient.getJobID(), context, checkInterval, callbackLease);
       thread.setName("JobProgressPoller-Thread-" + paragraphId);
-      this.jobProgressPollerMap.put(jobClient.getJobID(), thread);
+      if (this.jobProgressPollerMap.putIfAbsent(jobClient.getJobID(), thread) != null) {
+        throw new IllegalStateException(
+            "A progress poller already owns Flink job " + jobClient.getJobID());
+      }
       thread.start();
     } catch (RuntimeException e) {
-      callbackLease.close();
+      if (callbackLease != null) {
+        callbackLease.close();
+      }
       this.jobs.remove(paragraphId, jobClient);
+      if (thread != null) {
+        this.jobProgressPollerMap.remove(jobClient.getJobID(), thread);
+      }
       throw e;
     }
   }

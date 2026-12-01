@@ -1249,6 +1249,39 @@ public class InterpreterSetting {
     }
   }
 
+  /**
+   * Creates a process only while {@code expectedGroup} is still the exact registered owner.
+   *
+   * <p>The read lock is deliberately held through launcher construction and callback credential
+   * issuance. Otherwise a terminal listener can remove this group, install a same-id replacement,
+   * and leave the stale object holding a newly issued credential.</p>
+   */
+  RemoteInterpreterProcess createInterpreterProcess(ManagedInterpreterGroup expectedGroup,
+                                                     String userName,
+                                                     Properties properties)
+      throws IOException {
+    interpreterGroupReadLock.lock();
+    try {
+      if (expectedGroup == null || interpreterGroups.get(expectedGroup.getId()) != expectedGroup) {
+        throw new IOException("Interpreter group is no longer the registered launch owner");
+      }
+      return createInterpreterProcess(expectedGroup.getId(), userName, properties);
+    } finally {
+      interpreterGroupReadLock.unlock();
+    }
+  }
+
+  void requireCurrentInterpreterGroup(ManagedInterpreterGroup expectedGroup) throws IOException {
+    interpreterGroupReadLock.lock();
+    try {
+      if (expectedGroup == null || interpreterGroups.get(expectedGroup.getId()) != expectedGroup) {
+        throw new IOException("Interpreter group is no longer the registered launch owner");
+      }
+    } finally {
+      interpreterGroupReadLock.unlock();
+    }
+  }
+
   List<Interpreter> getOrCreateSession(String user, String noteId) {
     return getOrCreateSession(getExecutionContext(user, noteId));
   }

@@ -87,7 +87,9 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   public static final String INTERPRETER_GROUP_PROPERTY = "zeppelin.interpreter.group.id";
   public static final String EXECUTION_TOKEN_PROPERTY = "zeppelin.interpreter.execution.token";
   public static final String ASYNC_CALLBACK_CONTROL = "zeppelin.internal.async.callback";
+  public static final String ASYNC_CALLBACK_LEASE_ID = "zeppelin.internal.async.callback.lease";
   public static final String ASYNC_CALLBACK_RETAIN = "retain";
+  public static final String ASYNC_CALLBACK_RENEW = "renew";
   public static final String ASYNC_CALLBACK_RELEASE = "release";
 
   public static final String SASL_MECHANISM = "DIGEST-MD5";
@@ -572,20 +574,29 @@ public class RemoteInterpreterEventClient implements ResourcePoolConnector,
   }
 
   /** Retains the current authenticated execution for explicitly asynchronous callbacks. */
-  void retainAsyncExecution(String noteId, String paragraphId) {
-    sendAsyncExecutionControl(noteId, paragraphId, ASYNC_CALLBACK_RETAIN);
+  void retainAsyncExecution(String noteId, String paragraphId, String leaseId) {
+    sendAsyncExecutionControl(noteId, paragraphId, ASYNC_CALLBACK_RETAIN, leaseId);
+  }
+
+  /** Renews the exact retained asynchronous execution transaction. */
+  void renewAsyncExecution(String noteId, String paragraphId, String leaseId) {
+    sendAsyncExecutionControl(noteId, paragraphId, ASYNC_CALLBACK_RENEW, leaseId);
   }
 
   /** Releases a previously retained asynchronous execution. */
-  void releaseAsyncExecution(String noteId, String paragraphId) {
-    sendAsyncExecutionControl(noteId, paragraphId, ASYNC_CALLBACK_RELEASE);
+  void releaseAsyncExecution(String noteId, String paragraphId, String leaseId) {
+    sendAsyncExecutionControl(noteId, paragraphId, ASYNC_CALLBACK_RELEASE, leaseId);
   }
 
-  private void sendAsyncExecutionControl(String noteId, String paragraphId, String control) {
+  private void sendAsyncExecutionControl(String noteId,
+                                         String paragraphId,
+                                         String control,
+                                         String leaseId) {
     Map<String, String> infos = new HashMap<>();
     infos.put("noteId", noteId);
     infos.put("paraId", paragraphId);
     infos.put(ASYNC_CALLBACK_CONTROL, control);
+    infos.put(ASYNC_CALLBACK_LEASE_ID, leaseId);
     callRemoteFunction(client -> {
       client.sendParagraphInfo(intpGroupId, GSON.toJson(infos));
       return null;

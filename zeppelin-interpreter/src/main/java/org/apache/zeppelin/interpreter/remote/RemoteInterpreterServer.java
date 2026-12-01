@@ -102,6 +102,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -109,6 +110,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -125,6 +127,7 @@ public class RemoteInterpreterServer extends Thread
   private static final String TEST_COMMAND_CREDENTIAL =
       "remote-interpreter-server-test-command-credential";
   private static final long CALLBACK_REGISTRATION_TIMEOUT_SECONDS = 30;
+  private static final long ASYNC_CALLBACK_RENEW_SECONDS = 60;
   private static final String DISTRIBUTED_CREDENTIAL_FILE = "zeppelin-interpreter-credential";
 
   public static final int DEFAULT_SHUTDOWN_TIMEOUT = 2000;
@@ -1125,6 +1128,7 @@ public class RemoteInterpreterServer extends Thread
           new ArrayList<>(executionCallbackClients.values())) {
         binding.closeLocal();
       }
+      resultCleanService.shutdownNow();
       // Try to unregister the interpreter process in case the interpreter process exit unpredictable via ShutdownHook
       if (intpEventClient != null && CAUSE_SHUTDOWN_HOOK.equals(cause)) {
         try {
@@ -1179,10 +1183,13 @@ public class RemoteInterpreterServer extends Thread
   private final class ExecutionCallbackBinding {
     private final RemoteInterpreterEventClient client;
     private final InterpreterContext context;
+    private final String asyncLeaseId = UUID.randomUUID().toString();
     private int asyncRetainers;
     private boolean retentionPublished;
+    private boolean retentionAcknowledged;
     private boolean interpretFinished;
     private boolean closed;
+    private ScheduledFuture<?> renewalFuture;
 
     private ExecutionCallbackBinding(RemoteInterpreterEventClient client,
                                      InterpreterContext context) {
@@ -1195,11 +1202,21 @@ public class RemoteInterpreterServer extends Thread
         if (closed || interpretFinished) {
           throw new IllegalStateException("Interpreter execution callback is no longer active");
         }
-        if (!retentionPublished) {
-          client.retainAsyncExecution(context.getNoteId(), context.getParagraphId());
-          retentionPublished = true;
-        }
         asyncRetainers++;
+        if (!retentionAcknowledged) {
+          // Publish the transaction id before the RPC. If the response is lost after the server
+          // commits, finishInterpret() still owns an idempotent release for the exact lease.
+          retentionPublished = true;
+          try {
+            client.retainAsyncExecution(
+                context.getNoteId(), context.getParagraphId(), asyncLeaseId);
+            retentionAcknowledged = true;
+            scheduleRenewal();
+          } catch (RuntimeException e) {
+            asyncRetainers--;
+            throw e;
+          }
+        }
       }
       return new InterpreterContext.AsyncCallbackLease() {
         private boolean released;
@@ -1245,7 +1262,9 @@ public class RemoteInterpreterServer extends Thread
 
     private void releaseRemoteAndClose() {
       try {
-        client.releaseAsyncExecution(context.getNoteId(), context.getParagraphId());
+        cancelRenewal();
+        client.releaseAsyncExecution(
+            context.getNoteId(), context.getParagraphId(), asyncLeaseId);
       } catch (RuntimeException e) {
         // A lost release response cannot re-authorize the local process. The server also revokes
         // this execution on replacement, session close, credential rotation, or process teardown.
@@ -1261,9 +1280,37 @@ public class RemoteInterpreterServer extends Thread
           return;
         }
         closed = true;
+        cancelRenewal();
       }
       executionCallbackClients.remove(context, this);
       client.close();
+    }
+
+    private void scheduleRenewal() {
+      if (renewalFuture == null) {
+        renewalFuture = resultCleanService.scheduleWithFixedDelay(() -> {
+          synchronized (ExecutionCallbackBinding.this) {
+            if (closed || !retentionAcknowledged) {
+              return;
+            }
+            try {
+              client.renewAsyncExecution(
+                  context.getNoteId(), context.getParagraphId(), asyncLeaseId);
+            } catch (RuntimeException e) {
+              // The server-side absolute lease expires if renewal cannot be authenticated. Do not
+              // create a replacement execution identity from mutable interpreter context.
+              LOGGER.warn("Unable to renew retained interpreter callback execution", e);
+            }
+          }
+        }, ASYNC_CALLBACK_RENEW_SECONDS, ASYNC_CALLBACK_RENEW_SECONDS, TimeUnit.SECONDS);
+      }
+    }
+
+    private synchronized void cancelRenewal() {
+      if (renewalFuture != null) {
+        renewalFuture.cancel(false);
+        renewalFuture = null;
+      }
     }
 
     private void bindCurrentThread() {

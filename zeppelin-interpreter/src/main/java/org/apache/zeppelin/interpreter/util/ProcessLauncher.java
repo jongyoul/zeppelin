@@ -345,6 +345,51 @@ public abstract class ProcessLauncher implements ExecuteResultHandler {
         && expectedIdentity.equals(getProcessIdentity(mainClass, interpreterGroupId));
   }
 
+  /**
+   * Checks an already attested local PID/birth identity without relying on launcher ancestry.
+   *
+   * <p>This is required on Windows where the launcher root can exit before the reserved Java
+   * child. PID plus start instant prevents an ABA replacement from satisfying the check.</p>
+   */
+  public boolean isExactProcessIdentityCurrent(String expectedIdentity) {
+    if (expectedIdentity == null || !expectedIdentity.startsWith("local:")) {
+      return false;
+    }
+    String[] fields = expectedIdentity.split(":", -1);
+    try {
+      if (fields.length != 4) {
+        return false;
+      }
+      long pid = Long.parseLong(fields[1]);
+      Instant expectedStart = Instant.ofEpochSecond(
+          Long.parseLong(fields[2]), Integer.parseInt(fields[3]));
+      Optional<ProcessHandle> processHandle = ProcessHandle.of(pid);
+      return processHandle.map(ProcessHandle::isAlive).orElse(false)
+          && processHandle.flatMap(handle -> handle.info().startInstant())
+              .map(expectedStart::equals).orElse(false);
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** Waits for the exact attested local process rather than only the launcher root. */
+  public void waitForExactProcessIdentityTerminationUntil(String expectedIdentity,
+                                                          long absoluteDeadlineNanos)
+      throws IOException {
+    while (isExactProcessIdentityCurrent(expectedIdentity)
+        && System.nanoTime() < absoluteDeadlineNanos) {
+      try {
+        TimeUnit.MILLISECONDS.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while retiring exact interpreter process", e);
+      }
+    }
+    if (isExactProcessIdentityCurrent(expectedIdentity)) {
+      throw new IOException("Exact interpreter process did not stop before deadline");
+    }
+  }
+
   private static boolean matchesInterpreter(ProcessHandle.Info info,
                                             String mainClass,
                                             String interpreterGroupId) {

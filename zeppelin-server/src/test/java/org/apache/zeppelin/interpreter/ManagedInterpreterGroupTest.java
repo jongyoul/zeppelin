@@ -294,22 +294,21 @@ class ManagedInterpreterGroupTest {
     RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
     RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
     Properties properties = new Properties();
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("failed", setting, zConf);
     when(setting.getInterpreterSettingManager()).thenReturn(manager);
     when(manager.getInterpreterEventServer()).thenReturn(eventServer);
     when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
-    when(setting.createInterpreterProcess("failed", "user", properties)).thenReturn(process);
+    when(setting.createInterpreterProcess(group, "user", properties)).thenReturn(process);
     doThrow(new IOException("simulated provider start failure"))
         .when(process).start("user");
     when(process.isProviderRetirementPending()).thenReturn(true);
-    ManagedInterpreterGroup group = new ManagedInterpreterGroup("failed", setting, zConf);
-
     assertThrows(IOException.class,
         () -> group.getOrCreateInterpreterProcess("user", properties));
     assertThrows(IOException.class,
         () -> group.getOrCreateInterpreterProcess("user", properties));
 
     verify(process, times(1)).stop();
-    verify(setting, times(1)).createInterpreterProcess("failed", "user", properties);
+    verify(setting, times(1)).createInterpreterProcess(group, "user", properties);
     assertEquals(process, group.getInterpreterProcess());
   }
 
@@ -321,15 +320,14 @@ class ManagedInterpreterGroupTest {
     RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
     RemoteInterpreterProcess process = mock(RemoteInterpreterProcess.class);
     Properties properties = new Properties();
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("failed", setting, zConf);
     when(setting.getInterpreterSettingManager()).thenReturn(manager);
     when(manager.getInterpreterEventServer()).thenReturn(eventServer);
     when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
-    when(setting.createInterpreterProcess("failed", "user", properties)).thenReturn(process);
+    when(setting.createInterpreterProcess(group, "user", properties)).thenReturn(process);
     when(process.isProviderRetirementPending()).thenReturn(true);
     doThrow(new IOException("simulated durable post-init checkpoint failure"))
         .when(recoveryStorage).onInterpreterClientStart(process);
-    ManagedInterpreterGroup group = new ManagedInterpreterGroup("failed", setting, zConf);
-
     assertThrows(IOException.class,
         () -> group.getOrCreateInterpreterProcess("user", properties));
     group.close();
@@ -348,15 +346,15 @@ class ManagedInterpreterGroupTest {
     RemoteInterpreterProcess failed = mock(RemoteInterpreterProcess.class);
     RemoteInterpreterProcess replacement = mock(RemoteInterpreterProcess.class);
     Properties properties = new Properties();
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("retry", setting, zConf);
     when(setting.getInterpreterSettingManager()).thenReturn(manager);
     when(manager.getInterpreterEventServer()).thenReturn(eventServer);
     when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
-    when(setting.createInterpreterProcess("retry", "user", properties))
+    when(setting.createInterpreterProcess(group, "user", properties))
         .thenReturn(failed, replacement);
     doThrow(new IOException("simulated provider start failure"))
         .when(failed).start("user");
     when(failed.isProviderRetirementPending()).thenReturn(true, false);
-    ManagedInterpreterGroup group = new ManagedInterpreterGroup("retry", setting, zConf);
     when(setting.getInterpreterGroup("retry")).thenReturn(group);
 
     assertThrows(IOException.class,
@@ -366,7 +364,7 @@ class ManagedInterpreterGroupTest {
 
     assertEquals(replacement, observed);
     verify(recoveryStorage).onInterpreterClientStop(failed);
-    verify(setting, times(2)).createInterpreterProcess("retry", "user", properties);
+    verify(setting, times(2)).createInterpreterProcess(group, "user", properties);
   }
 
   @Test
@@ -387,6 +385,21 @@ class ManagedInterpreterGroupTest {
     verify(recoveryStorage, never()).onInterpreterClientStop(retired);
     verify(setting, never()).createInterpreterProcess(
         "retired", "user", new Properties());
+  }
+
+  @Test
+  void sameIdReplacementBlocksStaleGroupBeforeProcessAndCredentialCreation() throws Exception {
+    ManagedInterpreterGroup stale =
+        new ManagedInterpreterGroup("same-id", interpreterSetting, zConf);
+    ManagedInterpreterGroup replacement =
+        new ManagedInterpreterGroup("same-id", interpreterSetting, zConf);
+    installGroup(interpreterSetting, "same-id", replacement);
+
+    assertThrows(IOException.class,
+        () -> stale.getOrCreateInterpreterProcess("user", new Properties()));
+
+    assertEquals(null, stale.getInterpreterProcess());
+    assertEquals(replacement, interpreterSetting.getInterpreterGroup("same-id"));
   }
 
   private static void installProcess(ManagedInterpreterGroup group,

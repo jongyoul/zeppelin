@@ -256,7 +256,8 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     if (launchState == LaunchState.TERMINAL) {
       return;
     }
-    if (launchState == LaunchState.RETIREMENT_PENDING) {
+    if (launchState == LaunchState.RETIREMENT_PENDING
+        && !(windowsCompatibilityLaunch && interpreterProcessLauncher != null)) {
       throw new IOException(
           "Interpreter launch retirement remains pending", launchRetirementFailure);
     }
@@ -274,17 +275,26 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
         failure = launchRetirementFailure;
       } else {
         try {
+          markProviderIdentityRetirementPending();
+          launchState = LaunchState.RETIREMENT_PENDING;
           launcherCleanupPerformed = true;
           launcher.stop();
           launcher.waitForTerminationUntil(reservedLaunchDeadlineNanos);
+          if (reservedLaunchIdentity != null) {
+            launcher.waitForExactProcessIdentityTerminationUntil(
+                reservedLaunchIdentity.getLocator(), reservedLaunchDeadlineNanos);
+          }
           launchState = LaunchState.TERMINAL;
           interpreterProcessLauncher = null;
           markProviderIdentityTerminal();
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
+          IOException retirementFailure = e instanceof IOException
+              ? (IOException) e
+              : new IOException("Windows interpreter launcher retirement failed", e);
           markProviderIdentityRetirementPending();
           launchState = LaunchState.RETIREMENT_PENDING;
-          launchRetirementFailure = e;
-          failure = e;
+          launchRetirementFailure = retirementFailure;
+          failure = retirementFailure;
         }
       }
     } else if (reservedLaunchIdentity != null && reservedLaunchDeadlineNanos != 0) {
@@ -312,18 +322,24 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
       } else {
         // Before an exact child identity exists, the retained Process object is the only non-ABA
         // authority available. Stop it only inside the original launch budget.
-        launcherCleanupPerformed = true;
-        launcher.stop();
+        markProviderIdentityRetirementPending();
+        launchState = LaunchState.RETIREMENT_PENDING;
         try {
+          launcherCleanupPerformed = true;
+          launcher.stop();
           launcher.waitForTerminationUntil(reservedLaunchDeadlineNanos == 0
               ? deadlineAfterMillis(getConnectTimeout()) : reservedLaunchDeadlineNanos);
           launchState = LaunchState.TERMINAL;
           interpreterProcessLauncher = null;
-        } catch (IOException e) {
+          markProviderIdentityTerminal();
+        } catch (IOException | RuntimeException e) {
+          IOException retirementFailure = e instanceof IOException
+              ? (IOException) e
+              : new IOException("Interpreter launcher retirement failed", e);
           markProviderIdentityRetirementPending();
           launchState = LaunchState.RETIREMENT_PENDING;
-          launchRetirementFailure = e;
-          failure = e;
+          launchRetirementFailure = retirementFailure;
+          failure = retirementFailure;
         }
       }
     }
@@ -576,15 +592,22 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
       if (launcher != null) {
         launcher.stop();
         launcher.waitForTerminationUntil(deadlineNanos);
+        if (reservedLaunchIdentity != null) {
+          launcher.waitForExactProcessIdentityTerminationUntil(
+              reservedLaunchIdentity.getLocator(), deadlineNanos);
+        }
       }
       interpreterProcessLauncher = null;
       launchState = LaunchState.TERMINAL;
       terminal = true;
       LOGGER.info("Windows interpreter launcher for group {} is terminated",
           getInterpreterGroupId());
-    } catch (IOException e) {
+    } catch (IOException | RuntimeException e) {
+      IOException retirementFailure = e instanceof IOException
+          ? (IOException) e
+          : new IOException("Windows interpreter launcher termination failed", e);
       throw new UncheckedIOException(
-          "Windows interpreter launcher termination remains pending", e);
+          "Windows interpreter launcher termination remains pending", retirementFailure);
     } finally {
       if (terminal) {
         markProviderIdentityTerminal();
@@ -617,6 +640,13 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
                                           long deadlineNanos) {
     setWindowsCompatibilityLauncherForTesting(launcher);
     this.reservedLaunchIdentity = identity;
+    this.reservedLaunchDeadlineNanos = deadlineNanos;
+  }
+
+  @VisibleForTesting
+  void setWindowsPreIdentityLaunchForTesting(InterpreterProcessLauncher launcher,
+                                             long deadlineNanos) {
+    setWindowsCompatibilityLauncherForTesting(launcher);
     this.reservedLaunchDeadlineNanos = deadlineNanos;
   }
 

@@ -199,7 +199,8 @@ public final class InterpreterProcessLaunchIdentity {
         || locator.startsWith("k8s-secret-pending:")) {
       return KUBERNETES_POD;
     }
-    if (locator.startsWith("yarn:") || locator.startsWith("yarn-submitting:")) {
+    if (locator.startsWith("yarn:") || locator.startsWith("yarn-allocated:")
+        || locator.startsWith("yarn-staging:") || locator.startsWith("yarn-submitting:")) {
       return YARN_APPLICATION;
     }
     return null;
@@ -235,6 +236,8 @@ public final class InterpreterProcessLaunchIdentity {
     if (YARN_APPLICATION.equals(provider)) {
       return locator.matches(
           "yarn:application_[0-9]+_[0-9]+:appattempt_[0-9]+_[0-9]+_[0-9]+")
+          || locator.matches("yarn-allocated:application_[0-9]+_[0-9]+")
+          || locator.matches("yarn-staging:application_[0-9]+_[0-9]+")
           || locator.matches("yarn-submitting:application_[0-9]+_[0-9]+");
     }
     if (!LOCAL_PROCESS.equals(provider)) {

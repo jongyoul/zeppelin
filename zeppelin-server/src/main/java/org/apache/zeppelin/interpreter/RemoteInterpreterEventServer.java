@@ -114,6 +114,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   private static final int CALLBACK_TOKEN_BYTES = 32;
   private static final int MAX_LIBRARY_ENTRIES = 10_000;
   private static final int MAX_QUEUED_ACTIONS_PER_EXECUTION = 32;
+  private static final long ASYNC_CALLBACK_LEASE_NANOS = TimeUnit.MINUTES.toNanos(5);
   private static final Set<ExecutionCallbackClass> ASYNC_CALLBACK_CLASSES =
       Collections.unmodifiableSet(EnumSet.of(
           ExecutionCallbackClass.OUTPUT_MUTATION,
@@ -232,7 +233,18 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     // Every drain uses the same authorization -> output-runner lock order as synchronous RPCs.
     // The queued action re-enters this monitor only after the runner lock is already ordered.
     synchronized (authorization) {
+      revokeExpiredAsyncExecutions();
       runner.run();
+    }
+  }
+
+  private void revokeExpiredAsyncExecutions() {
+    long nowNanos = System.nanoTime();
+    for (ExecutionIdentity identity : executionsById.values()) {
+      if (identity.state == ExecutionState.ASYNC_ACTIVE
+          && !isAsyncLeaseFresh(identity, nowNanos)) {
+        revokeExecution(identity);
+      }
     }
   }
 
@@ -441,20 +453,35 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   /** Stops accepting callbacks, then drains and checkpoints all already accepted output. */
   public boolean prepareExecutionCompletion(ExecutionRegistration registration) {
+    return prepareExecutionCompletion(registration, true);
+  }
+
+  private boolean prepareExecutionCompletion(ExecutionRegistration registration,
+                                             boolean allowAsyncRetention) {
     if (registration == null) {
       return false;
     }
     ExecutionIdentity identity = registration.identity;
+    boolean alreadyPrepared;
     synchronized (identity) {
       if (identity.state == ExecutionState.REVOKED) {
         return false;
       }
-      if (identity.state == ExecutionState.DRAINING
-          || identity.state == ExecutionState.ASYNC_ACTIVE) {
-        return isExecutionValid(identity, true);
+      alreadyPrepared = identity.state == ExecutionState.DRAINING
+          || (allowAsyncRetention && identity.state == ExecutionState.ASYNC_ACTIVE);
+      if (!alreadyPrepared) {
+        if (!allowAsyncRetention) {
+          // Cancellation is terminal for callback authority. A lease retained before cancel
+          // cannot renew or preserve the execution after the terminal state is published.
+          identity.asyncRetained = false;
+          identity.asyncRetentionClosed = true;
+        }
+        identity.state = allowAsyncRetention && identity.asyncRetained
+            ? ExecutionState.ASYNC_ACTIVE : ExecutionState.DRAINING;
       }
-      identity.state = identity.asyncRetained
-          ? ExecutionState.ASYNC_ACTIVE : ExecutionState.DRAINING;
+    }
+    if (alreadyPrepared) {
+      return isExecutionValid(identity, true);
     }
     AuthorizationService authorization =
         interpreterSettingManager.getNotebook().getAuthorizationService();
@@ -492,7 +519,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         }
         return current;
       } finally {
-        if (!published || identity.state != ExecutionState.ASYNC_ACTIVE) {
+        if (!published || identity.state != ExecutionState.ASYNC_ACTIVE
+            || !isAsyncLeaseFresh(identity, System.nanoTime())) {
           revokeExecution(identity);
         }
       }
@@ -519,7 +547,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     if (registration != null) {
       revokeQueuedAuthorizations(registration.identity);
     }
-    return prepareExecutionCompletion(registration);
+    return prepareExecutionCompletion(registration, false);
   }
 
   private void revokeExecutions(String interpreterGroupId) {
@@ -577,8 +605,14 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   }
 
   private QueuedExecutionAuthorization reserveQueuedAuthorization(ExecutionIdentity identity) {
+    if (!isExecutionValid(identity, false)) {
+      throw new IllegalStateException("Interpreter execution callback is not active");
+    }
     synchronized (identity) {
-      if (!isExecutionValid(identity, false)) {
+      if (executionsById.get(identity.executionId) != identity
+          || !(identity.state == ExecutionState.ACTIVE
+              || (identity.state == ExecutionState.ASYNC_ACTIVE
+                  && isAsyncLeaseFresh(identity, System.nanoTime())))) {
         throw new IllegalStateException("Interpreter execution callback is not active");
       }
       if (identity.queuedActions >= MAX_QUEUED_ACTIONS_PER_EXECUTION) {
@@ -600,7 +634,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         interpreterSettingManager.getNotebook().getAuthorizationService();
     synchronized (authorization) {
       ExecutionIdentity identity = executionsById.get(executionId);
-      if (identity == null || !isExecutionValid(identity, true)) {
+      if (identity == null || !isExecutionValid(
+          identity, identity.state == ExecutionState.DRAINING)) {
         return false;
       }
       try {
@@ -615,22 +650,57 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     }
   }
 
-  private void retainAsyncExecution(ExecutionIdentity identity)
+  private void retainAsyncExecution(ExecutionIdentity identity, String leaseId)
       throws InterpreterRPCException {
     synchronized (identity) {
-      if (identity.state != ExecutionState.ACTIVE
-          || !isExecutionValid(identity, false)) {
+      if (!isBoundedIdentifier(leaseId, 128)
+          || identity.asyncRetentionClosed
+          || !(identity.state == ExecutionState.ACTIVE
+              || identity.state == ExecutionState.ASYNC_ACTIVE)) {
         throw new InterpreterRPCException(
             "Interpreter execution is unavailable for asynchronous retention");
       }
+      if (identity.asyncLeaseId != null
+          && !StringUtils.equals(identity.asyncLeaseId, leaseId)) {
+        throw new InterpreterRPCException(
+            "Interpreter asynchronous execution lease does not match");
+      }
+      identity.asyncLeaseId = leaseId;
       identity.asyncRetained = true;
+      identity.asyncLeaseDeadlineNanos = asyncLeaseDeadline();
     }
   }
 
-  private void releaseAsyncExecution(ExecutionIdentity identity)
+  private void renewAsyncExecution(ExecutionIdentity identity, String leaseId)
+      throws InterpreterRPCException {
+    synchronized (identity) {
+      if (!identity.asyncRetained
+          || !StringUtils.equals(identity.asyncLeaseId, leaseId)
+          || !(identity.state == ExecutionState.ACTIVE
+              || identity.state == ExecutionState.ASYNC_ACTIVE)) {
+        throw new InterpreterRPCException(
+            "Interpreter asynchronous execution lease is no longer active");
+      }
+      identity.asyncLeaseDeadlineNanos = asyncLeaseDeadline();
+    }
+  }
+
+  private void releaseAsyncExecution(ExecutionIdentity identity, String leaseId)
       throws InterpreterRPCException {
     boolean terminalPublished;
     synchronized (identity) {
+      if (StringUtils.equals(identity.lastReleasedAsyncLeaseId, leaseId)) {
+        return;
+      }
+      if (!isBoundedIdentifier(leaseId, 128)
+          || !StringUtils.equals(identity.asyncLeaseId, leaseId)) {
+        throw new InterpreterRPCException(
+            "Interpreter asynchronous execution lease does not match");
+      }
+      identity.lastReleasedAsyncLeaseId = leaseId;
+      identity.asyncRetentionClosed = true;
+      identity.asyncLeaseId = null;
+      identity.asyncLeaseDeadlineNanos = 0;
       if (identity.state == ExecutionState.ACTIVE) {
         // The asynchronous task completed before interpret() returned. Let the ordinary terminal
         // path drain and revoke after the response is published.
@@ -804,11 +874,23 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
   private boolean isExecutionValid(ExecutionIdentity identity, boolean allowDraining) {
     if (identity == null || executionsById.get(identity.executionId) != identity
         || !(identity.state == ExecutionState.ACTIVE
-            || identity.state == ExecutionState.ASYNC_ACTIVE
+            || (identity.state == ExecutionState.ASYNC_ACTIVE
+                && (allowDraining || isAsyncLeaseFresh(identity, System.nanoTime())))
             || (allowDraining && identity.state == ExecutionState.DRAINING))) {
       return false;
     }
     return isExecutionIncarnationValid(identity);
+  }
+
+  private static boolean isAsyncLeaseFresh(ExecutionIdentity identity, long nowNanos) {
+    return identity.asyncRetained && identity.asyncLeaseId != null
+        && identity.asyncLeaseDeadlineNanos - nowNanos > 0;
+  }
+
+  private static long asyncLeaseDeadline() {
+    long nowNanos = System.nanoTime();
+    long deadline = nowNanos + ASYNC_CALLBACK_LEASE_NANOS;
+    return deadline < nowNanos ? Long.MAX_VALUE : deadline;
   }
 
   private boolean isQueuedAuthorizationValid(QueuedExecutionAuthorization authorization) {
@@ -816,7 +898,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         && queuedAuthorizations.get(authorization.id) == authorization
         && executionsById.get(authorization.identity.executionId) == authorization.identity
         && (authorization.identity.state == ExecutionState.ACTIVE
-            || authorization.identity.state == ExecutionState.ASYNC_ACTIVE
+            || (authorization.identity.state == ExecutionState.ASYNC_ACTIVE
+                && isAsyncLeaseFresh(authorization.identity, System.nanoTime()))
             || authorization.identity.state == ExecutionState.DRAINING)
         && isExecutionIncarnationValid(authorization.identity);
   }
@@ -1342,6 +1425,10 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
         new ConcurrentHashMap<>();
     private volatile ExecutionState state = ExecutionState.ACTIVE;
     private volatile boolean asyncRetained;
+    private volatile boolean asyncRetentionClosed;
+    private volatile String asyncLeaseId;
+    private volatile String lastReleasedAsyncLeaseId;
+    private volatile long asyncLeaseDeadlineNanos;
     private volatile boolean terminalPublished;
     private final Set<TTransport> connections = ConcurrentHashMap.newKeySet();
     private int queuedActions;
@@ -1815,12 +1902,15 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     String paraId = paraInfos.get("paraId");
     String asyncControl = paraInfos.get(RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL);
     if (asyncControl != null) {
+      String asyncLeaseId = paraInfos.get(RemoteInterpreterEventClient.ASYNC_CALLBACK_LEASE_ID);
       withExecution(ExecutionCallbackClass.RUNTIME_INFO,
           noteId, paraId, execution -> {
             if (RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN.equals(asyncControl)) {
-              retainAsyncExecution(execution);
+              retainAsyncExecution(execution, asyncLeaseId);
+            } else if (RemoteInterpreterEventClient.ASYNC_CALLBACK_RENEW.equals(asyncControl)) {
+              renewAsyncExecution(execution, asyncLeaseId);
             } else if (RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE.equals(asyncControl)) {
-              releaseAsyncExecution(execution);
+              releaseAsyncExecution(execution, asyncLeaseId);
             } else {
               throw new InterpreterRPCException(
                   "Interpreter asynchronous callback control is invalid");

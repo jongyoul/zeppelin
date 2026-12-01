@@ -63,9 +63,13 @@ import java.util.Map;
 import java.util.OptionalInt;
 import java.util.Queue;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1040,12 +1044,11 @@ class RemoteInterpreterEventServerAuthenticationTest {
   @Test
   void explicitAsyncLeaseRetainsOnlyFlinkCallbackClassesUntilRelease() throws Exception {
     RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    String leaseId = UUID.randomUUID().toString();
     try (RemoteInterpreterEventClient client = executionClient(execution)) {
       client.callRemoteFunction(remote -> {
         remote.sendParagraphInfo(GROUP_ID,
-            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
-                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
-                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN + "\"}");
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN, leaseId));
         return null;
       });
 
@@ -1064,9 +1067,7 @@ class RemoteInterpreterEventServerAuthenticationTest {
 
       client.callRemoteFunction(remote -> {
         remote.sendParagraphInfo(GROUP_ID,
-            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
-                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
-                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE + "\"}");
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE, leaseId));
         return null;
       });
       assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
@@ -1080,12 +1081,11 @@ class RemoteInterpreterEventServerAuthenticationTest {
   @Test
   void newExecutionRevokesRetainedLeaseForSameSourceIncarnation() throws Exception {
     RemoteInterpreterEventServer.ExecutionRegistration first = beginExecution();
+    String leaseId = UUID.randomUUID().toString();
     try (RemoteInterpreterEventClient firstClient = executionClient(first)) {
       firstClient.callRemoteFunction(remote -> {
         remote.sendParagraphInfo(GROUP_ID,
-            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
-                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
-                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN + "\"}");
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN, leaseId));
         return null;
       });
       assertTrue(eventServer.prepareExecutionCompletion(first));
@@ -1111,12 +1111,11 @@ class RemoteInterpreterEventServerAuthenticationTest {
   void exactSessionCloseRevokesRetainedAsyncLeaseBeforeSameIdRecreation() throws Exception {
     List<Interpreter> exactSession = sessionIncarnation.get();
     RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    String leaseId = UUID.randomUUID().toString();
     try (RemoteInterpreterEventClient client = executionClient(execution)) {
       client.callRemoteFunction(remote -> {
         remote.sendParagraphInfo(GROUP_ID,
-            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
-                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
-                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN + "\"}");
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN, leaseId));
         return null;
       });
       assertTrue(eventServer.prepareExecutionCompletion(execution));
@@ -1137,20 +1136,17 @@ class RemoteInterpreterEventServerAuthenticationTest {
   void asyncReleaseBeforeTerminalStillPublishesThenRevokes() throws Exception {
     RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
     AtomicBoolean terminalPublished = new AtomicBoolean();
+    String leaseId = UUID.randomUUID().toString();
     try (RemoteInterpreterEventClient client = executionClient(execution)) {
       client.callRemoteFunction(remote -> {
         remote.sendParagraphInfo(GROUP_ID,
-            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
-                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
-                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN + "\"}");
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN, leaseId));
         return null;
       });
       assertTrue(eventServer.prepareExecutionCompletion(execution));
       client.callRemoteFunction(remote -> {
         remote.sendParagraphInfo(GROUP_ID,
-            "{\"noteId\":\"" + NOTE_ID + "\",\"paraId\":\"" + PARAGRAPH_ID
-                + "\",\"" + RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL + "\":\""
-                + RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE + "\"}");
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE, leaseId));
         return null;
       });
 
@@ -1159,6 +1155,141 @@ class RemoteInterpreterEventServerAuthenticationTest {
       assertTrue(terminalPublished.get());
       assertThrows(RuntimeException.class, () -> client.getParagraphList(OWNER, NOTE_ID));
     }
+  }
+
+  @Test
+  void cancellationMakesRetainedLeaseNonRenewableBeforeTerminalPublication() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    String leaseId = UUID.randomUUID().toString();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN, leaseId));
+        return null;
+      });
+
+      assertTrue(eventServer.prepareCancelledExecution(execution));
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RENEW, leaseId));
+        return null;
+      }));
+      assertThrows(RuntimeException.class, () -> client.updateParagraphConfig(
+          NOTE_ID, PARAGRAPH_ID, Collections.singletonMap("late", "cancelled")));
+      assertTrue(eventServer.publishTerminalAndRevoke(execution, () -> { }));
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE, leaseId));
+        return null;
+      }));
+    }
+  }
+
+  @Test
+  void cancellationTerminalAndAsyncReleaseRaceEndsWithNoCallbackAuthority() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    String leaseId = UUID.randomUUID().toString();
+    ExecutorService race = Executors.newFixedThreadPool(2);
+    try (RemoteInterpreterEventClient retainClient = executionClient(execution);
+         RemoteInterpreterEventClient releaseClient = executionClient(execution)) {
+      retainClient.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN, leaseId));
+        return null;
+      });
+      CountDownLatch start = new CountDownLatch(1);
+      Future<Boolean> cancellation = race.submit(() -> {
+        start.await();
+        return eventServer.prepareCancelledExecution(execution);
+      });
+      Future<?> release = race.submit(() -> {
+        start.await();
+        try {
+          releaseClient.callRemoteFunction(remote -> {
+            remote.sendParagraphInfo(GROUP_ID,
+                asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE, leaseId));
+            return null;
+          });
+        } catch (RuntimeException expectedIfCancellationWon) {
+          // Both outcomes converge on DRAINING; the assertion below checks final authority.
+        }
+        return null;
+      });
+      start.countDown();
+
+      assertTrue(cancellation.get(5, TimeUnit.SECONDS));
+      release.get(5, TimeUnit.SECONDS);
+      assertTrue(eventServer.publishTerminalAndRevoke(execution, () -> { }));
+      assertThrows(RuntimeException.class, () -> retainClient.updateParagraphConfig(
+          NOTE_ID, PARAGRAPH_ID, Collections.singletonMap("late", "race")));
+    } finally {
+      race.shutdownNow();
+    }
+  }
+
+  @Test
+  void asyncLeaseRejectsAnotherTransactionId() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    String leaseId = UUID.randomUUID().toString();
+    String forgedLeaseId = UUID.randomUUID().toString();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN, leaseId));
+        return null;
+      });
+
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN, forgedLeaseId));
+        return null;
+      }));
+      assertThrows(RuntimeException.class, () -> client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RELEASE, forgedLeaseId));
+        return null;
+      }));
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void lostAsyncReleaseCannotPreserveAuthorityPastAbsoluteLeaseExpiry() throws Exception {
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    String leaseId = UUID.randomUUID().toString();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.sendParagraphInfo(GROUP_ID,
+            asyncControlJson(RemoteInterpreterEventClient.ASYNC_CALLBACK_RETAIN, leaseId));
+        return null;
+      });
+      assertTrue(eventServer.prepareExecutionCompletion(execution));
+      assertTrue(eventServer.publishTerminalAndRevoke(execution, () -> { }));
+
+      Field identityField = execution.getClass().getDeclaredField("identity");
+      identityField.setAccessible(true);
+      Object identity = identityField.get(execution);
+      Field deadlineField = identity.getClass().getDeclaredField("asyncLeaseDeadlineNanos");
+      deadlineField.setAccessible(true);
+      deadlineField.setLong(identity, System.nanoTime() - 1);
+      Method reap = RemoteInterpreterEventServer.class.getDeclaredMethod(
+          "revokeExpiredAsyncExecutions");
+      reap.setAccessible(true);
+      reap.invoke(eventServer);
+
+      assertThrows(RuntimeException.class, () -> client.updateParagraphConfig(
+          NOTE_ID, PARAGRAPH_ID, Collections.singletonMap("late", "expired")));
+    }
+  }
+
+  private static String asyncControlJson(String control, String leaseId) {
+    Map<String, String> infos = new HashMap<>();
+    infos.put("noteId", NOTE_ID);
+    infos.put("paraId", PARAGRAPH_ID);
+    infos.put(RemoteInterpreterEventClient.ASYNC_CALLBACK_CONTROL, control);
+    infos.put(RemoteInterpreterEventClient.ASYNC_CALLBACK_LEASE_ID, leaseId);
+    return new com.google.gson.Gson().toJson(infos);
   }
 
   private RemoteInterpreterEventServer.ExecutionRegistration beginExecution() throws Exception {

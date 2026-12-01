@@ -36,6 +36,7 @@ import org.apache.zeppelin.resource.ResourceResponseDeserializer;
 import org.apache.zeppelin.resource.ResourceResponseErrors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -62,6 +63,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -481,8 +483,12 @@ class RemoteInterpreterServerTest {
       verify(victimClient).getParagraphList("victim", "victim-note");
 
       lease.close();
-      verify(victimClient).retainAsyncExecution("victim-note", "victim-paragraph");
-      verify(victimClient).releaseAsyncExecution("victim-note", "victim-paragraph");
+      verify(victimClient).retainAsyncExecution(
+          org.mockito.ArgumentMatchers.eq("victim-note"),
+          org.mockito.ArgumentMatchers.eq("victim-paragraph"), anyString());
+      verify(victimClient).releaseAsyncExecution(
+          org.mockito.ArgumentMatchers.eq("victim-note"),
+          org.mockito.ArgumentMatchers.eq("victim-paragraph"), anyString());
       verify(victimClient).close();
       assertFalse(clients.containsKey(victimContext));
       assertThrows(IllegalStateException.class,
@@ -490,7 +496,47 @@ class RemoteInterpreterServerTest {
               "victim", "victim-note"));
     } finally {
       InterpreterContext.remove();
+      Field resultCleanService = RemoteInterpreterServer.class.getDeclaredField(
+          "resultCleanService");
+      resultCleanService.setAccessible(true);
+      ((ScheduledExecutorService) resultCleanService.get(server)).shutdownNow();
     }
+  }
+
+  @Test
+  void lostAsyncRetainResponseStillReleasesTheExactAttemptedLease() throws Exception {
+    RemoteInterpreterServer server = new RemoteInterpreterServer(
+        "localhost", RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(),
+        ":", "groupId", true);
+    RemoteInterpreterEventClient client = mock(RemoteInterpreterEventClient.class);
+    doThrow(new IllegalStateException("simulated lost retain response")).when(client)
+        .retainAsyncExecution(anyString(), anyString(), anyString());
+    InterpreterContext context = InterpreterContext.builder()
+        .setNoteId("victim-note")
+        .setParagraphId("victim-paragraph")
+        .build();
+    Class<?> bindingClass = Class.forName(
+        RemoteInterpreterServer.class.getName() + "$ExecutionCallbackBinding");
+    Constructor<?> constructor = bindingClass.getDeclaredConstructor(
+        RemoteInterpreterServer.class, RemoteInterpreterEventClient.class,
+        InterpreterContext.class);
+    constructor.setAccessible(true);
+    Object binding = constructor.newInstance(server, client, context);
+    Method retain = bindingClass.getDeclaredMethod("retainAsyncCallbacks");
+    retain.setAccessible(true);
+    Method finish = bindingClass.getDeclaredMethod("finishInterpret");
+    finish.setAccessible(true);
+
+    assertThrows(Exception.class, () -> retain.invoke(binding));
+    finish.invoke(binding);
+
+    ArgumentCaptor<String> retainedLease = ArgumentCaptor.forClass(String.class);
+    verify(client).retainAsyncExecution(
+        org.mockito.ArgumentMatchers.eq("victim-note"),
+        org.mockito.ArgumentMatchers.eq("victim-paragraph"), retainedLease.capture());
+    verify(client).releaseAsyncExecution(
+        "victim-note", "victim-paragraph", retainedLease.getValue());
+    verify(client).close();
   }
 
   @Test

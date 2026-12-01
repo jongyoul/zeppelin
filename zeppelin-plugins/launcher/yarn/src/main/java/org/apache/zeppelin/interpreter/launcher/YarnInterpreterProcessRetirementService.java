@@ -71,8 +71,11 @@ public final class YarnInterpreterProcessRetirementService {
       throw new IOException("YARN provider authority is unknown; retirement remains pending");
     }
     String[] fields = identity.getLocator().split(":", -1);
+    boolean preSubmission = fields.length == 2
+        && ("yarn-allocated".equals(fields[0]) || "yarn-staging".equals(fields[0]));
     boolean submitting = fields.length == 2 && "yarn-submitting".equals(fields[0]);
-    if (!submitting && (fields.length != 3 || !"yarn".equals(fields[0]))) {
+    if (!preSubmission && !submitting
+        && (fields.length != 3 || !"yarn".equals(fields[0]))) {
       throw new IOException("YARN interpreter retirement locator is invalid");
     }
     ApplicationAttemptId expectedAttempt = null;
@@ -130,6 +133,12 @@ public final class YarnInterpreterProcessRetirementService {
                 return null;
               });
         } catch (IOException e) {
+          if (causedByApplicationNotFound(e) && preSubmission) {
+            // The durable phase proves no submit side effect was started. Under the exact saved
+            // RM authority, absence plus staging revocation is terminal after server restart.
+            terminal = true;
+            break;
+          }
           if (causedByApplicationNotFound(e)) {
             throw new IOException(
                 "YARN provider did not supply authoritative terminal proof", e);

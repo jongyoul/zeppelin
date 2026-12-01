@@ -111,14 +111,25 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
           processState = ProcessState.EMPTY;
         }
         if (remoteInterpreterProcess == null) {
+          synchronized (this) {
+            if (closing) {
+              throw new IOException("Interpreter group is closing");
+            }
+          }
+          interpreterSetting.requireCurrentInterpreterGroup(this);
           launchingInterpreterProcess = true;
           processState = ProcessState.STARTING;
           LOGGER.info("Create InterpreterProcess for InterpreterGroup: {}", getId());
           RemoteInterpreterEventServer eventServer = interpreterSetting.getInterpreterSettingManager()
               .getInterpreterEventServer();
           try {
-            remoteInterpreterProcess = interpreterSetting.createInterpreterProcess(id, userName,
-                    properties);
+            synchronized (this) {
+              if (closing) {
+                throw new IOException("Interpreter group is closing");
+              }
+              remoteInterpreterProcess = interpreterSetting.createInterpreterProcess(
+                  this, userName, properties);
+            }
             boolean startCompleted = false;
             try {
               remoteInterpreterProcess.start(userName);

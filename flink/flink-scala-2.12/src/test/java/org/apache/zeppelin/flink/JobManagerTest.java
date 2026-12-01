@@ -18,6 +18,7 @@
 package org.apache.zeppelin.flink;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -31,6 +32,7 @@ import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 class JobManagerTest {
@@ -78,5 +80,55 @@ class JobManagerTest {
 
     assertTrue(released.await(5, TimeUnit.SECONDS));
     assertTrue(releasedFromExactContext.get());
+  }
+
+  @Test
+  void failedAsyncLeaseAcquisitionRollsBackParagraphJobMapping() throws Exception {
+    Properties properties = new Properties();
+    properties.setProperty("zeppelin.flink.job.check_interval", "60000");
+    JobManager manager = new JobManager("http://127.0.0.1:1", "", properties);
+    AtomicInteger attempts = new AtomicInteger();
+    CountDownLatch released = new CountDownLatch(1);
+    InterpreterContext context = InterpreterContext.builder()
+        .setNoteId("note")
+        .setParagraphId("paragraph")
+        .build();
+    context.setAsyncCallbackLeaseSupplier(() -> {
+      if (attempts.getAndIncrement() == 0) {
+        throw new IllegalStateException("simulated lost retain response");
+      }
+      return released::countDown;
+    });
+    JobClient jobClient = mock(JobClient.class);
+    when(jobClient.getJobID()).thenReturn(new JobID());
+
+    assertThrows(IllegalStateException.class, () -> manager.addJob(context, jobClient));
+    manager.addJob(context, jobClient);
+    manager.removeJob("paragraph");
+
+    assertTrue(released.await(5, TimeUnit.SECONDS));
+    assertEquals(2, attempts.get());
+  }
+
+  @Test
+  void invalidPollingIntervalDoesNotReserveParagraphJobMapping() throws Exception {
+    Properties properties = new Properties();
+    properties.setProperty("zeppelin.flink.job.check_interval", "-1");
+    JobManager manager = new JobManager("http://127.0.0.1:1", "", properties);
+    CountDownLatch released = new CountDownLatch(1);
+    InterpreterContext context = InterpreterContext.builder()
+        .setNoteId("note")
+        .setParagraphId("paragraph")
+        .build();
+    context.setAsyncCallbackLeaseSupplier(() -> released::countDown);
+    JobClient jobClient = mock(JobClient.class);
+    when(jobClient.getJobID()).thenReturn(new JobID());
+
+    manager.addJob(context, jobClient);
+    properties.setProperty("zeppelin.flink.job.check_interval", "60000");
+    manager.addJob(context, jobClient);
+    manager.removeJob("paragraph");
+
+    assertTrue(released.await(5, TimeUnit.SECONDS));
   }
 }

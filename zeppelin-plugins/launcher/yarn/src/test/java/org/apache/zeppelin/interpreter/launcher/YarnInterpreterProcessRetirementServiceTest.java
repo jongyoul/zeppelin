@@ -24,11 +24,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.yarn.api.records.ApplicationId;
 import org.apache.hadoop.yarn.api.records.ApplicationReport;
+import org.apache.hadoop.yarn.api.records.ApplicationSubmissionContext;
 import org.apache.hadoop.yarn.api.records.YarnApplicationState;
 import org.apache.hadoop.yarn.client.api.YarnClient;
 import org.apache.hadoop.yarn.conf.YarnConfiguration;
@@ -107,6 +109,38 @@ class YarnInterpreterProcessRetirementServiceTest {
   }
 
   @Test
+  void durablePreSubmissionPhaseAllowsExactStagingRevocationAfterRestart() throws Exception {
+    YarnClient client = mock(YarnClient.class);
+    FileSystem fileSystem = mock(FileSystem.class);
+    ApplicationId applicationId = ApplicationId.newInstance(123L, 1);
+    doThrow(new ApplicationNotFoundException("not submitted"))
+        .when(client).getApplicationReport(eq(applicationId));
+    Path home = new Path("hdfs://cluster/user/zeppelin");
+    Path staging = new Path(home + "/.zeppelinStaging", applicationId.toString());
+    when(fileSystem.getHomeDirectory()).thenReturn(home);
+    when(fileSystem.delete(staging, true)).thenReturn(true);
+    when(fileSystem.exists(staging)).thenReturn(false);
+    YarnConfiguration configuration = new YarnConfiguration();
+    String authority = InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION, "cluster-a");
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION,
+        "group",
+        "11111111-1111-1111-1111-111111111111",
+        "yarn-staging:application_123_0001",
+        authority);
+    YarnInterpreterProcessRetirementService service =
+        new YarnInterpreterProcessRetirementService(() -> client, ignored -> fileSystem);
+
+    service.retire(identity, System.nanoTime() + TimeUnit.SECONDS.toNanos(1),
+        configuration, authority);
+
+    verify(client, never()).killApplication(applicationId);
+    verify(fileSystem).delete(staging, true);
+    verify(client).stop();
+  }
+
+  @Test
   void wrongAuthorityStopsBeforeYarnClientCreation() {
     YarnClient client = mock(YarnClient.class);
     String persisted = InterpreterProcessLaunchIdentity.providerAuthority(
@@ -172,7 +206,14 @@ class YarnInterpreterProcessRetirementServiceTest {
         YarnRemoteInterpreterProcess.class, CALLS_REAL_METHODS);
     YarnClient client = mock(YarnClient.class);
     FileSystem fileSystem = mock(FileSystem.class);
-    Path staging = new Path("hdfs://cluster/user/zeppelin/.zeppelinStaging/application_1_0001");
+    ApplicationId applicationId = ApplicationId.newInstance(1L, 1);
+    ApplicationSubmissionContext submissionContext = mock(ApplicationSubmissionContext.class);
+    ApplicationReport running = mock(ApplicationReport.class);
+    ApplicationReport killed = mock(ApplicationReport.class);
+    when(running.getYarnApplicationState()).thenReturn(YarnApplicationState.ACCEPTED);
+    when(killed.getYarnApplicationState()).thenReturn(YarnApplicationState.KILLED);
+    when(client.getApplicationReport(applicationId)).thenReturn(running, killed);
+    Path staging = new Path("hdfs://cluster/user/zeppelin/.zeppelinStaging/" + applicationId);
     when(fileSystem.delete(staging, true)).thenReturn(true);
     when(fileSystem.exists(staging)).thenReturn(false);
 
@@ -184,6 +225,7 @@ class YarnInterpreterProcessRetirementServiceTest {
         true, deletionRelease, () -> fileSystem.delete(staging, true));
     setField(process, "yarnClient", client);
     setField(process, "fs", fileSystem);
+    setField(process, "clientStartupAttempted", true);
     setField(process, "stagingDir", staging);
     setField(process, "pendingBootstrapPublication", pendingPublication);
     setField(process, "pendingStagingDeletion", pendingDeletion);
@@ -203,6 +245,73 @@ class YarnInterpreterProcessRetirementServiceTest {
     verify(client).stop();
     assertTrue((Boolean) getField(process, "applicationRetired"));
     assertTrue(getField(process, "stagingDir") == null);
+  }
+
+  @Test
+  void lateApplicationStagingMustFinishBeforeCredentialDirectoryDeletion() throws Exception {
+    YarnRemoteInterpreterProcess process = mock(
+        YarnRemoteInterpreterProcess.class, CALLS_REAL_METHODS);
+    YarnClient client = mock(YarnClient.class);
+    FileSystem fileSystem = mock(FileSystem.class);
+    Path staging = new Path("hdfs://cluster/user/zeppelin/.zeppelinStaging/application_1_0001");
+    when(fileSystem.delete(staging, true)).thenReturn(true);
+    when(fileSystem.exists(staging)).thenReturn(false);
+    CountDownLatch stagingRelease = new CountDownLatch(1);
+    AtomicBoolean lateWriteFinished = new AtomicBoolean();
+    ProviderOperationDeadline.PendingOperationException pendingStaging = pendingOperation(
+        false, stagingRelease, () -> {
+          lateWriteFinished.set(true);
+          return submissionContext;
+        });
+    setField(process, "yarnClient", client);
+    setField(process, "clientStartupAttempted", true);
+    setField(process, "fs", fileSystem);
+    setField(process, "appId", applicationId);
+    setField(process, "providerIdentity", "yarn-submitting:" + applicationId);
+    setField(process, "stagingDir", staging);
+    setField(process, "pendingApplicationStaging", pendingStaging);
+
+    assertThrows(IOException.class, () -> retireLaunchBundle(
+        process, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)));
+    verify(fileSystem, never()).delete(staging, true);
+    verify(client, never()).stop();
+
+    stagingRelease.countDown();
+    awaitCompletion(pendingStaging);
+    assertTrue(lateWriteFinished.get());
+    retireLaunchBundle(process, System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
+
+    verify(client).submitApplication(submissionContext);
+    verify(client).killApplication(applicationId);
+    verify(fileSystem).delete(staging, true);
+    verify(client).stop();
+  }
+
+  @Test
+  void timedOutClientStartupRemainsOwnedUntilItCanBeReconciledAndStopped() throws Exception {
+    YarnRemoteInterpreterProcess process = mock(
+        YarnRemoteInterpreterProcess.class, CALLS_REAL_METHODS);
+    YarnClient client = mock(YarnClient.class);
+    CountDownLatch startupRelease = new CountDownLatch(1);
+    ProviderOperationDeadline.PendingOperationException pendingStartup = pendingOperation(
+        false, startupRelease, () -> {
+          client.start();
+          return null;
+        });
+    setField(process, "yarnClient", client);
+    setField(process, "clientStartupAttempted", true);
+    setField(process, "pendingClientStartup", pendingStartup);
+
+    assertThrows(IOException.class, () -> retireLaunchBundle(
+        process, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)));
+    verify(client, never()).stop();
+
+    startupRelease.countDown();
+    awaitCompletion(pendingStartup);
+    retireLaunchBundle(process, System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
+
+    verify(client).start();
+    verify(client).stop();
   }
 
   private static ProviderOperationDeadline.PendingOperationException pendingOperation(

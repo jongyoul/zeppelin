@@ -100,8 +100,11 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private FileSystem localFs;
   private YarnClient yarnClient;
   private ApplicationId appId;
+  private ApplicationSubmissionContext stagedApplicationContext;
   private volatile String providerIdentity;
   private volatile boolean applicationRetired;
+  private volatile boolean applicationStagingCompleted;
+  private volatile boolean applicationSubmissionCommitted;
   private final String providerAuthority;
   private volatile long launchDeadlineNanos;
   private volatile long launchAdmissionDeadlineNanos;
@@ -110,9 +113,18 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private Path remoteCredentialReadyPath;
   private volatile ProviderOperationDeadline.PendingOperationException
       pendingBootstrapPublication;
+  private volatile ProviderOperationDeadline.PendingOperationException pendingClientStartup;
+  private volatile ProviderOperationDeadline.PendingOperationException pendingFileSystemConnection;
+  private volatile ProviderOperationDeadline.PendingOperationException
+      pendingLocalFileSystemConnection;
+  private volatile ProviderOperationDeadline.PendingOperationException pendingApplicationAllocation;
+  private volatile ProviderOperationDeadline.PendingOperationException pendingApplicationStaging;
+  private volatile ProviderOperationDeadline.PendingOperationException pendingApplicationSubmission;
   private volatile ProviderOperationDeadline.PendingOperationException pendingStagingDeletion;
   private volatile ProviderOperationDeadline.PendingOperationException pendingStagingInspection;
   private volatile ProviderOperationDeadline.PendingOperationException pendingClientShutdown;
+  private volatile boolean clientStartupAttempted;
+  private volatile boolean clientStarted;
 
   // App files are world-wide readable and owner writable -> rw-r--r--
   private static final FsPermission APP_FILE_PERMISSION =
@@ -157,16 +169,6 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     this.hadoopConf.setInt("yarn.client.failover-retries-on-socket-timeouts", 0);
     yarnClient = YarnClient.createYarnClient();
     yarnClient.init(this.hadoopConf);
-    ProviderOperationDeadline.run(launchAdmissionDeadlineNanos, "YARN client startup", () -> {
-      yarnClient.start();
-      return null;
-    });
-    this.fs = ProviderOperationDeadline.call(
-        launchAdmissionDeadlineNanos, "YARN filesystem connection",
-        () -> FileSystem.get(hadoopConf));
-    this.localFs = ProviderOperationDeadline.call(
-        launchAdmissionDeadlineNanos, "YARN local filesystem connection",
-        () -> FileSystem.getLocal(hadoopConf));
   }
 
   @Override
@@ -197,13 +199,20 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       throw new IOException("Yarn interpreter bootstrap credentials are unavailable");
     }
     try {
+      initializeProviderClients();
       LOGGER.info("Submitting zeppelin-interpreter app to yarn");
-      final YarnClientApplication yarnApplication = ProviderOperationDeadline.call(
-          launchAdmissionDeadlineNanos, "YARN application allocation",
-          () -> yarnClient.createApplication());
+      final YarnClientApplication yarnApplication;
+      try {
+        yarnApplication = ProviderOperationDeadline.call(
+            launchAdmissionDeadlineNanos, "YARN application allocation",
+            () -> yarnClient.createApplication());
+      } catch (ProviderOperationDeadline.PendingOperationException e) {
+        pendingApplicationAllocation = e;
+        throw e;
+      }
       final GetNewApplicationResponse appResponse = yarnApplication.getNewApplicationResponse();
       this.appId = appResponse.getApplicationId();
-      providerIdentity = "yarn-submitting:" + appId;
+      providerIdentity = "yarn-allocated:" + appId;
       setProviderAuthority(providerAuthority);
       // The ResourceManager-assigned application ID is the durable operation identity. Persist it
       // before staging or submission so a timed-out submit can be reconciled without guessing from
@@ -211,19 +220,23 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       admitProviderIdentity();
       ApplicationSubmissionContext appContext = yarnApplication.getApplicationSubmissionContext();
       ApplicationSubmissionContext initialContext = appContext;
-      appContext = ProviderOperationDeadline.call(
-          launchAdmissionDeadlineNanos, "YARN application staging",
-          () -> createApplicationSubmissionContext(initialContext));
+      providerIdentity = "yarn-staging:" + appId;
+      admitProviderIdentity();
+      try {
+        appContext = ProviderOperationDeadline.call(
+            launchAdmissionDeadlineNanos, "YARN application staging",
+            () -> createApplicationSubmissionContext(initialContext));
+        stagedApplicationContext = appContext;
+        applicationStagingCompleted = true;
+      } catch (ProviderOperationDeadline.PendingOperationException e) {
+        pendingApplicationStaging = e;
+        throw e;
+      }
       String YARN_NODE_LABEL_EXPRESSION = "zeppelin.interpreter.yarn.node.label.expression";
       if(StringUtils.isNotEmpty(properties.getProperty(YARN_NODE_LABEL_EXPRESSION,""))) {
         appContext.setNodeLabelExpression(properties.getProperty(YARN_NODE_LABEL_EXPRESSION));
       }
-      ApplicationSubmissionContext submittedContext = appContext;
-      ProviderOperationDeadline.run(
-          launchAdmissionDeadlineNanos, "YARN application submission", () -> {
-            yarnClient.submitApplication(submittedContext);
-            return null;
-          });
+      submitApplicationContext(launchAdmissionDeadlineNanos, false);
 
       ApplicationReport appReport = ProviderOperationDeadline.call(
           launchAdmissionDeadlineNanos, "YARN application startup inspection",
@@ -301,6 +314,171 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
         notifyRetirementPending();
       }
       throw new IOException(e);
+    }
+  }
+
+  private void initializeProviderClients() throws IOException {
+    reconcilePendingClientStartup();
+    if (!clientStarted) {
+      clientStartupAttempted = true;
+      try {
+        ProviderOperationDeadline.run(
+            launchAdmissionDeadlineNanos, "YARN client startup", () -> {
+              yarnClient.start();
+              return null;
+            });
+        clientStarted = true;
+      } catch (ProviderOperationDeadline.PendingOperationException e) {
+        pendingClientStartup = e;
+        throw e;
+      }
+    }
+    reconcilePendingFileSystemConnections();
+    if (fs == null) {
+      try {
+        fs = ProviderOperationDeadline.call(
+            launchAdmissionDeadlineNanos, "YARN filesystem connection",
+            () -> FileSystem.get(hadoopConf));
+      } catch (ProviderOperationDeadline.PendingOperationException e) {
+        pendingFileSystemConnection = e;
+        throw e;
+      }
+    }
+    if (localFs == null) {
+      try {
+        localFs = ProviderOperationDeadline.call(
+            launchAdmissionDeadlineNanos, "YARN local filesystem connection",
+            () -> FileSystem.getLocal(hadoopConf));
+      } catch (ProviderOperationDeadline.PendingOperationException e) {
+        pendingLocalFileSystemConnection = e;
+        throw e;
+      }
+    }
+  }
+
+  private void reconcilePendingClientStartup() throws IOException {
+    ProviderOperationDeadline.PendingOperationException pending = pendingClientStartup;
+    if (pending == null) {
+      return;
+    }
+    if (!pending.isComplete()) {
+      throw new IOException("YARN client startup remains pending");
+    }
+    try {
+      pending.completedResult();
+      clientStarted = true;
+    } finally {
+      pendingClientStartup = null;
+    }
+  }
+
+  private void reconcilePendingFileSystemConnections() throws IOException {
+    ProviderOperationDeadline.PendingOperationException pending = pendingFileSystemConnection;
+    if (pending != null) {
+      if (!pending.isComplete()) {
+        throw new IOException("YARN filesystem connection remains pending");
+      }
+      try {
+        fs = (FileSystem) pending.completedResult();
+      } finally {
+        pendingFileSystemConnection = null;
+      }
+    }
+    pending = pendingLocalFileSystemConnection;
+    if (pending != null) {
+      if (!pending.isComplete()) {
+        throw new IOException("YARN local filesystem connection remains pending");
+      }
+      try {
+        localFs = (FileSystem) pending.completedResult();
+      } finally {
+        pendingLocalFileSystemConnection = null;
+      }
+    }
+  }
+
+  private void reconcilePendingApplicationStaging() throws IOException {
+    ProviderOperationDeadline.PendingOperationException pending = pendingApplicationStaging;
+    if (pending == null) {
+      return;
+    }
+    if (!pending.isComplete()) {
+      throw new IOException("YARN application staging remains pending");
+    }
+    try {
+      stagedApplicationContext = (ApplicationSubmissionContext) pending.completedResult();
+      applicationStagingCompleted = true;
+    } finally {
+      pendingApplicationStaging = null;
+    }
+  }
+
+  private void reconcilePendingApplicationAllocation() throws IOException {
+    ProviderOperationDeadline.PendingOperationException pending = pendingApplicationAllocation;
+    if (pending == null) {
+      return;
+    }
+    if (!pending.isComplete()) {
+      throw new IOException("YARN application allocation remains pending");
+    }
+    try {
+      // Allocation alone creates no submitted application. The abandoned result is deliberately
+      // not promoted into a launch after the caller has already entered retirement.
+      pending.completedResult();
+    } finally {
+      pendingApplicationAllocation = null;
+    }
+  }
+
+  private void reconcilePendingApplicationSubmission() throws IOException {
+    ProviderOperationDeadline.PendingOperationException pending = pendingApplicationSubmission;
+    if (pending == null) {
+      return;
+    }
+    if (!pending.isComplete()) {
+      throw new IOException("YARN application submission remains pending");
+    }
+    try {
+      pending.completedResult();
+      applicationSubmissionCommitted = true;
+    } finally {
+      pendingApplicationSubmission = null;
+    }
+  }
+
+  private void submitApplicationContext(long deadlineNanos, boolean cleanup) throws IOException {
+    reconcilePendingApplicationSubmission();
+    if (applicationSubmissionCommitted) {
+      return;
+    }
+    if (appId == null || !applicationStagingCompleted || stagedApplicationContext == null) {
+      throw new IOException(
+          "Allocated YARN application has no complete owned submission context");
+    }
+    if (!providerIdentity.startsWith("yarn-submitting:")) {
+      providerIdentity = "yarn-submitting:" + appId;
+      // Persist the phase transition before the first submit side effect. Recovery may accept
+      // provider not-found as terminal for allocated/staging, but never for submitting.
+      admitProviderIdentity();
+    }
+    try {
+      if (cleanup) {
+        ProviderOperationDeadline.runCleanup(
+            deadlineNanos, "YARN application submission reconciliation", () -> {
+              yarnClient.submitApplication(stagedApplicationContext);
+              return null;
+            });
+      } else {
+        ProviderOperationDeadline.run(
+            deadlineNanos, "YARN application submission", () -> {
+              yarnClient.submitApplication(stagedApplicationContext);
+              return null;
+            });
+      }
+      applicationSubmissionCommitted = true;
+    } catch (ProviderOperationDeadline.PendingOperationException e) {
+      pendingApplicationSubmission = e;
+      throw e;
     }
   }
 
@@ -399,9 +577,43 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   private void retireLaunchBundle(long deadlineNanos) throws IOException {
     IOException failure = null;
     try {
-      revokeSubmittedApplication(deadlineNanos);
+      reconcilePendingClientStartup();
+      reconcilePendingFileSystemConnections();
+      reconcilePendingApplicationAllocation();
     } catch (IOException e) {
       failure = e;
+    }
+    boolean stagingReconciled = false;
+    try {
+      reconcilePendingApplicationStaging();
+      stagingReconciled = true;
+    } catch (IOException e) {
+      failure = appendFailure(failure, e);
+    }
+    boolean submissionReconciled = false;
+    if (appId == null) {
+      submissionReconciled = true;
+    } else if (providerIdentity.startsWith("yarn-allocated:")
+        || (providerIdentity.startsWith("yarn-staging:")
+            && stagingReconciled && !applicationStagingCompleted)) {
+      // No submit operation was started. Partial staging is still revoked below, but there is no
+      // provider application to kill and provider not-found is not needed as proof.
+      applicationRetired = true;
+      submissionReconciled = true;
+    } else if (stagingReconciled) {
+      try {
+        submitApplicationContext(deadlineNanos, true);
+        submissionReconciled = true;
+      } catch (IOException e) {
+        failure = appendFailure(failure, e);
+      }
+    }
+    if (submissionReconciled) {
+      try {
+        revokeSubmittedApplication(deadlineNanos);
+      } catch (IOException e) {
+        failure = appendFailure(failure, e);
+      }
     }
     boolean publicationReconciled = false;
     try {
@@ -410,7 +622,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     } catch (IOException e) {
       failure = appendFailure(failure, e);
     }
-    if (publicationReconciled) {
+    if (stagingReconciled && publicationReconciled) {
       try {
         revokeStaging(deadlineNanos);
       } catch (IOException e) {
@@ -433,9 +645,13 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       }
       try {
         pendingClientShutdown.completedResult();
+        clientStarted = false;
       } finally {
         pendingClientShutdown = null;
       }
+      return;
+    }
+    if (!clientStartupAttempted) {
       return;
     }
     try {
@@ -448,6 +664,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       pendingClientShutdown = e;
       throw e;
     }
+    clientStarted = false;
   }
 
   private static IOException appendFailure(IOException current, IOException additional) {

@@ -152,7 +152,54 @@ class RemoteInterpreterProcessTest {
 
     verify(launcher).stop();
     verify(launcher).waitForTerminationUntil(deadlineNanos);
+    verify(launcher).waitForExactProcessIdentityTerminationUntil(
+        windowsIdentity.getLocator(), deadlineNanos);
     assertFalse(process.isProviderRetirementPending());
+  }
+
+  @Test
+  void windowsPostIdentityAbortRemainsPendingWhileExactJavaChildSurvives() throws Exception {
+    ExecRemoteInterpreterProcess process = new ExecRemoteInterpreterProcess(
+        1, "localhost", ":", "/tmp/interpreter", "/tmp/repo", new HashMap<>(),
+        5_000, 1, "setting", "group", false, "interpreter.cmd");
+    ExecRemoteInterpreterProcess.InterpreterProcessLauncher launcher = mock(
+        ExecRemoteInterpreterProcess.InterpreterProcessLauncher.class, invocation -> {
+      if ("waitForExactProcessIdentityTerminationUntil".equals(
+          invocation.getMethod().getName())) {
+        throw new IOException("simulated reserved Java child still alive");
+      }
+      return RETURNS_DEFAULTS.answer(invocation);
+    });
+    InterpreterProcessLaunchIdentity windowsIdentity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.LOCAL_PROCESS, "group",
+        "11111111-1111-1111-1111-111111111111", "local:123:456:789",
+        InterpreterProcessLaunchIdentity.localProviderAuthority());
+    process.setWindowsPreparedLaunchForTesting(
+        launcher, windowsIdentity, System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+
+    assertThrows(IOException.class, process::abortPreparedStart);
+
+    assertTrue(process.isProviderRetirementPending());
+  }
+
+  @Test
+  void windowsPreIdentityUncheckedStopFailureRemainsRetirementPending() throws Exception {
+    ExecRemoteInterpreterProcess process = new ExecRemoteInterpreterProcess(
+        1, "localhost", ":", "/tmp/interpreter", "/tmp/repo", new HashMap<>(),
+        5_000, 1, "setting", "group", false, "interpreter.cmd");
+    ExecRemoteInterpreterProcess.InterpreterProcessLauncher launcher = mock(
+        ExecRemoteInterpreterProcess.InterpreterProcessLauncher.class, invocation -> {
+      if ("stop".equals(invocation.getMethod().getName())) {
+        throw new IllegalStateException("simulated unchecked launcher failure");
+      }
+      return RETURNS_DEFAULTS.answer(invocation);
+    });
+    process.setWindowsPreIdentityLaunchForTesting(
+        launcher, System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+
+    assertThrows(IOException.class, process::abortPreparedStart);
+
+    assertTrue(process.isProviderRetirementPending());
   }
 
   @Test
