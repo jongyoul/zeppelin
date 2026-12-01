@@ -322,7 +322,6 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
       while (!started.get() && !Thread.currentThread().isInterrupted()) {
         long admissionRemainingNanos = bootstrapAdmissionDeadlineNanos - System.nanoTime();
         if (admissionRemainingNanos <= 0) {
-          processStopped("The start process exceeded its absolute provider deadline");
           IOException timeout = new IOException(
               "Launching zeppelin interpreter on Kubernetes exceeded its admission deadline");
           try {
@@ -334,6 +333,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
           deleteBootstrapSecret(bootstrapBindingDeadlineNanos);
           callbackToken = null;
           commandToken = null;
+          processStopped("The start process exceeded its absolute provider deadline");
           throw timeout;
         }
         try {
@@ -343,7 +343,6 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
           started.wait(waitMillis, waitNanos);
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
-          processStopped("The Kubernetes interpreter start was interrupted");
           IOException interrupted = new IOException(
               "Interrupted while waiting for the Kubernetes interpreter to start", e);
           try {
@@ -355,6 +354,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
           deleteBootstrapSecret(bootstrapBindingDeadlineNanos);
           callbackToken = null;
           commandToken = null;
+          processStopped("The Kubernetes interpreter start was interrupted");
           throw interrupted;
         }
       }
@@ -393,8 +393,10 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     }
     if (terminal) {
       markProviderIdentityTerminal();
+      notifyTermination();
+    } else {
+      notifyRetirementPending();
     }
-    notifyTermination();
     if (!terminal) {
       throw new IllegalStateException(
           "Kubernetes interpreter remains pending durable retirement");

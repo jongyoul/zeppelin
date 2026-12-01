@@ -422,7 +422,8 @@ class RemoteInterpreterServerTest {
   }
 
   @Test
-  void stolenInterpreterContextCannotRouteAnotherExecutionCredential() throws Exception {
+  void callbackFacadeRoutesOnlyOwnerThreadButJvmReflectionIsNotASecurityBoundary()
+      throws Exception {
     RemoteInterpreterServer server = new RemoteInterpreterServer(
         "localhost", RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(),
         ":", "groupId", true);
@@ -463,6 +464,9 @@ class RemoteInterpreterServerTest {
               "attacker", "victim-note"));
       verify(victimClient, never()).getParagraphList(anyString(), anyString());
 
+      // Untrusted code in the same JVM can bypass this convenience guard with reflection. The
+      // server-side security boundary is therefore the per-principal process isolation preflight,
+      // plus the exact execution lease, rather than Java field visibility.
       ownerThread.set(binding, Thread.currentThread());
       victimContext.getIntpEventClient().getParagraphList("victim", "victim-note");
       verify(victimClient).getParagraphList("victim", "victim-note");

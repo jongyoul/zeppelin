@@ -472,6 +472,11 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     // The launcher reports only the root exit. Keep durable retirement pending until stop() has
     // exhausted the recorded process-group contract. A child that creates a new session is outside
     // that portable contract; THREAT_MODEL.md records the remaining release-policy boundary.
+    if (windowsCompatibilityLaunch) {
+      markProviderIdentityRetirementPending();
+      notifyRetirementPending();
+      return;
+    }
     super.processStopped(errorMessage);
   }
 
@@ -514,8 +519,10 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     } finally {
       if (terminal) {
         markProviderIdentityTerminal();
+        notifyTermination();
+      } else {
+        notifyRetirementPending();
       }
-      notifyTermination();
     }
   }
 
@@ -523,6 +530,8 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     InterpreterProcessLauncher launcher = interpreterProcessLauncher;
     long deadlineNanos = deadlineAfterMillis(Math.max(
         getConnectTimeout(), RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500L));
+    boolean terminal = false;
+    markProviderIdentityRetirementPending();
     try {
       if (isRunning()) {
         try {
@@ -541,13 +550,19 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
       }
       interpreterProcessLauncher = null;
       launchState = LaunchState.TERMINAL;
+      terminal = true;
       LOGGER.info("Windows interpreter launcher for group {} is terminated",
           getInterpreterGroupId());
     } catch (IOException e) {
       throw new UncheckedIOException(
           "Windows interpreter launcher termination remains pending", e);
     } finally {
-      notifyTermination();
+      if (terminal) {
+        markProviderIdentityTerminal();
+        notifyTermination();
+      } else {
+        notifyRetirementPending();
+      }
     }
   }
 
@@ -558,6 +573,12 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   @VisibleForTesting
   public String getInterpreterRunner() {
     return interpreterRunner;
+  }
+
+  @VisibleForTesting
+  void setWindowsCompatibilityLauncherForTesting(InterpreterProcessLauncher launcher) {
+    this.interpreterProcessLauncher = launcher;
+    this.windowsCompatibilityLaunch = true;
   }
 
   @Override
@@ -629,7 +650,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
         : "";
   }
 
-  private class InterpreterProcessLauncher extends ProcessLauncher {
+  class InterpreterProcessLauncher extends ProcessLauncher {
 
     public InterpreterProcessLauncher(CommandLine commandLine, Map<String, String> envs) {
       super(commandLine, envs);

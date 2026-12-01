@@ -35,6 +35,14 @@ import static org.mockito.Mockito.verifyNoInteractions;
 class InterpreterReservedLaunchCapabilityTest {
 
   @Test
+  void defaultsToOneProcessPerPrincipalAndSharesOnlyThatPrincipalsNotes() {
+    InterpreterOption option = new InterpreterOption();
+
+    assertTrue(option.perUserIsolated());
+    assertTrue(option.perNoteShared());
+  }
+
+  @Test
   void rejectsUnsupportedProviderBeforeLauncherOrCredentialSideEffects() {
     PluginManager pluginManager = mock(PluginManager.class);
     RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
@@ -64,6 +72,27 @@ class InterpreterReservedLaunchCapabilityTest {
     IOException failure = assertThrows(IOException.class,
         () -> setting.createInterpreterProcess("group", "user", new Properties()));
     assertTrue(failure.getMessage().contains("interpreter-user-impersonation"));
+    verifyNoInteractions(pluginManager, eventServer);
+  }
+
+  @Test
+  void rejectsCrossPrincipalSharedAndScopedJvmBindingsBeforeSideEffects() {
+    PluginManager pluginManager = mock(PluginManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    for (String binding : new String[]{InterpreterOption.SHARED, InterpreterOption.SCOPED}) {
+      InterpreterOption option = new InterpreterOption();
+      option.setPerUser(binding);
+      option.setPerNote(InterpreterOption.SHARED);
+      InterpreterSetting setting = setting("test", option, pluginManager, eventServer);
+
+      InterpreterLaunchCapability capability =
+          setting.getSecureLaunchCapability(new Properties());
+      assertFalse(capability.isSupported());
+      assertEquals(InterpreterLaunchCapability.Decision.RELEASE_BLOCKING_PRODUCT_DECISION,
+          capability.getDecision());
+      assertEquals("shared-interpreter-principal-isolation",
+          capability.getCompatibilityFeature());
+    }
     verifyNoInteractions(pluginManager, eventServer);
   }
 

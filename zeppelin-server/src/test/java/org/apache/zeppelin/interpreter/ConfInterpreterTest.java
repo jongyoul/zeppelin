@@ -34,10 +34,7 @@ class ConfInterpreterTest extends AbstractInterpreterTest {
     assertTrue(interpreterFactory.getInterpreter("test.conf", executionContext) instanceof ConfInterpreter);
     ConfInterpreter confInterpreter = (ConfInterpreter) interpreterFactory.getInterpreter("test.conf", executionContext);
 
-    InterpreterContext context = InterpreterContext.builder()
-        .setNoteId("noteId")
-        .setParagraphId("paragraphId")
-        .build();
+    InterpreterContext context = createDummyInterpreterContext();
 
     InterpreterResult result = confInterpreter.interpret("property_1\tnew_value\nnew_property\tdummy_value", context);
     assertEquals(InterpreterResult.Code.SUCCESS, result.code);
@@ -64,10 +61,7 @@ class ConfInterpreterTest extends AbstractInterpreterTest {
     assertTrue(interpreterFactory.getInterpreter("test.conf", executionContext) instanceof ConfInterpreter);
     ConfInterpreter confInterpreter = (ConfInterpreter) interpreterFactory.getInterpreter("test.conf", executionContext);
 
-    InterpreterContext context = InterpreterContext.builder()
-            .setNoteId("noteId")
-            .setParagraphId("paragraphId")
-            .build();
+    InterpreterContext context = createDummyInterpreterContext();
 
     // space before key and space after values
     InterpreterResult result = confInterpreter.interpret(" property_1 \tnew_value \n new_property  \t dummy_value \n", context);
@@ -93,10 +87,7 @@ class ConfInterpreterTest extends AbstractInterpreterTest {
   void testEmptyValue() throws InterpreterException {
     ConfInterpreter confInterpreter = (ConfInterpreter) interpreterFactory.getInterpreter("test.conf", executionContext);
 
-    InterpreterContext context = InterpreterContext.builder()
-            .setNoteId("noteId")
-            .setParagraphId("paragraphId")
-            .build();
+    InterpreterContext context = createDummyInterpreterContext();
 
     InterpreterResult result = confInterpreter.interpret(" property_1\t \n new_property\t  \n", context);
     assertEquals(InterpreterResult.Code.SUCCESS, result.code, result.toString());
@@ -115,10 +106,7 @@ class ConfInterpreterTest extends AbstractInterpreterTest {
     assertTrue(interpreterFactory.getInterpreter("test.conf", executionContext) instanceof ConfInterpreter);
     ConfInterpreter confInterpreter = (ConfInterpreter) interpreterFactory.getInterpreter("test.conf", executionContext);
 
-    InterpreterContext context = InterpreterContext.builder()
-        .setNoteId("noteId")
-        .setParagraphId("paragraphId")
-        .build();
+    InterpreterContext context = createDummyInterpreterContext();
     InterpreterResult result = confInterpreter.interpret("", context);
     assertEquals(InterpreterResult.Code.SUCCESS, result.code);
 
@@ -135,10 +123,7 @@ class ConfInterpreterTest extends AbstractInterpreterTest {
     assertTrue(interpreterFactory.getInterpreter("test.conf", executionContext) instanceof ConfInterpreter);
     ConfInterpreter confInterpreter = (ConfInterpreter) interpreterFactory.getInterpreter("test.conf", executionContext);
 
-    InterpreterContext context = InterpreterContext.builder()
-        .setNoteId("noteId")
-        .setParagraphId("paragraphId")
-        .build();
+    InterpreterContext context = createDummyInterpreterContext();
 
     RemoteInterpreter remoteInterpreter = (RemoteInterpreter) interpreterFactory.getInterpreter("test", executionContext);
     InterpreterResult result = remoteInterpreter.interpret("hello world", context);

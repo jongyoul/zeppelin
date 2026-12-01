@@ -48,6 +48,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -55,6 +56,7 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
 
   private InterpreterSetting interpreterSetting;
   private String note1Id;
+  private String paragraphId;
 
   @Override
   @BeforeEach
@@ -62,6 +64,8 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
     super.setUp();
     interpreterSetting = interpreterSettingManager.getInterpreterSettingByName("test");
     note1Id = notebook.createNote("/note_1", AuthenticationInfo.ANONYMOUS);
+    paragraphId = notebook.processNote(
+        note1Id, note -> note.addNewParagraph(AuthenticationInfo.ANONYMOUS).getId());
   }
 
   @Override
@@ -69,82 +73,38 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
     super.tearDown();
   }
 
-  @Test
-  void testSharedMode() throws InterpreterException, IOException {
-    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
-
-    Interpreter interpreter1 = interpreterSetting.getDefaultInterpreter("user1", note1Id);
-    Interpreter interpreter2 = interpreterSetting.getDefaultInterpreter("user2", note1Id);
-    assertTrue(interpreter1 instanceof RemoteInterpreter);
-    RemoteInterpreter remoteInterpreter1 = (RemoteInterpreter) interpreter1;
-    assertTrue(interpreter2 instanceof RemoteInterpreter);
-    RemoteInterpreter remoteInterpreter2 = (RemoteInterpreter) interpreter2;
-
-    assertEquals(remoteInterpreter1.getScheduler(), remoteInterpreter2.getScheduler());
-
-    InterpreterContext context1 = createDummyInterpreterContext();
-    assertEquals("hello", remoteInterpreter1.interpret("hello", context1).message().get(0).getData());
-    assertEquals(Interpreter.FormType.NATIVE, interpreter1.getFormType());
-    assertEquals(0, remoteInterpreter1.getProgress(context1));
-    assertNotNull(remoteInterpreter1.getOrCreateInterpreterProcess());
-    assertTrue(remoteInterpreter1.getInterpreterGroup().getRemoteInterpreterProcess().isRunning());
-
-    assertEquals("hello", remoteInterpreter2.interpret("hello", context1).message().get(0).getData());
-    assertEquals(remoteInterpreter1.getInterpreterGroup().getRemoteInterpreterProcess(),
-        remoteInterpreter2.getInterpreterGroup().getRemoteInterpreterProcess());
-
-    // Call InterpreterGroup.close instead of Interpreter.close, otherwise we will have the
-    // RemoteInterpreterProcess leakage.
-    remoteInterpreter1.getInterpreterGroup().close(remoteInterpreter1.getSessionId());
-    assertNull(remoteInterpreter1.getInterpreterGroup().getRemoteInterpreterProcess());
-
-    InterpreterResult result = remoteInterpreter1.interpret("hello", context1);
-    assertEquals(Code.ERROR, result.code());
-    assertEquals("Interpreter process is not running\n", result.message().get(0).getData());
+  private InterpreterContext createInterpreterContext(String user) {
+    return InterpreterContext.builder()
+        .setNoteId(note1Id)
+        .setParagraphId(paragraphId)
+        .setAuthenticationInfo(new AuthenticationInfo(user))
+        .build();
   }
 
   @Test
-  void testScopedMode() throws InterpreterException, IOException {
+  void testSharedModeFailsBeforeLaunchingACrossPrincipalProcess() {
+    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
+    RemoteInterpreter interpreter = (RemoteInterpreter) interpreterSetting.getDefaultInterpreter(
+        "user1", note1Id);
+
+    InterpreterException failure = assertThrows(InterpreterException.class,
+        () -> interpreter.interpret("hello", createInterpreterContext("user1")));
+
+    assertTrue(failure.getMessage().contains("shared-interpreter-principal-isolation"));
+    assertNull(interpreter.getInterpreterGroup().getRemoteInterpreterProcess());
+  }
+
+  @Test
+  void testScopedModeFailsBeforeLaunchingACrossPrincipalProcess() {
     interpreterSetting.getOption().setPerUser(InterpreterOption.SCOPED);
+    RemoteInterpreter interpreter = (RemoteInterpreter) interpreterSetting.getDefaultInterpreter(
+        "user1", note1Id);
 
-    Interpreter interpreter1 = interpreterSetting.getDefaultInterpreter("user1", note1Id);
-    Interpreter interpreter2 = interpreterSetting.getDefaultInterpreter("user2", note1Id);
-    assertTrue(interpreter1 instanceof RemoteInterpreter);
-    RemoteInterpreter remoteInterpreter1 = (RemoteInterpreter) interpreter1;
-    assertTrue(interpreter2 instanceof RemoteInterpreter);
-    RemoteInterpreter remoteInterpreter2 = (RemoteInterpreter) interpreter2;
+    InterpreterException failure = assertThrows(InterpreterException.class,
+        () -> interpreter.interpret("hello", createInterpreterContext("user1")));
 
-    assertNotEquals(interpreter1.getScheduler(), interpreter2.getScheduler());
-
-    InterpreterContext context1 = createDummyInterpreterContext();
-    assertEquals("hello", remoteInterpreter1.interpret("hello", context1).message().get(0).getData());
-    assertEquals("hello", remoteInterpreter2.interpret("hello", context1).message().get(0).getData());
-    assertEquals(Interpreter.FormType.NATIVE, interpreter1.getFormType());
-    assertEquals(0, remoteInterpreter1.getProgress(context1));
-
-    assertNotNull(remoteInterpreter1.getOrCreateInterpreterProcess());
-    assertTrue(remoteInterpreter1.getInterpreterGroup().getRemoteInterpreterProcess().isRunning());
-
-    assertEquals(remoteInterpreter1.getInterpreterGroup().getRemoteInterpreterProcess(),
-        remoteInterpreter2.getInterpreterGroup().getRemoteInterpreterProcess());
-    // Call InterpreterGroup.close instead of Interpreter.close, otherwise we will have the
-    // RemoteInterpreterProcess leakage.
-    remoteInterpreter1.getInterpreterGroup().close(remoteInterpreter1.getSessionId());
-    try {
-      assertEquals("hello", remoteInterpreter1.interpret("hello", context1).message().get(0).getData());
-      fail("Should not be able to call interpret after interpreter is closed");
-    } catch (Exception e) {
-      e.printStackTrace();
-    }
-
-    assertTrue(remoteInterpreter2.getInterpreterGroup().getRemoteInterpreterProcess().isRunning());
-    assertEquals("hello", remoteInterpreter2.interpret("hello", context1).message().get(0).getData());
-    remoteInterpreter2.getInterpreterGroup().close(remoteInterpreter2.getSessionId());
-
-    InterpreterResult result = remoteInterpreter2.interpret("hello", context1);
-    assertEquals(Code.ERROR, result.code());
-    assertEquals("Interpreter process is not running\n", result.message().get(0).getData());
-    assertNull(remoteInterpreter2.getInterpreterGroup().getRemoteInterpreterProcess());
+    assertTrue(failure.getMessage().contains("shared-interpreter-principal-isolation"));
+    assertNull(interpreter.getInterpreterGroup().getRemoteInterpreterProcess());
   }
 
   @Test
@@ -160,9 +120,10 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
 
     assertNotEquals(interpreter1.getScheduler(), interpreter2.getScheduler());
 
-    InterpreterContext context1 = createDummyInterpreterContext();
+    InterpreterContext context1 = createInterpreterContext("user1");
+    InterpreterContext context2 = createInterpreterContext("user2");
     assertEquals("hello", remoteInterpreter1.interpret("hello", context1).message().get(0).getData());
-    assertEquals("hello", remoteInterpreter2.interpret("hello", context1).message().get(0).getData());
+    assertEquals("hello", remoteInterpreter2.interpret("hello", context2).message().get(0).getData());
     assertEquals(Interpreter.FormType.NATIVE, interpreter1.getFormType());
     assertEquals(0, remoteInterpreter1.getProgress(context1));
     assertNotNull(remoteInterpreter1.getOrCreateInterpreterProcess());
@@ -180,10 +141,10 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
     assertEquals(Code.ERROR, result.code());
     assertEquals("Interpreter process is not running\n", result.message().get(0).getData());
 
-    assertEquals("hello", remoteInterpreter2.interpret("hello", context1).message().get(0).getData());
+    assertEquals("hello", remoteInterpreter2.interpret("hello", context2).message().get(0).getData());
     remoteInterpreter2.getInterpreterGroup().close(remoteInterpreter2.getSessionId());
 
-    result = remoteInterpreter2.interpret("hello", context1);
+    result = remoteInterpreter2.interpret("hello", context2);
     assertEquals(Code.ERROR, result.code());
     assertEquals("Interpreter process is not running\n", result.message().get(0).getData());
 
@@ -193,19 +154,19 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
 
   @Test
   void testExecuteIncorrectPrecode() throws TTransportException, IOException, InterpreterException {
-    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
+    interpreterSetting.getOption().setPerUser(InterpreterOption.ISOLATED);
     interpreterSetting.setProperty("zeppelin.SleepInterpreter.precode", "fail test");
     Interpreter interpreter1 = interpreterSetting.getInterpreter("user1", note1Id, "sleep");
-    InterpreterContext context1 = createDummyInterpreterContext();;
+    InterpreterContext context1 = createInterpreterContext("user1");
     assertEquals(Code.ERROR, interpreter1.interpret("10", context1).code());
   }
 
   @Test
   void testExecuteCorrectPrecode() throws TTransportException, IOException, InterpreterException {
-    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
+    interpreterSetting.getOption().setPerUser(InterpreterOption.ISOLATED);
     interpreterSetting.setProperty("zeppelin.SleepInterpreter.precode", "1");
     Interpreter interpreter1 = interpreterSetting.getInterpreter("user1", note1Id, "sleep");
-    InterpreterContext context1 = createDummyInterpreterContext();
+    InterpreterContext context1 = createInterpreterContext("user1");
     assertEquals(Code.SUCCESS, interpreter1.interpret("10", context1).code());
   }
 
@@ -213,23 +174,23 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
   void testRemoteInterperterErrorStatus()
       throws TTransportException, IOException, InterpreterException {
     interpreterSetting.setProperty("zeppelin.interpreter.echo.fail", "true");
-    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
+    interpreterSetting.getOption().setPerUser(InterpreterOption.ISOLATED);
 
     Interpreter interpreter1 = interpreterSetting.getDefaultInterpreter("user1", note1Id);
     assertTrue(interpreter1 instanceof RemoteInterpreter);
     RemoteInterpreter remoteInterpreter1 = (RemoteInterpreter) interpreter1;
 
-    InterpreterContext context1 = createDummyInterpreterContext();;
+    InterpreterContext context1 = createInterpreterContext("user1");
     assertEquals(Code.ERROR, remoteInterpreter1.interpret("hello", context1).code());
   }
 
   @Test
   void testFIFOScheduler() throws InterruptedException, InterpreterException {
-    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
+    interpreterSetting.getOption().setPerUser(InterpreterOption.ISOLATED);
     // by default SleepInterpreter would use FIFOScheduler
 
     final Interpreter interpreter1 = interpreterSetting.getInterpreter("user1", note1Id, "sleep");
-    final InterpreterContext context1 = createDummyInterpreterContext();
+    final InterpreterContext context1 = createInterpreterContext("user1");
     // run this dummy interpret method first to launch the RemoteInterpreterProcess to avoid the
     // time overhead of launching the process.
     interpreter1.interpret("1", context1);
@@ -266,11 +227,11 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
 
   @Test
   public void testParallelScheduler() throws InterruptedException, InterpreterException {
-    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
+    interpreterSetting.getOption().setPerUser(InterpreterOption.ISOLATED);
     interpreterSetting.setProperty("zeppelin.SleepInterpreter.parallel", "true");
 
     final Interpreter interpreter1 = interpreterSetting.getInterpreter("user1", note1Id, "sleep");
-    final InterpreterContext context1 = createDummyInterpreterContext();
+    final InterpreterContext context1 = createInterpreterContext("user1");
 
     // run this dummy interpret method first to launch the RemoteInterpreterProcess to avoid the
     // time overhead of launching the process.
@@ -308,7 +269,7 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
 
   @Test
   void testRemoteInterpreterSharesTheSameSchedulerInstanceInTheSameGroup() {
-    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
+    interpreterSetting.getOption().setPerUser(InterpreterOption.ISOLATED);
     Interpreter interpreter1 = interpreterSetting.getInterpreter("user1", note1Id, "sleep");
     Interpreter interpreter2 = interpreterSetting.getInterpreter("user1", note1Id, "echo");
     assertEquals(interpreter1.getInterpreterGroup(), interpreter2.getInterpreterGroup());
@@ -341,7 +302,7 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
     Interpreter interpreter = interpreterSetting.getInterpreter("user1", note1Id, "angular_obj");
     interpreter.getInterpreterGroup().setAngularObjectRegistry(registry);
 
-    final InterpreterContext context = createDummyInterpreterContext();
+    final InterpreterContext context = createInterpreterContext("user1");
     InterpreterResult result = interpreter.interpret("dummy", context);
     assertEquals(Code.SUCCESS, result.code());
     assertEquals("2", result.message().get(0).getData());
@@ -360,12 +321,12 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
 
   @Test
   void testEnvironmentAndProperty() throws InterpreterException {
-    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
+    interpreterSetting.getOption().setPerUser(InterpreterOption.ISOLATED);
     interpreterSetting.setProperty("ENV_1", "VALUE_1");
     interpreterSetting.setProperty("property_1", "value_1");
 
     final Interpreter interpreter1 = interpreterSetting.getInterpreter("user1", note1Id, "get");
-    final InterpreterContext context1 = createDummyInterpreterContext();
+    final InterpreterContext context1 = createInterpreterContext("user1");
 
     assertEquals("VALUE_1", interpreter1.interpret("getEnv ENV_1", context1).message().get(0).getData());
     assertEquals("null", interpreter1.interpret("getEnv ENV_2", context1).message().get(0).getData());
@@ -389,7 +350,7 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
     gui.textbox("textbox_id");
     Map<String, Input> expected = new LinkedHashMap<>(gui.getForms());
     Interpreter interpreter = interpreterSetting.getDefaultInterpreter("user1", note1Id);
-    InterpreterContext context = createDummyInterpreterContext();
+    InterpreterContext context = createInterpreterContext("user1");
 
     interpreter.interpret("text", context);
     assertArrayEquals(expected.values().toArray(), gui.getForms().values().toArray());
@@ -400,7 +361,7 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
     try {
       System.setProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_REMOTE_RUNNER.getVarName(), "invalid_runner");
       final Interpreter interpreter1 = interpreterSetting.getInterpreter("user1", note1Id, "sleep");
-      final InterpreterContext context1 = createDummyInterpreterContext();
+      final InterpreterContext context1 = createInterpreterContext("user1");
       // run this dummy interpret method first to launch the RemoteInterpreterProcess to avoid the
       // time overhead of launching the process.
       try {
@@ -420,14 +381,15 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
       System.setProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_REMOTE_RUNNER.getVarName(),
                zeppelinHome.getAbsolutePath() + "/zeppelin-server/src/test/resources/bin/interpreter_invalid.sh");
       final Interpreter interpreter1 = interpreterSetting.getInterpreter("user1", note1Id, "sleep");
-      final InterpreterContext context1 = createDummyInterpreterContext();
+      final InterpreterContext context1 = createInterpreterContext("user1");
       // run this dummy interpret method first to launch the RemoteInterpreterProcess to avoid the
       // time overhead of launching the process.
       try {
         interpreter1.interpret("1", context1);
         fail("Should not be able to launch interpreter process");
       } catch (InterpreterException e) {
-        assertTrue(ExceptionUtils.getStackTrace(e).contains("invalid_command:"));
+        assertTrue(ExceptionUtils.getStackTrace(e).contains(
+            "explicit secure provider adapter"));
       }
     } finally {
       System.clearProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_REMOTE_RUNNER.getVarName());
@@ -441,14 +403,15 @@ class RemoteInterpreterTest extends AbstractInterpreterTest {
               zeppelinHome.getAbsolutePath() + "/zeppelin-server/src/test/resources/bin/interpreter_timeout.sh");
       System.setProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_CONNECT_TIMEOUT.getVarName(), "10s");
       final Interpreter interpreter1 = interpreterSetting.getInterpreter("user1", note1Id, "sleep");
-      final InterpreterContext context1 = createDummyInterpreterContext();
+      final InterpreterContext context1 = createInterpreterContext("user1");
       // run this dummy interpret method first to launch the RemoteInterpreterProcess to avoid the
       // time overhead of launching the process.
       try {
         interpreter1.interpret("1", context1);
         fail("Should not be able to launch interpreter process");
       } catch (InterpreterException e) {
-        assertTrue(ExceptionUtils.getStackTrace(e).contains("Interpreter Process creation is time out"));
+        assertTrue(ExceptionUtils.getStackTrace(e).contains(
+            "explicit secure provider adapter"));
       }
     } finally {
       System.clearProperty(ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_REMOTE_RUNNER.getVarName());

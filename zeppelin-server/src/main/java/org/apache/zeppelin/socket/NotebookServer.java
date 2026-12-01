@@ -2035,45 +2035,58 @@ public class NotebookServer implements AngularObjectRegistryListener,
         if (!paragraphIds.isEmpty() && !paragraphIndices.isEmpty()) {
           throw new IOException("Can not specify paragraphIds and paragraphIndices together");
         }
-        List<String> targets = new ArrayList<>();
+        List<ParagraphTargetLease> targets = new ArrayList<>();
+        String authorizationRevision =
+            authorizationService.getAuthorizationRevision(noteId);
         if (!paragraphIds.isEmpty()) {
           for (String paragraphId : paragraphIds) {
-            Paragraph paragraph = note.getParagraph(paragraphId);
+            Paragraph baseParagraph = note.getParagraph(paragraphId);
+            Paragraph paragraph = note.isPersonalizedMode() && baseParagraph != null
+                ? baseParagraph.getUserParagraph(subject.getUser()) : baseParagraph;
             if (paragraph == null) {
               throw new IOException("Not existed paragraphId: " + paragraphId);
             }
-            if (!paragraphId.equals(curParagraphId)) {
-              targets.add(paragraphId);
+            if (paragraph != source) {
+              targets.add(new ParagraphTargetLease(
+                  note, paragraph, authorizationRevision, subject.getUser()));
             }
           }
         }
         if (!paragraphIndices.isEmpty()) {
           for (Integer paragraphIndex : paragraphIndices) {
-            Paragraph paragraph = note.getParagraph(paragraphIndex);
+            Paragraph baseParagraph = note.getParagraph(paragraphIndex);
+            Paragraph paragraph = note.isPersonalizedMode() && baseParagraph != null
+                ? baseParagraph.getUserParagraph(subject.getUser()) : baseParagraph;
             if (paragraph == null) {
               throw new IOException("Not existed paragraphIndex: " + paragraphIndex);
             }
-            if (!paragraph.getId().equals(curParagraphId)) {
-              targets.add(paragraph.getId());
+            if (paragraph != source) {
+              targets.add(new ParagraphTargetLease(
+                  note, paragraph, authorizationRevision, subject.getUser()));
             }
           }
         }
         if (paragraphIds.isEmpty() && paragraphIndices.isEmpty()) {
-          for (Paragraph paragraph : note.getParagraphs()) {
-            if (!paragraph.getId().equals(curParagraphId)) {
-              targets.add(paragraph.getId());
+          for (Paragraph baseParagraph : note.getParagraphs()) {
+            Paragraph paragraph = note.isPersonalizedMode()
+                ? baseParagraph.getUserParagraph(subject.getUser()) : baseParagraph;
+            if (paragraph != source) {
+              targets.add(new ParagraphTargetLease(
+                  note, paragraph, authorizationRevision, subject.getUser()));
             }
           }
         }
         executorService.submit(() -> {
           try (RemoteInterpreterEventServer.QueuedExecutionAuthorization ignored =
                    queuedAuthorization) {
-            for (String targetId : targets) {
+            for (ParagraphTargetLease targetLease : targets) {
               try {
                 Paragraph target;
                 synchronized (authorizationService) {
                   if (!queuedAuthorization.isValid()
-                      || !authorizationService.hasRunPermission(entities, noteId)) {
+                      || !authorizationService.hasRunPermission(entities, noteId)
+                      || !StringUtils.equals(targetLease.authorizationRevision,
+                          authorizationService.getAuthorizationRevision(noteId))) {
                     throw new IOException("Interpreter callback authorization is no longer valid");
                   }
                   target = getNotebook().processNote(noteId, currentNote -> {
@@ -2086,17 +2099,19 @@ public class NotebookServer implements AngularObjectRegistryListener,
                     if (!queuedAuthorization.matchesSource(currentNote, currentSource)) {
                       throw new IOException("Source execution was closed or replaced");
                     }
-                    Paragraph currentTarget = currentNote.getParagraph(targetId);
-                    if (currentTarget == null) {
-                      throw new IOException("Target paragraph no longer exists");
-                    }
-                    String executionUser = subject.getUser();
-                    if (currentNote.isPersonalizedMode()) {
-                      currentTarget = currentTarget.getUserParagraph(executionUser);
+                    Paragraph currentTargetBase = currentNote.getParagraph(
+                        targetLease.paragraph.getId());
+                    Paragraph currentTarget = currentNote.isPersonalizedMode()
+                        && currentTargetBase != null
+                        ? currentTargetBase.getUserParagraphMap().get(targetLease.subject)
+                        : currentTargetBase;
+                    if (!targetLease.matches(currentNote, currentTarget)) {
+                      throw new IOException("Target paragraph was closed or replaced");
                     }
                     currentTarget.setAuthenticationInfo(
                         AuthenticationInfo.fromJson(subject.toJson()));
-                    if (!currentNote.run(targetId, null, false, executionUser)) {
+                    if (!currentNote.run(
+                        currentTarget.getId(), null, false, targetLease.subject)) {
                       throw new IOException("Target paragraph could not be scheduled");
                     }
                     return currentTarget;
@@ -2124,6 +2139,28 @@ public class NotebookServer implements AngularObjectRegistryListener,
     } catch (IOException | RuntimeException e) {
       queuedAuthorization.close();
       throw e;
+    }
+  }
+
+  /** Immutable final-use lease for one exact interpreter-requested paragraph target. */
+  private static final class ParagraphTargetLease {
+    private final Note note;
+    private final Paragraph paragraph;
+    private final String authorizationRevision;
+    private final String subject;
+
+    private ParagraphTargetLease(Note note,
+                                 Paragraph paragraph,
+                                 String authorizationRevision,
+                                 String subject) {
+      this.note = note;
+      this.paragraph = paragraph;
+      this.authorizationRevision = authorizationRevision;
+      this.subject = subject;
+    }
+
+    private boolean matches(Note candidateNote, Paragraph candidateParagraph) {
+      return note == candidateNote && paragraph == candidateParagraph;
     }
   }
 

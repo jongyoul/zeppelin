@@ -21,15 +21,20 @@ import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.launcher.InterpreterProcessLaunchIdentity;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.RETURNS_DEFAULTS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -69,6 +74,51 @@ class RemoteInterpreterProcessTest {
   }
 
   @Test
+  void pendingRetirementPreservesListenerForLaterTerminalProof() {
+    TestRemoteInterpreterProcess process = new TestRemoteInterpreterProcess();
+    AtomicInteger notifications = new AtomicInteger();
+    process.setCommandToken("credential");
+    process.setTerminationListener(notifications::incrementAndGet);
+
+    process.retirementPending();
+    assertEquals(1, notifications.get());
+    assertNull(process.getCommandToken());
+
+    process.terminate();
+    process.terminate();
+    assertEquals(2, notifications.get());
+  }
+
+  @Test
+  void windowsRetirementFailureStaysPendingAndCanPublishTerminalOnRetry()
+      throws Exception {
+    ExecRemoteInterpreterProcess process = new ExecRemoteInterpreterProcess(
+        1, "localhost", ":", "/tmp/interpreter", "/tmp/repo", new HashMap<>(),
+        1, 1, "setting", "group", false, "interpreter.cmd");
+    AtomicInteger notifications = new AtomicInteger();
+    process.setTerminationListener(notifications::incrementAndGet);
+    AtomicBoolean failFirstWait = new AtomicBoolean(true);
+
+    ExecRemoteInterpreterProcess.InterpreterProcessLauncher launcher = mock(
+        ExecRemoteInterpreterProcess.InterpreterProcessLauncher.class, invocation -> {
+      if ("waitForTerminationUntil".equals(invocation.getMethod().getName())
+          && failFirstWait.getAndSet(false)) {
+        throw new IOException("simulated Windows launcher still alive");
+      }
+      return RETURNS_DEFAULTS.answer(invocation);
+    });
+    process.setWindowsCompatibilityLauncherForTesting(launcher);
+
+    assertThrows(UncheckedIOException.class, process::stop);
+    assertTrue(process.isProviderRetirementPending());
+    assertEquals(1, notifications.get());
+
+    process.stop();
+    assertFalse(process.isProviderRetirementPending());
+    assertEquals(2, notifications.get());
+  }
+
+  @Test
   void previousCustomProcessApiRemainsSourceCompatibleButFailsClosedWithoutProviderProof() {
     TestRemoteInterpreterProcess process = new TestRemoteInterpreterProcess();
 
@@ -98,6 +148,35 @@ class RemoteInterpreterProcessTest {
   }
 
   @Test
+  void providerExitWhileRetirementPendingDoesNotConsumeTerminalNotification() {
+    TestManagedRemoteInterpreterProcess process = new TestManagedRemoteInterpreterProcess();
+    AtomicInteger notifications = new AtomicInteger();
+    process.setTerminationListener(notifications::incrementAndGet);
+    process.providerPending();
+
+    process.processStopped("root process exited");
+    assertEquals(1, notifications.get());
+    assertTrue(process.isProviderRetirementPending());
+
+    process.providerTerminal();
+    assertEquals(2, notifications.get());
+    assertFalse(process.isProviderRetirementPending());
+  }
+
+  @Test
+  void genericManagedStopCannotClaimTerminalForAnAdmittedProvider() {
+    TestManagedRemoteInterpreterProcess process = new TestManagedRemoteInterpreterProcess();
+    AtomicInteger notifications = new AtomicInteger();
+    process.setTerminationListener(notifications::incrementAndGet);
+    process.providerPending();
+
+    assertThrows(IllegalStateException.class, process::stop);
+
+    assertEquals(1, notifications.get());
+    assertTrue(process.isProviderRetirementPending());
+  }
+
+  @Test
   void existingProcessAttachmentNeverClaimsProviderTerminalProof() throws Exception {
     RemoteInterpreterRunningProcess process = new RemoteInterpreterRunningProcess(
         "setting", "group", 1, 1, "localhost", 1,
@@ -121,6 +200,10 @@ class RemoteInterpreterProcessTest {
 
     private void terminate() {
       notifyTermination();
+    }
+
+    private void retirementPending() {
+      notifyRetirementPending();
     }
 
     @Override
@@ -181,6 +264,15 @@ class RemoteInterpreterProcessTest {
 
     @Override
     public void start(String userName) {
+    }
+
+    private void providerPending() {
+      markProviderIdentityRetirementPending();
+    }
+
+    private void providerTerminal() {
+      markProviderIdentityTerminal();
+      notifyTermination();
     }
 
     @Override

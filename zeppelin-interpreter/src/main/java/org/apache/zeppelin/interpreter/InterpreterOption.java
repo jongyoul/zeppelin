@@ -90,6 +90,11 @@ public class InterpreterOption {
   }
 
   public InterpreterOption() {
+    // Untrusted notebook code can inspect every object in its interpreter JVM. A secure default
+    // therefore requires a distinct process per authenticated principal; note sharing within that
+    // principal remains compatible with the established notebook model.
+    this.perUser = ISOLATED;
+    this.perNote = SHARED;
   }
 
   public InterpreterOption(String perUser, String perNote) {

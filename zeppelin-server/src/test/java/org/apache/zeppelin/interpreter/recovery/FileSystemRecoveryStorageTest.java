@@ -76,7 +76,7 @@ class FileSystemRecoveryStorageTest extends AbstractInterpreterTest {
   @Test
   void testSingleInterpreterProcess() throws InterpreterException, IOException {
     InterpreterSetting interpreterSetting = interpreterSettingManager.getByName("test");
-    interpreterSetting.getOption().setPerUser(InterpreterOption.SHARED);
+    interpreterSetting.getOption().setPerUser(InterpreterOption.ISOLATED);
 
     Interpreter interpreter1 = interpreterSetting.getDefaultInterpreter("user1", note1Id);
     RemoteInterpreter remoteInterpreter1 = (RemoteInterpreter) interpreter1;

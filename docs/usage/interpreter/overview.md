@@ -211,6 +211,22 @@ keeps its recovery record after disconnect or shutdown instead of claiming that 
 supervisor reached terminal state; replacement remains blocked pending an approved supervisor
 contract.
 
+The authenticated IPC default uses `perUser=isolated` and `perNote=shared`. Notebook code is
+untrusted and can inspect private application objects in its interpreter JVM, so a shared or
+per-user scoped JVM cannot isolate callback credentials between principals. Those modes require a
+trusted out-of-process authority broker and fail secure launch preflight when no broker is present.
+
+Registration uses two credentials. The one-use bootstrap credential proves the exact provider
+incarnation and forward command endpoint, then rotates to a different pending runtime credential
+and closes the bootstrap transport. The interpreter must reconnect with the runtime credential and
+receive a synchronous registration acknowledgement before initialization or notebook execution is
+released. The server binds that credential to the exact managed group and process objects, not to a
+reusable group name, and refuses to issue an execution lease for a different principal. Paragraph
+callbacks use a separate short-lived execution lease containing the
+exact principal, session, note and paragraph incarnations, ACL revision, and allowed callback
+classes. Queued paragraph and server-local resource targets are rechecked as the same objects at
+final use; a remote resource remains bound to the exact owning process incarnation.
+
 On Windows, ordinary interpreters continue to use `bin/interpreter.cmd`. Bootstrap credentials are
 delivered through owner-only ACL-protected files and IPC remains authenticated and confidential.
 Explicit pre-release process reservation and durable restart retirement are unavailable until a

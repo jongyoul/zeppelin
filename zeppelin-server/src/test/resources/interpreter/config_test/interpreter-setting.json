@@ -15,7 +15,7 @@
       "remote": true,
       "port": -1,
       "perNote": "shared",
-      "perUser": "shared",
+      "perUser": "isolated",
       "isExistingProcess": false,
       "setPermission": false,
       "users": [],

@@ -31,6 +31,7 @@ import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -195,11 +196,18 @@ class ManagedInterpreterGroupTest {
     when(process.isProviderRetirementPending()).thenReturn(true);
     interpreterSetting.setInterpreterEventServer(eventServer);
     interpreterSetting.setRecoveryStorage(recoveryStorage);
+    ManagedInterpreterGroup group =
+        new ManagedInterpreterGroup("pending", interpreterSetting, zConf);
+    installProcess(group, process);
+    installGroup(interpreterSetting, "pending", group);
 
     interpreterSetting.onInterpreterProcessTermination("pending", process);
 
     verify(eventServer).revokeCallbackCredential("pending", process);
     verify(recoveryStorage, never()).onInterpreterClientStop(process);
+    assertThrows(IOException.class,
+        () -> group.getOrCreateInterpreterProcess("user", new Properties()));
+    verify(process).stop();
   }
 
   @Test
@@ -318,6 +326,7 @@ class ManagedInterpreterGroupTest {
         .when(failed).start("user");
     when(failed.isProviderRetirementPending()).thenReturn(true, false);
     ManagedInterpreterGroup group = new ManagedInterpreterGroup("retry", setting, zConf);
+    when(setting.getInterpreterGroup("retry")).thenReturn(group);
 
     assertThrows(IOException.class,
         () -> group.getOrCreateInterpreterProcess("user", properties));
@@ -329,11 +338,40 @@ class ManagedInterpreterGroupTest {
     verify(setting, times(2)).createInterpreterProcess("retry", "user", properties);
   }
 
+  @Test
+  void terminalListenerRemovalCannotLaunchThroughAStaleGroupObject() throws Exception {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    RecoveryStorage recoveryStorage = mock(RecoveryStorage.class);
+    RemoteInterpreterProcess retired = mock(RemoteInterpreterProcess.class);
+    when(setting.getRecoveryStorage()).thenReturn(recoveryStorage);
+    when(retired.isProviderRetirementPending()).thenReturn(true, false);
+    ManagedInterpreterGroup group = new ManagedInterpreterGroup("retired", setting, zConf);
+    installProcess(group, retired);
+    group.markRetirementPending(retired);
+
+    assertThrows(IOException.class,
+        () -> group.getOrCreateInterpreterProcess("user", new Properties()));
+
+    verify(retired).stop();
+    verify(recoveryStorage, never()).onInterpreterClientStop(retired);
+    verify(setting, never()).createInterpreterProcess(
+        "retired", "user", new Properties());
+  }
+
   private static void installProcess(ManagedInterpreterGroup group,
                                      RemoteInterpreterProcess process) throws Exception {
     Field field = ManagedInterpreterGroup.class.getDeclaredField("remoteInterpreterProcess");
     field.setAccessible(true);
     field.set(group, process);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void installGroup(InterpreterSetting setting,
+                                   String id,
+                                   ManagedInterpreterGroup group) throws Exception {
+    Field field = InterpreterSetting.class.getDeclaredField("interpreterGroups");
+    field.setAccessible(true);
+    ((Map<String, ManagedInterpreterGroup>) field.get(setting)).put(id, group);
   }
 
   /**

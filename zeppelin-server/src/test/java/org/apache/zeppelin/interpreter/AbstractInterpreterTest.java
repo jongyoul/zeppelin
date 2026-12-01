@@ -33,6 +33,7 @@ import org.apache.zeppelin.notebook.repo.InMemoryNotebookRepo;
 import org.apache.zeppelin.notebook.repo.NotebookRepo;
 import org.apache.zeppelin.plugin.PluginManager;
 import org.apache.zeppelin.storage.ConfigStorage;
+import org.apache.zeppelin.user.AuthenticationInfo;
 import org.apache.zeppelin.user.Credentials;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -66,6 +67,8 @@ public abstract class AbstractInterpreterTest {
   protected ConfigStorage storage;
   protected PluginManager pluginManager;
   protected ZeppelinEventBus eventBus;
+  private String dummyNoteId;
+  private String dummyParagraphId;
 
   @BeforeEach
   public void setUp() throws Exception {
@@ -143,10 +146,20 @@ public abstract class AbstractInterpreterTest {
             zConf, noteParser);
   }
 
-  protected InterpreterContext createDummyInterpreterContext() {
+  protected synchronized InterpreterContext createDummyInterpreterContext() {
+    if (dummyNoteId == null) {
+      try {
+        dummyNoteId = notebook.createNote("/dummy", AuthenticationInfo.ANONYMOUS);
+        dummyParagraphId = notebook.processNote(
+            dummyNoteId, note -> note.addNewParagraph(new AuthenticationInfo("user1")).getId());
+      } catch (Exception e) {
+        throw new IllegalStateException("Unable to create an authenticated test paragraph", e);
+      }
+    }
     return InterpreterContext.builder()
-        .setNoteId("noteId")
-        .setParagraphId("paragraphId")
+        .setNoteId(dummyNoteId)
+        .setParagraphId(dummyParagraphId)
+        .setAuthenticationInfo(new AuthenticationInfo("user1"))
         .build();
   }
 }

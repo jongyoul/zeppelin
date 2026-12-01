@@ -101,6 +101,7 @@ class RemoteInterpreterEventServerAuthenticationTest {
   private RemoteInterpreterEventServer eventServer;
   private RemoteInterpreterEventClient processClient;
   private RemoteInterpreterProcess process;
+  private ManagedInterpreterGroup group;
   private InterpreterSettingManager manager;
   private Notebook notebook;
   private AuthorizationService authorizationService;
@@ -164,7 +165,7 @@ class RemoteInterpreterEventServerAuthenticationTest {
     when(setting.getId()).thenReturn(SETTING_ID);
     when(setting.isUserAuthorized(anyList())).thenReturn(true);
 
-    ManagedInterpreterGroup group = mock(ManagedInterpreterGroup.class);
+    group = mock(ManagedInterpreterGroup.class);
     process = mock(RemoteInterpreterProcess.class);
     when(process.getInterpreterGroupId()).thenReturn(GROUP_ID);
     when(process.getIncarnationId()).thenAnswer(invocation -> processIncarnation.get());
@@ -180,7 +181,7 @@ class RemoteInterpreterEventServerAuthenticationTest {
 
     eventServer = new RemoteInterpreterEventServer(zConf, manager);
     String processToken = eventServer.issueCallbackToken(GROUP_ID);
-    eventServer.bindCallbackCredential(GROUP_ID, processToken, process);
+    eventServer.bindCallbackCredential(GROUP_ID, processToken, process, OWNER);
     eventServer.start();
 
     RegisterInfo registration = new RegisterInfo("127.0.0.1", 12345, GROUP_ID);
@@ -376,6 +377,20 @@ class RemoteInterpreterEventServerAuthenticationTest {
   }
 
   @Test
+  void processBindingRejectsAnotherPrincipalBeforeIssuingAnExecutionLease() {
+    AuthenticationInfo forgedSubject = new AuthenticationInfo(
+        "other-user", Collections.emptySet(), "ticket");
+    InterpreterContext forgedContext = InterpreterContext.builder()
+        .setNoteId(NOTE_ID)
+        .setParagraphId(PARAGRAPH_ID)
+        .setAuthenticationInfo(forgedSubject)
+        .build();
+
+    assertThrows(IOException.class,
+        () -> eventServer.beginExecution(process, SESSION_ID, forgedContext));
+  }
+
+  @Test
   void processAndExecutionCredentialsRejectIncarnationReplacement() throws Exception {
     RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
     try (RemoteInterpreterEventClient client = executionClient(execution)) {
@@ -410,7 +425,10 @@ class RemoteInterpreterEventServerAuthenticationTest {
     when(secondGroup.getInterpreterProcess()).thenReturn(secondProcess);
     when(secondGroup.getInterpreterSetting()).thenReturn(secondSetting);
     when(manager.getInterpreterGroupById(OTHER_GROUP_ID)).thenReturn(secondGroup);
-    eventServer.bindCallbackCredential(OTHER_GROUP_ID, secondBootstrap, secondProcess);
+    eventServer.bindCallbackCredential(
+        OTHER_GROUP_ID, secondBootstrap, secondProcess, OWNER);
+    assertThrows(IllegalStateException.class, () -> eventServer.bindCallbackCredential(
+        OTHER_GROUP_ID, secondBootstrap, secondProcess, "other-user"));
     RegisterInfo secondRegistration = new RegisterInfo("127.0.0.1", 23456, OTHER_GROUP_ID);
 
     try (RemoteInterpreterEventClient bootstrap = new RemoteInterpreterEventClient(
@@ -425,9 +443,24 @@ class RemoteInterpreterEventServerAuthenticationTest {
         secondBootstrap, secondRegistration);
     try (RemoteInterpreterEventClient committed = new RemoteInterpreterEventClient(
         eventServer.getHost(), eventServer.getPort(), 1, OTHER_GROUP_ID, runtime)) {
+      assertThrows(RuntimeException.class,
+          () -> committed.sendWebUrlInfo("https://example.invalid/before-ack"));
       committed.registerInterpreterProcess(secondRegistration);
       committed.sendWebUrlInfo("https://example.invalid/runtime");
     }
+  }
+
+  @Test
+  void delayedUnregisterCannotRetireSameIdReplacementGroup() {
+    ManagedInterpreterGroup replacementGroup = mock(ManagedInterpreterGroup.class);
+    RemoteInterpreterProcess replacementProcess = mock(RemoteInterpreterProcess.class);
+    when(replacementGroup.getInterpreterProcess()).thenReturn(replacementProcess);
+    when(manager.getInterpreterGroupById(GROUP_ID)).thenReturn(replacementGroup);
+
+    assertThrows(RuntimeException.class, processClient::unRegisterInterpreterProcess);
+
+    verify(group, never()).close();
+    verify(replacementGroup, never()).close();
   }
 
   @Test
@@ -535,6 +568,53 @@ class RemoteInterpreterEventServerAuthenticationTest {
       });
       paragraph.clearUserParagraphs();
       paragraph.getUserParagraph(OWNER);
+
+      manualExecutor.runNext();
+
+      assertTrue(note.runParagraphIds.isEmpty());
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void queuedRunRejectsRemovedAndRecreatedTargetParagraph() throws Exception {
+    Paragraph originalTarget = new Paragraph("target", note, null);
+    note.getParagraphs().add(originalTarget);
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, Collections.singletonList("target"), Collections.emptyList(), PARAGRAPH_ID));
+        return null;
+      });
+      note.getParagraphs().remove(originalTarget);
+      note.getParagraphs().add(new Paragraph("target", note, null));
+
+      manualExecutor.runNext();
+
+      assertTrue(note.runParagraphIds.isEmpty());
+    } finally {
+      eventServer.completeExecution(execution);
+    }
+  }
+
+  @Test
+  void personalizedQueuedRunRejectsRemovedAndRecreatedTargetClone() throws Exception {
+    note.setPersonalizedMode(true);
+    paragraph.getUserParagraph(OWNER);
+    Paragraph targetBase = new Paragraph("target", note, null);
+    note.getParagraphs().add(targetBase);
+    targetBase.getUserParagraph(OWNER);
+    RemoteInterpreterEventServer.ExecutionRegistration execution = beginExecution();
+    try (RemoteInterpreterEventClient client = executionClient(execution)) {
+      client.callRemoteFunction(remote -> {
+        remote.runParagraphs(new RunParagraphsEvent(
+            NOTE_ID, Collections.singletonList("target"), Collections.emptyList(), PARAGRAPH_ID));
+        return null;
+      });
+      targetBase.clearUserParagraphs();
+      targetBase.getUserParagraph(OWNER);
 
       manualExecutor.runNext();
 
@@ -668,6 +748,10 @@ class RemoteInterpreterEventServerAuthenticationTest {
           allowed.getResourceId(), "length", new Class<?>[0], new Object[0]));
       assertThrows(RuntimeException.class, () -> client.invokeMethod(
           allowed.getResourceId(), "getClass", new Class<?>[0], new Object[0]));
+
+      targetPool.put(NOTE_ID, PARAGRAPH_ID, "allowed", "replacement");
+      assertThrows(RuntimeException.class,
+          () -> client.readResource(allowed.getResourceId()));
 
       ResourceId forged = ResourceId.fromJson(
           "{\"resourcePoolId\":\"group-b\",\"name\":\"forged\","

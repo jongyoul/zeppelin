@@ -154,7 +154,7 @@ value**, so the model is ambiguous until the PMC rules on each (see §14 wave 1)
 | Shiro authentication (`conf/shiro.ini`) | **absent → anonymous** *(documented)* | No auth boundary at all; every §8 authn/authz property is void | **dev-convenience** *(maintainer — §14.1)*: anonymous is *not* the supported posture; reports against an exposed anonymous instance are `OUT-OF-MODEL: non-default-build` |
 | `zeppelin.notebook.public` / `ZEPPELIN_NOTEBOOK_PUBLIC` | **`true` → new notes public** *(documented)* | Empty-ACL note is readable/runnable by any authenticated (or anonymous) user | **by-design** *(maintainer — §14.2)*: public-by-default is intended; an empty-ACL note being readable/runnable is not a bug |
 | Interpreter user impersonation | **off → runs as server OS user** *(documented)* | Without it, every run-capable user's code shares the *server's* OS identity/privileges and filesystem | **by-design** *(maintainer — §14.3)*: running as the server OS user is the documented default; OS isolation requires enabling impersonation |
-| Interpreter binding mode (shared / scoped / isolated) | **shared** *(maintainer — §14.4)* | Process-level separation between users/notes; "isolated" is a *stability/resource* boundary, **not** a security sandbox | **maintainer — §14.4**: default is `shared`; no binding mode is a security sandbox |
+| Interpreter binding mode (shared / scoped / isolated) | **legacy product: shared** *(maintainer — §14.4)*; **authenticated IPC candidate: `perUser=isolated`, `perNote=shared`** | The process boundary keeps callback credentials out of another principal's JVM; it is still **not** a complete OS sandbox | The historical default remains documented in §14.4. This protocol needs per-principal process separation; shared/scoped needs a trusted authority broker and otherwise fails preflight. |
 | URL ACLs (`[urls]` in shiro.ini) gating `/interpreter`, `/credential`, `/configurations` | **not restricted unless operator adds them** *(documented)* | Sensitive admin endpoints open to any authenticated role absent explicit `[urls]` rules | **maintainer — §14.5**: no built-in admin gate; protection relies entirely on `shiro.ini [urls]` |
 | HTTPS / security headers (`http_security_headers`) | **off/plain unless configured** *(documented)* | Credentials + session over plaintext; missing CSP/XFO | operator responsibility (§10); no CSP and Origin-based CSRF only — `VALID-HARDENING` *(maintainer — §14.10)* |
 
@@ -168,6 +168,28 @@ first-class features as out of the threat model, and the candidate is not a rele
 replacement while these decisions remain open. A release must either ship each corresponding
 secure provider adapter or record a separately reviewed product decision that narrows release
 scope; operators must not mix server and interpreter versions to bypass it.
+
+Notebook code can inspect every application-class object in its interpreter JVM, including private
+fields, threads, callback clients, and process credentials. Java visibility and ThreadLocal state
+are therefore not security boundaries. The secure default is `perUser=isolated` and
+`perNote=shared`: every authenticated principal receives a distinct interpreter process, while that
+principal may share the process across their own notes. `perUser=shared` and `perUser=scoped` require
+a trusted out-of-process authority broker and fail launch preflight until such a broker is
+configured. They are not reclassified as one trust domain.
+
+Each admitted process credential is bound server-side to the exact managed-group object, remote
+process object, authenticated principal, provider-observed incarnation, and provider authority.
+Bootstrap registration
+rotates to a distinct pending runtime credential, closes every bootstrap transport, and requires a
+second authenticated registration plus the already-proved forward command endpoint before the
+runtime credential becomes active. A group ID or reachable endpoint is not identity, and a delayed
+unregister cannot act on a replacement object with the same ID. Each paragraph execution then has
+an immutable server-only lease for the exact session, subject, note object, personalized paragraph
+object, ACL revision, and permitted callback classes. Paragraph targets and server-local resources
+are captured as exact object leases; remote resources remain bound to the exact owning process.
+Each is revalidated at final use, so a note, paragraph, local resource, group, or process replacement
+cannot inherit queued authority. Older peers cannot complete this mandatory authenticated
+acknowledgement and fail before execution; rolling or mixed-version operation remains unsupported.
 
 Portable local descendant containment is a separate unresolved release boundary. PID birth time,
 process-group membership, and a descendant snapshot do not prove terminal state for a process that

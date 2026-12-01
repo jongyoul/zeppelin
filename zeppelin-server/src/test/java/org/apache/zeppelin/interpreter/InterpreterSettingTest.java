@@ -180,6 +180,7 @@ class InterpreterSettingTest extends AbstractInterpreterTest{
   @Test
   void testPerNoteScopedMode() {
     InterpreterOption interpreterOption = new InterpreterOption();
+    interpreterOption.setPerUser(InterpreterOption.SHARED);
     interpreterOption.setPerNote(InterpreterOption.SCOPED);
     InterpreterInfo interpreterInfo1 = new InterpreterInfo(EchoInterpreter.class.getName(),
         "echo", true, new HashMap<String, Object>(), new HashMap<String, Object>());
@@ -263,6 +264,7 @@ class InterpreterSettingTest extends AbstractInterpreterTest{
   @Test
   void testPerNoteIsolatedMode() {
     InterpreterOption interpreterOption = new InterpreterOption();
+    interpreterOption.setPerUser(InterpreterOption.SHARED);
     interpreterOption.setPerNote(InterpreterOption.ISOLATED);
     InterpreterInfo interpreterInfo1 = new InterpreterInfo(EchoInterpreter.class.getName(),
         "echo", true, new HashMap<String, Object>(), new HashMap<String, Object>());

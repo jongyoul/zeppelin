@@ -42,6 +42,7 @@ class RemoteInterpreterOutputTestStreamTest extends AbstractInterpreterTest {
 
   private InterpreterSetting interpreterSetting;
   private String noteId;
+  private String paragraphId;
 
   @Override
   @BeforeEach
@@ -50,6 +51,8 @@ class RemoteInterpreterOutputTestStreamTest extends AbstractInterpreterTest {
     interpreterSetting = interpreterSettingManager.get("test");
     noteId = notebook.createNote(File.separator + RandomStringUtils.randomAlphabetic(6),
         AuthenticationInfo.ANONYMOUS);
+    paragraphId = notebook.processNote(
+        noteId, note -> note.addNewParagraph(new AuthenticationInfo("user1")).getId());
   }
 
   @Override
@@ -62,8 +65,9 @@ class RemoteInterpreterOutputTestStreamTest extends AbstractInterpreterTest {
 
   private InterpreterContext createInterpreterContext() {
     return InterpreterContext.builder()
-        .setNoteId("noteId")
-        .setParagraphId("id")
+        .setNoteId(noteId)
+        .setParagraphId(paragraphId)
+        .setAuthenticationInfo(new AuthenticationInfo("user1"))
         .build();
   }
 

@@ -47,12 +47,15 @@ class RemoteAngularObjectTest extends AbstractInterpreterTest
   private AtomicInteger onRemove;
 
   private String note1Id;
+  private String paragraphId;
 
   @Override
   @BeforeEach
   public void setUp() throws Exception {
     super.setUp();
     note1Id = notebook.createNote("/note_1", AuthenticationInfo.ANONYMOUS);
+    paragraphId = notebook.processNote(
+        note1Id, note -> note.addNewParagraph(new AuthenticationInfo("user1")).getId());
 
     onAdd = new AtomicInteger(0);
     onUpdate = new AtomicInteger(0);
@@ -63,8 +66,9 @@ class RemoteAngularObjectTest extends AbstractInterpreterTest
     localRegistry = (RemoteAngularObjectRegistry) intp.getInterpreterGroup().getAngularObjectRegistry();
 
     context = InterpreterContext.builder()
-        .setNoteId("note")
-        .setParagraphId("id")
+        .setNoteId(note1Id)
+        .setParagraphId(paragraphId)
+        .setAuthenticationInfo(new AuthenticationInfo("user1"))
         .setAngularObjectRegistry(new AngularObjectRegistry(intp.getInterpreterGroup().getId(), null))
         .setResourcePool(new LocalResourcePool("pool1"))
         .build();
@@ -87,7 +91,7 @@ class RemoteAngularObjectTest extends AbstractInterpreterTest
     result = ret.message().get(0).getData().split(" ");
     assertEquals("1", result[0]); // size of registry
     assertEquals("0", result[1]); // num watcher called
-    assertEquals("v1", localRegistry.get("n1", "note", null).get());
+    assertEquals("v1", localRegistry.get("n1", note1Id, null).get());
 
     // update object
     ret = intp.interpret("update n1 v11", context);
@@ -95,7 +99,7 @@ class RemoteAngularObjectTest extends AbstractInterpreterTest
     Thread.sleep(500);
     assertEquals("1", result[0]); // size of registry
     assertEquals("1", result[1]); // num watcher called
-    assertEquals("v11", localRegistry.get("n1", "note", null).get());
+    assertEquals("v11", localRegistry.get("n1", note1Id, null).get());
 
     // remove object
     ret = intp.interpret("remove n1", context);
@@ -103,7 +107,7 @@ class RemoteAngularObjectTest extends AbstractInterpreterTest
     Thread.sleep(500);
     assertEquals("0", result[0]); // size of registry
     assertEquals("1", result[1]); // num watcher called
-    assertEquals(null, localRegistry.get("n1", "note", null));
+    assertEquals(null, localRegistry.get("n1", note1Id, null));
   }
 
   @Test
@@ -121,10 +125,10 @@ class RemoteAngularObjectTest extends AbstractInterpreterTest
     Thread.sleep(500);
     result = ret.message().get(0).getData().split(" ");
     assertEquals("1", result[0]); // size of registry
-    assertEquals("v1", localRegistry.get("n1", "note", null).get());
+    assertEquals("v1", localRegistry.get("n1", note1Id, null).get());
 
     // remove object in local registry.
-    localRegistry.removeAndNotifyRemoteProcess("n1", "note", null);
+    localRegistry.removeAndNotifyRemoteProcess("n1", note1Id, null);
     ret = intp.interpret("get", context);
     Thread.sleep(500); // waitFor eventpoller pool event
     result = ret.message().get(0).getData().split(" ");
@@ -142,7 +146,7 @@ class RemoteAngularObjectTest extends AbstractInterpreterTest
     assertEquals("0", result[0]); // size of registry
 
     // create object
-    localRegistry.addAndNotifyRemoteProcess("n1", "v1", "note", null);
+    localRegistry.addAndNotifyRemoteProcess("n1", "v1", note1Id, null);
 
     // get from remote registry
     ret = intp.interpret("get", context);

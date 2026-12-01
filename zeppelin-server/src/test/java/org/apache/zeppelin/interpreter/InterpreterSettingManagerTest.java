@@ -78,7 +78,7 @@ class InterpreterSettingManagerTest extends AbstractInterpreterTest {
     assertEquals("new_value_2", interpreterSetting.getJavaProperties().getProperty("property_2"));
     assertEquals("value_3", interpreterSetting.getJavaProperties().getProperty("property_3"));
     assertEquals("shared", interpreterSetting.getOption().perNote);
-    assertEquals("shared", interpreterSetting.getOption().perUser);
+    assertEquals("isolated", interpreterSetting.getOption().perUser);
     assertEquals(0, interpreterSetting.getDependencies().size());
     assertNotNull(interpreterSetting.getAngularObjectRegistryListener());
     assertNotNull(interpreterSetting.getRemoteInterpreterProcessListener());
@@ -105,7 +105,7 @@ class InterpreterSettingManagerTest extends AbstractInterpreterTest {
     assertEquals("new_value_2", interpreterSetting.getJavaProperties().getProperty("property_2"));
     assertEquals("value_3", interpreterSetting.getJavaProperties().getProperty("property_3"));
     assertEquals("shared", interpreterSetting.getOption().perNote);
-    assertEquals("shared", interpreterSetting.getOption().perUser);
+    assertEquals("isolated", interpreterSetting.getOption().perUser);
     assertEquals(0, interpreterSetting.getDependencies().size());
 
     repositories = interpreterSettingManager2.getRepositories();

@@ -70,10 +70,7 @@ class TimeoutLifecycleManagerTest extends AbstractInterpreterTest {
     // InterpreterGroup is not removed after 15 seconds, as TimeoutLifecycleManager only manage it after it is started
     assertEquals(1, interpreterSetting.getAllInterpreterGroups().size());
 
-    InterpreterContext context = InterpreterContext.builder()
-        .setNoteId("noteId")
-        .setParagraphId("paragraphId")
-        .build();
+    InterpreterContext context = createDummyInterpreterContext();
     remoteInterpreter.interpret("hello world", context);
     assertTrue(remoteInterpreter.isOpened());
 
@@ -106,11 +103,7 @@ class TimeoutLifecycleManagerTest extends AbstractInterpreterTest {
 
       @Override
       protected Object jobRun() throws Throwable {
-        InterpreterContext context = InterpreterContext.builder()
-            .setNoteId("noteId")
-            .setParagraphId("paragraphId")
-            .build();
-        return remoteInterpreter.interpret("100000", context);
+        return remoteInterpreter.interpret("100000", createDummyInterpreterContext());
       }
 
       @Override

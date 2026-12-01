@@ -44,6 +44,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.remote.InterpreterRpcSasl;
@@ -146,6 +147,8 @@ class K8sRemoteInterpreterProcessTest {
         "zeppelin.server.service", 12320, false, "spark-container:1.0",
         10000, 10, false, true);
     intp.setProviderIdentityAdmission(admitted -> { });
+    AtomicInteger notifications = new AtomicInteger();
+    intp.setTerminationListener(notifications::incrementAndGet);
     ExecutorService simulator = Executors.newSingleThreadExecutor();
     simulator.submit(new PodStatusSimulator(
         client, intp.getInterpreterNamespace(), intp.getPodName(), intp));
@@ -161,12 +164,14 @@ class K8sRemoteInterpreterProcessTest {
       assertEquals(1, client.secrets().inNamespace("default").list().getItems().size());
       assertEquals(exactIdentity, intp.getProviderIdentity());
       assertTrue(intp.isProviderRetirementPending());
+      assertEquals(1, notifications.get());
     }
 
     intp.stop();
     assertNull(client.pods().inNamespace("default").withName(intp.getPodName()).get());
     assertTrue(client.secrets().inNamespace("default").list().getItems().isEmpty());
     assertFalse(intp.isProviderRetirementPending());
+    assertEquals(2, notifications.get());
   }
 
   @Test

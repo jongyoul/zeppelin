@@ -551,8 +551,14 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       commandToken = null;
       if (terminal) {
         markProviderIdentityTerminal();
+        notifyTermination();
+      } else {
+        notifyRetirementPending();
       }
-      notifyTermination();
+    }
+    if (!terminal) {
+      throw new IllegalStateException(
+          "Docker interpreter remains pending durable retirement");
     }
   }
 

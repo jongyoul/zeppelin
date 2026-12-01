@@ -88,7 +88,15 @@ public abstract class RemoteInterpreterManagedProcess extends RemoteInterpreterP
     } catch (Exception e) {
       LOGGER.warn("ignore the exception when shutting down", e);
     } finally {
-      notifyTermination();
+      if (isProviderRetirementPending()) {
+        notifyRetirementPending();
+      } else {
+        notifyTermination();
+      }
+    }
+    if (isProviderRetirementPending()) {
+      throw new IllegalStateException(
+          "Interpreter provider requires an exact retirement adapter");
     }
   }
 
@@ -102,7 +110,11 @@ public abstract class RemoteInterpreterManagedProcess extends RemoteInterpreterP
   // after detecting yarn app is killed/failed.
   public void processStopped(String errorMessage) {
     this.errorMessage = errorMessage;
-    notifyTermination();
+    if (isProviderRetirementPending()) {
+      notifyRetirementPending();
+    } else {
+      notifyTermination();
+    }
   }
 
   public Map<String, String> getEnv() {

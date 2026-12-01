@@ -355,6 +355,26 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
     }
   }
 
+  /**
+   * Revokes live transports while preserving the terminal listener for a later authoritative
+   * retirement retry. Pending is not terminal and may be reported more than once.
+   */
+  protected void notifyRetirementPending() {
+    Runnable listener;
+    synchronized (this) {
+      if (terminated) {
+        return;
+      }
+      commandToken = null;
+      close();
+      listener = terminationListener;
+    }
+    // The listener may take the managed-group lifecycle locks. Do not invoke it while holding the
+    // process monitor because a concurrent group close can be waiting to publish the same pending
+    // state after acquiring those locks.
+    listener.run();
+  }
+
   @Override
   public void close() {
     if (remoteClient != null) {

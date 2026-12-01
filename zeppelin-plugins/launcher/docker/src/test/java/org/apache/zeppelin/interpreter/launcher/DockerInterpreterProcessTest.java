@@ -140,7 +140,7 @@ class DockerInterpreterProcessTest {
     doThrow(new DockerException("retryable")).when(mockDocker).killContainer(CONTAINER_ID);
     doThrow(new DockerException("retryable")).when(mockDocker).removeContainer(CONTAINER_ID);
 
-    intp.stop();
+    assertThrows(IllegalStateException.class, intp::stop);
 
     verify(mockDocker, never()).close();
     assertEquals(1, terminations.get());
@@ -167,17 +167,20 @@ class DockerInterpreterProcessTest {
   void saturatedCleanupPoolPreservesExactContainerForRetry() throws Exception {
     DockerInterpreterProcess intp = newProcess();
     DockerClient mockDocker = mock(DockerClient.class);
+    AtomicInteger notifications = new AtomicInteger();
+    intp.setTerminationListener(notifications::incrementAndGet);
     intp.docker = mockDocker;
     stubContainerState(intp, mockDocker);
 
     try (SaturatedCleanupPool ignored = new SaturatedCleanupPool()) {
-      intp.stop();
+      assertThrows(IllegalStateException.class, intp::stop);
 
       verify(mockDocker, never()).killContainer(anyString());
       verify(mockDocker, never()).removeContainer(anyString());
       verify(mockDocker, never()).close();
       assertEquals("docker:" + CONTAINER_ID, intp.getProviderIdentity());
       assertTrue(intp.isProviderRetirementPending());
+      assertEquals(1, notifications.get());
     }
 
     intp.stop();
@@ -185,6 +188,7 @@ class DockerInterpreterProcessTest {
     verify(mockDocker).removeContainer(CONTAINER_ID);
     verify(mockDocker).close();
     assertFalse(intp.isProviderRetirementPending());
+    assertEquals(2, notifications.get());
   }
 
   @Test

@@ -91,6 +91,14 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
           if (remoteInterpreterProcess.isProviderRetirementPending()) {
             throw new IOException("Previous interpreter launch retirement remains pending");
           }
+          if (interpreterSetting.getInterpreterGroup(id) != this) {
+            // The authoritative terminal listener already persisted the tombstone and removed
+            // this exact group. Do not launch a replacement through a stale group object retained
+            // by the caller; a fresh attempt must resolve the current registry entry.
+            remoteInterpreterProcess = null;
+            processState = ProcessState.EMPTY;
+            throw new IOException("Retired interpreter group must be resolved again");
+          }
           // A later authoritative provider notification may complete retirement. Persist that
           // terminal snapshot before allowing the next launch attempt; never return the dead
           // failed candidate from the process cache.
@@ -188,6 +196,16 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
     return remoteInterpreterProcess;
   }
 
+  void markRetirementPending(RemoteInterpreterProcess process) {
+    synchronized (interpreterProcessCreationLock) {
+      synchronized (this) {
+        if (remoteInterpreterProcess == process) {
+          processState = ProcessState.RETIREMENT_PENDING;
+        }
+      }
+    }
+  }
+
 
   /**
    * Close all interpreter instances in this group
@@ -247,6 +265,7 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
         }
         if (process.isProviderRetirementPending()) {
           LOGGER.warn("Preserve interpreter group {} until exact provider terminal proof", id);
+          processState = ProcessState.RETIREMENT_PENDING;
           return;
         }
         try {

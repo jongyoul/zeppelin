@@ -816,6 +816,11 @@ public class InterpreterSetting {
    * launcher plugin, inspect the filesystem, contact a provider, or construct a process object.
    */
   public InterpreterLaunchCapability getReservedLaunchCapability(Properties properties) {
+    if (!option.perUserIsolated()) {
+      return InterpreterLaunchCapability.releaseBlockingDecision(
+          "shared-interpreter-principal-isolation",
+          "Shared and per-user scoped interpreter JVMs require a trusted authority broker");
+    }
     if (option.isExistingProcess()) {
       return InterpreterLaunchCapability.unsupported(
           "Existing interpreter processes do not support reserved secure launch");
@@ -881,6 +886,11 @@ public class InterpreterSetting {
    * construction, credential issuance, filesystem writes, or provider submission.
    */
   public InterpreterLaunchCapability getSecureLaunchCapability(Properties properties) {
+    if (!option.perUserIsolated()) {
+      return InterpreterLaunchCapability.releaseBlockingDecision(
+          "shared-interpreter-principal-isolation",
+          "Shared and per-user scoped interpreter JVMs require a trusted authority broker");
+    }
     if (option.isExistingProcess()) {
       // The group-specific value is validated in createInterpreterProcess; this branch only
       // records that existing processes require an explicit attested locator contract.
@@ -1014,7 +1024,8 @@ public class InterpreterSetting {
           || !providerReservation.isIdentityCurrent()) {
         throw new IOException("Reserved interpreter provider identity is inconsistent");
       }
-      interpreterEventServer.bindCallbackCredential(interpreterGroupId, callbackToken, process);
+      interpreterEventServer.bindCallbackCredential(
+          interpreterGroupId, callbackToken, process, userName);
       process.setTerminationListener(
           () -> onInterpreterProcessTermination(interpreterGroupId, process));
       InterpreterProcessLaunchReservation reservation = providerReservation;
@@ -1226,7 +1237,8 @@ public class InterpreterSetting {
         process.setProviderAuthority(
             InterpreterProcessLaunchIdentity.localProviderAuthority());
       }
-      interpreterEventServer.bindCallbackCredential(interpreterGroupId, callbackToken, process);
+      interpreterEventServer.bindCallbackCredential(
+          interpreterGroupId, callbackToken, process, userName);
       process.setTerminationListener(
           () -> onInterpreterProcessTermination(interpreterGroupId, process));
       return process;
@@ -1245,7 +1257,11 @@ public class InterpreterSetting {
   void onInterpreterProcessTermination(String interpreterGroupId,
                                        RemoteInterpreterProcess process) {
     interpreterEventServer.revokeCallbackCredential(interpreterGroupId, process);
+    ManagedInterpreterGroup group = interpreterGroups.get(interpreterGroupId);
     if (process.isProviderRetirementPending()) {
+      if (group != null) {
+        group.markRetirementPending(process);
+      }
       LOGGER.warn("Preserve recovery record for interpreter {} without terminal proof",
           interpreterGroupId);
       return;
@@ -1256,7 +1272,6 @@ public class InterpreterSetting {
       LOGGER.warn("Fail to persist terminal interpreter recovery tombstone", e);
       return;
     }
-    ManagedInterpreterGroup group = interpreterGroups.get(interpreterGroupId);
     if (group != null && group.getInterpreterProcess() == process) {
       removeInterpreterGroup(interpreterGroupId, group);
     }

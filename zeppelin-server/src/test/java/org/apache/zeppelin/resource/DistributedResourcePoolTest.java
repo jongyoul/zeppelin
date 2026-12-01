@@ -52,7 +52,8 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
 
   private RemoteInterpreter intp1;
   private RemoteInterpreter intp2;
-  private InterpreterContext context;
+  private InterpreterContext context1;
+  private InterpreterContext context2;
 
   private String note1Id;
   private String note2Id;
@@ -64,15 +65,23 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
     super.setUp();
     note1Id = notebook.createNote("/note_1", AuthenticationInfo.ANONYMOUS);
     note2Id = notebook.createNote("/note_2", AuthenticationInfo.ANONYMOUS);
+    String paragraphId = notebook.processNote(
+        note1Id, note -> note.addNewParagraph(AuthenticationInfo.ANONYMOUS).getId());
 
     InterpreterSetting interpreterSetting = interpreterSettingManager.getByName("mock_resource_pool");
     interpreterSetting.getOption().setPerNote(ISOLATED);
     intp1 = (RemoteInterpreter) interpreterSetting.getInterpreter("user1", note1Id, "mock_resource_pool");
-    intp2 = (RemoteInterpreter) interpreterSetting.getInterpreter("user2", note2Id, "mock_resource_pool");
+    intp2 = (RemoteInterpreter) interpreterSetting.getInterpreter("user2", note1Id, "mock_resource_pool");
 
-    context = InterpreterContext.builder()
-        .setNoteId("note")
-        .setParagraphId("id")
+    context1 = InterpreterContext.builder()
+        .setNoteId(note1Id)
+        .setParagraphId(paragraphId)
+        .setAuthenticationInfo(new AuthenticationInfo("user1"))
+        .build();
+    context2 = InterpreterContext.builder()
+        .setNoteId(note1Id)
+        .setParagraphId(paragraphId)
+        .setAuthenticationInfo(new AuthenticationInfo("user2"))
         .build();
 
     intp1.open();
@@ -89,19 +98,19 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
   void testDataOnlyGetAcrossSeparateInterpreterProcesses() throws InterpreterException {
     Gson gson = new Gson();
     InterpreterResult ret;
-    intp1.interpret("put key1 value1", context);
-    intp2.interpret("put key2 value2", context);
+    intp1.interpret("put key1 value1", context1);
+    intp2.interpret("put key2 value2", context2);
 
-    ret = intp1.interpret("getAll", context);
+    ret = intp1.interpret("getAll", context1);
     assertEquals(2, ResourceSet.fromJson(ret.message().get(0).getData()).size());
 
-    ret = intp2.interpret("getAll", context);
+    ret = intp2.interpret("getAll", context2);
     assertEquals(2, ResourceSet.fromJson(ret.message().get(0).getData()).size());
 
-    ret = intp1.interpret("get key1", context);
+    ret = intp1.interpret("get key1", context1);
     assertEquals("value1", gson.fromJson(ret.message().get(0).getData(), String.class));
 
-    ret = intp1.interpret("get key2", context);
+    ret = intp1.interpret("get key2", context1);
     assertEquals("value2", gson.fromJson(ret.message().get(0).getData(), String.class));
   }
 
@@ -111,31 +120,31 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
     // zeppelin-interpreter-shaded after changing zeppelin-interpreter before running it.
     Gson gson = new Gson();
 
-    intp1.interpret("putArrayList forbiddenList", context);
-    InterpreterResult listResult = intp2.interpret("get forbiddenList", context);
+    intp1.interpret("putArrayList forbiddenList", context1);
+    InterpreterResult listResult = intp2.interpret("get forbiddenList", context2);
     assertEquals(InterpreterResult.Code.ERROR, listResult.code());
 
-    intp1.interpret("putOversizedBytes oversizedBytes", context);
-    InterpreterResult oversizedResult = intp2.interpret("get oversizedBytes", context);
+    intp1.interpret("putOversizedBytes oversizedBytes", context1);
+    InterpreterResult oversizedResult = intp2.interpret("get oversizedBytes", context2);
     assertEquals(InterpreterResult.Code.ERROR, oversizedResult.code());
 
     Path markerDirectory = Files.createTempDirectory("resource-response-callback");
     Path serializedMarker = markerDirectory.resolve("serialized");
     Path deserializedMarker = markerDirectory.resolve("deserialized");
-    intp1.interpret("putCallback forbiddenCallback " + markerDirectory, context);
-    InterpreterResult callbackResult = intp2.interpret("get forbiddenCallback", context);
+    intp1.interpret("putCallback forbiddenCallback " + markerDirectory, context1);
+    InterpreterResult callbackResult = intp2.interpret("get forbiddenCallback", context2);
     assertEquals(InterpreterResult.Code.ERROR, callbackResult.code());
     assertTrue(Files.exists(serializedMarker));
     assertFalse(Files.exists(deserializedMarker));
 
     Path directInvokeMarkerDirectory =
         Files.createTempDirectory("resource-response-direct-invoke");
-    intp1.interpret("putMethodTarget directInvokeTarget " + directInvokeMarkerDirectory, context);
+    intp1.interpret("putMethodTarget directInvokeTarget " + directInvokeMarkerDirectory, context1);
     InterpreterResult invokedListResult =
-        intp2.interpret("invoke directInvokeTarget forbiddenList", context);
+        intp2.interpret("invoke directInvokeTarget forbiddenList", context2);
     assertEquals(InterpreterResult.Code.ERROR, invokedListResult.code());
     InterpreterResult invokedCallbackResult =
-        intp2.interpret("invoke directInvokeTarget forbiddenCallback", context);
+        intp2.interpret("invoke directInvokeTarget forbiddenCallback", context2);
     assertEquals(InterpreterResult.Code.ERROR, invokedCallbackResult.code());
     assertTrue(Files.exists(directInvokeMarkerDirectory.resolve("serialized")));
     assertFalse(Files.exists(directInvokeMarkerDirectory.resolve("deserialized")));
@@ -143,27 +152,27 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
     Path resourceInvokeMarkerDirectory =
         Files.createTempDirectory("resource-response-resource-invoke");
     intp1.interpret("putMethodTarget resourceInvokeTarget " + resourceInvokeMarkerDirectory,
-        context);
+        context1);
     InterpreterResult invokedResourceResult = intp2.interpret(
-        "invoke resourceInvokeTarget forbiddenCallback forbiddenReturn", context);
+        "invoke resourceInvokeTarget forbiddenCallback forbiddenReturn", context2);
     assertEquals(InterpreterResult.Code.ERROR, invokedResourceResult.code());
     assertTrue(Files.exists(resourceInvokeMarkerDirectory.resolve("serialized")));
     assertFalse(Files.exists(resourceInvokeMarkerDirectory.resolve("deserialized")));
 
-    intp1.interpret("putColumns allowedColumns", context);
-    InterpreterResult columnsResult = intp2.interpret("get allowedColumns", context);
+    intp1.interpret("putColumns allowedColumns", context1);
+    InterpreterResult columnsResult = intp2.interpret("get allowedColumns", context2);
     ColumnDef[] columns = gson.fromJson(
         columnsResult.message().get(0).getData(), ColumnDef[].class);
     assertEquals("name", columns[0].name());
     assertEquals(ColumnDef.TYPE.INT, columns[1].type());
 
-    intp1.interpret("putRow allowedRow", context);
-    InterpreterResult rowResult = intp2.interpret("get allowedRow", context);
+    intp1.interpret("putRow allowedRow", context1);
+    InterpreterResult rowResult = intp2.interpret("get allowedRow", context2);
     Row row = gson.fromJson(rowResult.message().get(0).getData(), Row.class);
     assertArrayEquals(new Object[] {"example", 7.0D}, row.get());
 
-    intp1.interpret("put documentedString shared", context);
-    InterpreterResult stringResult = intp2.interpret("get documentedString", context);
+    intp1.interpret("put documentedString shared", context1);
+    InterpreterResult stringResult = intp2.interpret("get documentedString", context2);
     assertEquals(InterpreterResult.Code.SUCCESS, stringResult.code());
     assertEquals("shared", gson.fromJson(stringResult.message().get(0).getData(), String.class));
 
@@ -176,8 +185,8 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
     pooledClientLogger.setAdditivity(false);
     pooledClientLogger.addAppender(appender);
     try {
-      intp1.interpret("putTable documentedTable", context);
-      InterpreterResult tableResult = intp2.interpret("readTable documentedTable", context);
+      intp1.interpret("putTable documentedTable", context1);
+      InterpreterResult tableResult = intp2.interpret("readTable documentedTable", context2);
       assertEquals(InterpreterResult.Code.SUCCESS, tableResult.code());
       assertEquals("name:STRING:64:row0:0:false",
           gson.fromJson(tableResult.message().get(0).getData(), String.class));
@@ -281,10 +290,10 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
     Gson gson = new Gson();
 
     // when create some resources
-    intp1.interpret("put " + note1Id + ":paragraph1:key1 value1", context);
-    intp1.interpret("put " + note1Id + ":paragraph2:key1 value2", context);
-    intp2.interpret("put " + note2Id + ":paragraph1:key1 value1", context);
-    intp2.interpret("put " + note2Id + ":paragraph2:key2 value2", context);
+    intp1.interpret("put " + note1Id + ":paragraph1:key1 value1", context1);
+    intp1.interpret("put " + note1Id + ":paragraph2:key1 value2", context1);
+    intp2.interpret("put " + note2Id + ":paragraph1:key1 value1", context2);
+    intp2.interpret("put " + note2Id + ":paragraph2:key2 value2", context2);
 
 
     // then get all resources.
@@ -296,10 +305,10 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
     // then resources should be removed.
     assertEquals(2, interpreterSettingManager.getAllResources().size());
     assertEquals("", gson.fromJson(
-        intp1.interpret("get note1:paragraph1:key1", context).message().get(0).getData(),
+        intp1.interpret("get note1:paragraph1:key1", context1).message().get(0).getData(),
         String.class));
     assertEquals("", gson.fromJson(
-        intp1.interpret("get note1:paragraph2:key1", context).message().get(0).getData(),
+        intp1.interpret("get note1:paragraph2:key1", context1).message().get(0).getData(),
         String.class));
 
 
@@ -307,10 +316,12 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
     interpreterSettingManager.removeResourcesBelongsToParagraph(note2Id, "paragraph1");
 
     // then 1
-    assertEquals(1, interpreterSettingManager.getAllResources().size());
-    assertEquals("value2", gson.fromJson(
-        intp1.interpret("get " + note2Id + ":paragraph2:key2", context).message().get(0).getData(),
-        String.class));
+    ResourceSet remaining = interpreterSettingManager.getAllResources();
+    assertEquals(1, remaining.size());
+    ResourceId remainingId = remaining.get(0).getResourceId();
+    assertEquals(note2Id, remainingId.getNoteId());
+    assertEquals("paragraph2", remainingId.getParagraphId());
+    assertEquals("key2", remainingId.getName());
 
   }
 
@@ -318,39 +329,39 @@ class DistributedResourcePoolTest extends AbstractInterpreterTest {
   void testDataOnlyInvokeAcrossSeparateInterpreterProcesses() throws InterpreterException {
     Gson gson = new Gson();
     InterpreterResult ret;
-    intp1.interpret("put key1 hey", context);
-    intp2.interpret("put key2 world", context);
+    intp1.interpret("put key1 hey", context1);
+    intp2.interpret("put key2 world", context2);
 
     // invoke method in local resource pool
-    ret = intp1.interpret("invoke key1 length", context);
+    ret = intp1.interpret("invoke key1 length", context1);
     assertEquals("3", ret.message().get(0).getData());
 
     // invoke method in remote resource pool
-    ret = intp1.interpret("invoke key2 length", context);
+    ret = intp1.interpret("invoke key2 length", context1);
     assertEquals("5", ret.message().get(0).getData());
 
     // make sure no resources are automatically created
-    ret = intp1.interpret("getAll", context);
+    ret = intp1.interpret("getAll", context1);
     assertEquals(2, ResourceSet.fromJson(ret.message().get(0).getData()).size());
 
     // invoke method in local resource pool and save result
-    ret = intp1.interpret("invoke key1 length ret1", context);
+    ret = intp1.interpret("invoke key1 length ret1", context1);
     assertEquals("3", ret.message().get(0).getData());
 
-    ret = intp1.interpret("getAll", context);
+    ret = intp1.interpret("getAll", context1);
     assertEquals(3, ResourceSet.fromJson(ret.message().get(0).getData()).size());
 
-    ret = intp1.interpret("get ret1", context);
+    ret = intp1.interpret("get ret1", context1);
     assertEquals("3", gson.fromJson(ret.message().get(0).getData(), String.class));
 
     // invoke method in remote resource pool and save result
-    ret = intp1.interpret("invoke key2 length ret2", context);
+    ret = intp1.interpret("invoke key2 length ret2", context1);
     assertEquals("5", ret.message().get(0).getData());
 
-    ret = intp1.interpret("getAll", context);
+    ret = intp1.interpret("getAll", context1);
     assertEquals(4, ResourceSet.fromJson(ret.message().get(0).getData()).size());
 
-    ret = intp1.interpret("get ret2", context);
+    ret = intp1.interpret("get ret2", context1);
     assertEquals("5", gson.fromJson(ret.message().get(0).getData(), String.class));
   }
 }
