@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -58,7 +59,7 @@ public class K8sUtils {
   }
 
   private static long convertToBytes(String memory) {
-    String lower = memory.toLowerCase().trim();
+    String lower = memory.toLowerCase(Locale.ROOT).trim();
     Matcher m = Pattern.compile("([0-9]+)([a-z]+)?").matcher(lower);
     long value;
     String suffix;
@@ -143,6 +144,10 @@ public class K8sUtils {
   }
 
   private static final String ZEPPELIN = "zeppelin";
+  private static final int MAX_LABEL_VALUE_LENGTH = 63;
+  private static final Pattern KUBERNETES_DNS_LABEL =
+      Pattern.compile("[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?");
+
   /**
    * Generates a name for a Kubernetes object
    *
@@ -156,7 +161,7 @@ public class K8sUtils {
     String result = ZEPPELIN;
     if (StringUtils.isNotBlank(baseName)) {
       // all to lowerCase
-      result = baseName.toLowerCase();
+      result = baseName.toLowerCase(Locale.ROOT);
       // Remove all disallowed values
       result = result.replaceAll("[^a-z0-9\\.-]", "");
       // Remove all multiple dots
@@ -178,10 +183,13 @@ public class K8sUtils {
         result = ZEPPELIN;
       }
     }
-    return randomSuffix ? result + "-" + RandomStringUtils.randomAlphabetic(6).toLowerCase() : result;
+    String name = randomSuffix ? result + "-"
+        + RandomStringUtils.randomAlphabetic(6).toLowerCase(Locale.ROOT) : result;
+    if (!KUBERNETES_DNS_LABEL.matcher(name).matches()) {
+      throw new IllegalStateException("Generated Kubernetes name is invalid");
+    }
+    return name;
   }
-
-  private static final int MAX_LABEL_VALUE_LENGTH = 63;
 
   /**
    * Generates a value for a Kubernetes label from an arbitrary string such as a principal name.
@@ -198,7 +206,7 @@ public class K8sUtils {
     if (StringUtils.isBlank(value)) {
       return "";
     }
-    String result = value.toLowerCase().replaceAll("[^a-z0-9.-]", "");
+    String result = value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9.-]", "");
     if (result.length() > MAX_LABEL_VALUE_LENGTH) {
       result = result.substring(0, MAX_LABEL_VALUE_LENGTH);
     }

@@ -27,6 +27,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -1083,7 +1084,8 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     k8sProperties.put("zeppelin.k8s.interpreter.pod.label",
         K8sUtils.generateK8sLabelValue(getPodName()));
     k8sProperties.put("zeppelin.k8s.interpreter.serviceAccount", getServiceAccount());
-    k8sProperties.put("zeppelin.k8s.interpreter.container.name", interpreterGroupName.toLowerCase());
+    k8sProperties.put("zeppelin.k8s.interpreter.container.name",
+        interpreterGroupName.toLowerCase(Locale.ROOT));
     k8sProperties.put("zeppelin.k8s.interpreter.container.image", containerImage);
     k8sProperties.put("zeppelin.k8s.interpreter.group.id", getInterpreterGroupId());
     k8sProperties.put("zeppelin.k8s.interpreter.group.label", getInterpreterGroupLabel());

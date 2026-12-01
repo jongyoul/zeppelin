@@ -21,6 +21,9 @@ package org.apache.zeppelin.interpreter.launcher;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.Locale;
 
 import org.apache.commons.lang3.RandomStringUtils;
 import org.junit.jupiter.api.Test;
@@ -71,6 +74,21 @@ class K8sUtilsTest {
         K8sUtils.generateK8sName(RandomStringUtils.randomAlphabetic(260), true).length());
     assertEquals(63,
         K8sUtils.generateK8sName(RandomStringUtils.randomAlphabetic(260), false).length());
+  }
+
+  @Test
+  void testGenerateK8sNameUsesRootLocaleAndValidatesFinalName() {
+    Locale original = Locale.getDefault();
+    try {
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+
+      assertEquals("interpreter", K8sUtils.generateK8sName("INTERPRETER", false));
+      String suffixed = K8sUtils.generateK8sName("INTERPRETER", true);
+      assertTrue(suffixed.matches("[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?"));
+      assertTrue(suffixed.length() <= 63);
+    } finally {
+      Locale.setDefault(original);
+    }
   }
 
   @Test
