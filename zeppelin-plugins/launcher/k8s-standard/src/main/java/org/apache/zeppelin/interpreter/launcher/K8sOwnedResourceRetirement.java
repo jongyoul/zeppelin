@@ -44,6 +44,8 @@ import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 /** Retires only Kubernetes objects whose provider-returned UIDs were durably admitted. */
 final class K8sOwnedResourceRetirement {
   private static final String LOCATOR_PREFIX = "k8s:";
+  private static final int MAXIMUM_ENCODED_RECEIPT_LENGTH = 2800;
+  private static final int MAXIMUM_LOCATOR_LENGTH = 4070;
   private static final String RESOURCE_VERSION_COMMITMENT_PREFIX = "sha256:";
   // Kubernetes API servers assign UUID-sized object UIDs. Accepting up to 64 characters leaves
   // room for provider representation changes while keeping a defensible durable receipt bound.
@@ -83,7 +85,7 @@ final class K8sOwnedResourceRetirement {
     String locator = LOCATOR_PREFIX + namespace + ":" + podName + ":" + podUid + ":"
         + serviceAccount + ":" + encoded;
     // Leave room for the longer resource/Secret-pending prefixes used during creation.
-    if (locator.length() > 2020) {
+    if (locator.length() > MAXIMUM_LOCATOR_LENGTH) {
       throw new IOException("Kubernetes exact resource identity bundle is too large");
     }
     return locator;
@@ -106,7 +108,7 @@ final class K8sOwnedResourceRetirement {
     }
     String locator = "k8s-partial:" + namespace + ":" + serviceAccount + ":"
         + encode(identities);
-    if (locator.length() > 2020) {
+    if (locator.length() > MAXIMUM_LOCATOR_LENGTH) {
       throw new IOException("Kubernetes partial resource identity bundle is too large");
     }
     return locator;
@@ -179,7 +181,7 @@ final class K8sOwnedResourceRetirement {
     String encoded = encode(maximumReceipts);
     String maximumLocator = LOCATOR_PREFIX + namespace + ":" + podName + ":"
         + MAXIMUM_PROVIDER_UID + ":" + serviceAccount + ":" + encoded;
-    if (maximumLocator.length() > 2020) {
+    if (maximumLocator.length() > MAXIMUM_LOCATOR_LENGTH) {
       throw new IOException("Kubernetes exact resource identity bundle is too large");
     }
   }
@@ -200,7 +202,7 @@ final class K8sOwnedResourceRetirement {
     }
     String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(
         plain.toString().getBytes(StandardCharsets.UTF_8));
-    if (encoded.length() > 1600) {
+    if (encoded.length() > MAXIMUM_ENCODED_RECEIPT_LENGTH) {
       throw new IOException("Kubernetes exact resource identity bundle is too large");
     }
     return encoded;
@@ -406,11 +408,11 @@ final class K8sOwnedResourceRetirement {
         && fields[2].matches("[a-z0-9.-]{1,253}")
         && fields[3].matches("[A-Za-z0-9_.-]{1,256}")
         && fields[4].matches("[a-z0-9.-]{1,253}")
-        && fields[5].matches("[A-Za-z0-9_-]{1,1600}");
+        && fields[5].matches("[A-Za-z0-9_-]{1,2800}");
     boolean partial = fields.length == 4 && "k8s-partial".equals(fields[0])
         && fields[1].matches("[a-z0-9.-]{1,253}")
         && fields[2].matches("[a-z0-9.-]{1,253}")
-        && fields[3].matches("[A-Za-z0-9_-]{1,1600}");
+        && fields[3].matches("[A-Za-z0-9_-]{1,2800}");
     if (!full && !partial) {
       throw new IOException("Kubernetes exact resource locator is invalid");
     }

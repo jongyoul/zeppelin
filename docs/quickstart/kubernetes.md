@@ -337,7 +337,9 @@ Zeppelin accepts Kubernetes-assigned object UIDs up to 64 characters, which cove
 identities returned by Kubernetes while keeping the durable receipt size bounded.
 Before the first create request, Zeppelin verifies that the complete worst-case receipt bundle,
 including the bootstrap Secret, fits the durable recovery locator. Oversized custom templates fail
-before they create any Kubernetes resource.
+before they create any Kubernetes resource. The locator remains bounded to 4 KiB; this accommodates
+stock Spark resources with the longest supported generated interpreter names without making the
+recovery record unbounded.
 
 The server creates a short-lived bootstrap Secret for each interpreter launch. Its service account
 therefore needs `create`, `get`, and `delete` on Secrets in every interpreter namespace, but does

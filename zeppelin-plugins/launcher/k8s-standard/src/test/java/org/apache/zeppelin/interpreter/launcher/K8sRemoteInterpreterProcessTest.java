@@ -232,6 +232,29 @@ class K8sRemoteInterpreterProcessTest {
   }
 
   @Test
+  void providerUidBoundaryAccepts64CharactersAndRejects65() throws Exception {
+    ResourceDefinitionContext serviceContext =
+        ResourceDefinitionContext.fromResourceType(Service.class);
+    Service maximumUid = new ServiceBuilder()
+        .withNewMetadata()
+          .withName("maximum-uid")
+          .withNamespace("default")
+          .withUid("u".repeat(64))
+          .withResourceVersion("1")
+        .endMetadata()
+        .withNewSpec().endSpec()
+        .build();
+    Service oversizedUid = new ServiceBuilder(maximumUid)
+        .editMetadata().withUid("u".repeat(65)).endMetadata()
+        .build();
+
+    assertNotNull(K8sOwnedResourceRetirement.receipt(
+        maximumUid, "default", serviceContext));
+    assertThrows(IOException.class, () -> K8sOwnedResourceRetirement.receipt(
+        oversizedUid, "default", serviceContext));
+  }
+
+  @Test
   void oversizedReceiptPlanFailsBeforeTheFirstKubernetesCreate() throws Exception {
     ensureProviderNamespace();
     Map<String, String> envs = new HashMap<>();
@@ -809,18 +832,26 @@ class K8sRemoteInterpreterProcessTest {
     addBootstrapCredentials(envs);
     URL url = Thread.currentThread().getContextClassLoader()
         .getResource("k8s-specs/interpreter-spec.yaml");
+    String longInterpreterGroupId = "g".repeat(230);
     K8sRemoteInterpreterProcess intp = new K8sRemoteInterpreterProcess(
         client, "default", new File(url.getPath()), "interpreter-container:1.0",
-        "shared_process", "spark", "myspark", properties, envs,
+        longInterpreterGroupId, "spark", "myspark", properties, envs,
         "zeppelin.server.service", 12320, false, "spark-container:1.0",
         10000, 10, false, true);
     intp.setProviderIdentityAdmission(admitted -> { });
+    assertTrue(intp.getPodName().length() > 83);
     ExecutorService service = Executors.newSingleThreadExecutor();
     service.submit(new PodStatusSimulator(
         client, intp.getInterpreterNamespace(), intp.getPodName(), intp));
 
     intp.start("TestUser");
 
+    assertTrue(intp.getProviderIdentity().length() > 2048);
+    assertTrue(InterpreterProcessLaunchIdentity.isValidLocator(
+        InterpreterProcessLaunchIdentity.KUBERNETES_POD, intp.getProviderIdentity()));
+    assertNotNull(new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.KUBERNETES_POD, longInterpreterGroupId,
+        intp.getIncarnationId(), intp.getProviderIdentity(), intp.getProviderAuthority()));
     Pod pod = client.pods().inNamespace("default").withName(intp.getPodName()).get();
     assertEquals("workload-identity", pod.getSpec().getServiceAccountName());
     assertEquals("workload-identity", client.rbac().roleBindings().inNamespace("default")

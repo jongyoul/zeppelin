@@ -64,7 +64,7 @@ public final class InterpreterProcessLaunchIdentity {
                                           String providerAuthority) {
     if (StringUtils.isAnyBlank(provider, interpreterGroupId, incarnationId, locator)
         || provider.length() > 128 || interpreterGroupId.length() > 512
-        || incarnationId.length() > 512 || locator.length() > 2048
+        || incarnationId.length() > 512 || locator.length() > 4096
         || containsControl(provider) || containsControl(interpreterGroupId)
         || containsControl(incarnationId) || containsControl(locator)) {
       throw new IllegalArgumentException("Interpreter launch identity is invalid");
@@ -217,20 +217,20 @@ public final class InterpreterProcessLaunchIdentity {
     if (KUBERNETES_POD.equals(provider)) {
       return locator.matches("k8s:[a-z0-9.-]{1,253}:[a-z0-9.-]{1,253}:"
           + "[A-Za-z0-9_.-]{1,256}:[a-z0-9.-]{1,253}"
-          + "(?::[A-Za-z0-9_-]{1,1600})?")
+          + "(?::[A-Za-z0-9_-]{1,2800})?")
           || locator.matches("k8s-name:[a-z0-9.-]{1,253}:[a-z0-9.-]{1,253}:"
               + "[0-9a-fA-F-]{36}:[a-z0-9.-]{1,253}")
           || locator.matches("k8s-first-pending:[a-z0-9.-]{1,253}:"
               + "[a-z0-9.-]{1,253}:[0-9a-fA-F-]{36}:[a-z0-9.-]{1,253}:"
               + "[A-Za-z0-9_-]{1,1024}")
           || locator.matches("k8s-partial(?:-pending)?:[a-z0-9.-]{1,253}:"
-              + "[a-z0-9.-]{1,253}:[A-Za-z0-9_-]{1,1600}")
+              + "[a-z0-9.-]{1,253}:[A-Za-z0-9_-]{1,2800}")
           || locator.matches("k8s-resource-pending:[a-z0-9.-]{1,253}:"
               + "[a-z0-9.-]{1,253}:[A-Za-z0-9_.-]{1,256}:[a-z0-9.-]{1,253}:"
-              + "[A-Za-z0-9_-]{1,1600}")
+              + "[A-Za-z0-9_-]{1,2800}")
           || locator.matches("k8s-secret-pending:[a-z0-9.-]{1,253}:"
               + "[a-z0-9.-]{1,253}:[A-Za-z0-9_.-]{1,256}:[a-z0-9.-]{1,253}:"
-              + "[A-Za-z0-9_-]{1,1600}");
+              + "[A-Za-z0-9_-]{1,2800}");
     }
     if (YARN_APPLICATION.equals(provider)) {
       return locator.matches(

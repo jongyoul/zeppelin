@@ -156,7 +156,7 @@ public abstract class RemoteInterpreterProcess implements InterpreterClient, Aut
 
   public synchronized void restoreProviderIdentity(String providerIdentity) {
     if (providerIdentity == null || providerIdentity.isEmpty()
-        || providerIdentity.indexOf('\n') >= 0 || providerIdentity.length() > 2048) {
+        || providerIdentity.indexOf('\n') >= 0 || providerIdentity.length() > 4096) {
       throw new IllegalArgumentException("Invalid interpreter provider identity");
     }
     this.restoredProviderIdentity = providerIdentity;

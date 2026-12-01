@@ -190,7 +190,8 @@ and a bounded SHA-256 commitment to the opaque creation resourceVersion; a Java 
 is not accepted as provider identity. Kubernetes-assigned UIDs are limited to 64 characters in the
 receipt contract, accommodating UUID-sized provider identities with a defensible fixed bound. The
 complete worst-case bundle is capacity-checked before the first create request, so receipt
-serialization cannot fail only after a provider-side mutation.
+serialization cannot fail only after a provider-side mutation. Kubernetes provider locators remain
+bounded to 4 KiB, including stock Spark resources at the maximum generated interpreter name length.
 Admission and exact-identity cleanup have separate bounded worker pools, and exhaustion of either
 one remains fail closed without cancelling an already running provider call.
 
