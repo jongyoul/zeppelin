@@ -1014,6 +1014,11 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     return StringUtils.isEmpty(label) ? "zeppelin" : label;
   }
 
+  private String getInterpreterSettingLabel() {
+    String label = K8sUtils.generateK8sLabelValue(getInterpreterSettingName());
+    return StringUtils.isEmpty(label) ? "zeppelin" : label;
+  }
+
   @VisibleForTesting
   void confirmBootstrapBindingForTesting() {
     synchronized (started) {
@@ -1084,6 +1089,7 @@ public class K8sRemoteInterpreterProcess extends RemoteInterpreterManagedProcess
     k8sProperties.put("zeppelin.k8s.interpreter.group.label", getInterpreterGroupLabel());
     k8sProperties.put("zeppelin.k8s.interpreter.group.name", interpreterGroupName);
     k8sProperties.put("zeppelin.k8s.interpreter.setting.name", getInterpreterSettingName());
+    k8sProperties.put("zeppelin.k8s.interpreter.setting.label", getInterpreterSettingLabel());
     k8sProperties.put("zeppelin.k8s.interpreter.localRepo", getLocalRepoDir());
     k8sProperties.put("zeppelin.k8s.interpreter.rpc.portRange", getInterpreterPortRange());
     k8sProperties.put("zeppelin.k8s.server.rpc.service", intpEventServerHost);

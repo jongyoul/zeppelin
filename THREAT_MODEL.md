@@ -192,8 +192,9 @@ receipt contract, accommodating UUID-sized provider identities with a defensible
 complete worst-case bundle is capacity-checked before the first create request, so receipt
 serialization cannot fail only after a provider-side mutation. Generated interpreter resource
 names and the stock template's selectors use Kubernetes-valid 63-character label values while raw
-interpreter group IDs remain available only where the process protocol requires them. Kubernetes
-provider locators remain bounded to 4 KiB, including bounded multi-resource custom templates.
+interpreter group IDs and setting names remain available only where the process protocol requires
+them. Kubernetes provider locators remain bounded to 4 KiB, including bounded multi-resource custom
+templates.
 Admission and exact-identity cleanup have separate bounded worker pools, and exhaustion of either
 one remains fail closed without cancelling an already running provider call.
 

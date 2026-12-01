@@ -340,10 +340,10 @@ including the bootstrap Secret, fits the durable recovery locator. Oversized cus
 before they create any Kubernetes resource. Generated interpreter resource names and the stock
 template's label selectors are capped at Kubernetes' 63-character DNS-label bound. Custom templates
 should use `zeppelin.k8s.interpreter.pod.label` and
-`zeppelin.k8s.interpreter.group.label` for label values, retaining
-`zeppelin.k8s.interpreter.pod.name` and `zeppelin.k8s.interpreter.group.id` for resource names and
-process arguments respectively. The recovery locator remains bounded to 4 KiB, including bounded
-multi-resource custom templates.
+`zeppelin.k8s.interpreter.group.label`, and `zeppelin.k8s.interpreter.setting.label` for label
+values, retaining `zeppelin.k8s.interpreter.pod.name`, `zeppelin.k8s.interpreter.group.id`, and
+`zeppelin.k8s.interpreter.setting.name` for resource names and process arguments. The recovery
+locator remains bounded to 4 KiB, including bounded multi-resource custom templates.
 
 The server creates a short-lived bootstrap Secret for each interpreter launch. Its service account
 therefore needs `create`, `get`, and `delete` on Secrets in every interpreter namespace, but does

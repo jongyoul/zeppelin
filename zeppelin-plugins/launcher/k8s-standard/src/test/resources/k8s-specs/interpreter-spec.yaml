@@ -22,7 +22,7 @@ metadata:
   labels:
     app: {{zeppelin.k8s.interpreter.pod.label}}
     interpreterGroupId: {{zeppelin.k8s.interpreter.group.label}}
-    interpreterSettingName: {{zeppelin.k8s.interpreter.setting.name}}
+    interpreterSettingName: {{zeppelin.k8s.interpreter.setting.label}}
   {% if zeppelin.k8s.interpreter.user %}
     user: {{ zeppelin.k8s.interpreter.user }}
   {% endif %}

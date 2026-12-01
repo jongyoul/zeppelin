@@ -535,6 +535,7 @@ class K8sRemoteInterpreterProcessTest {
     assertEquals("sharedprocess", p.get("zeppelin.k8s.interpreter.group.label"));
     assertEquals("sh", p.get("zeppelin.k8s.interpreter.group.name"));
     assertEquals("shell", p.get("zeppelin.k8s.interpreter.setting.name"));
+    assertEquals("shell", p.get("zeppelin.k8s.interpreter.setting.label"));
     assertTrue(p.containsKey("zeppelin.k8s.interpreter.localRepo"));
     assertEquals("12321:12321" , p.get("zeppelin.k8s.interpreter.rpc.portRange"));
     assertEquals("zeppelin.server.service" , p.get("zeppelin.k8s.server.rpc.service"));
@@ -897,9 +898,12 @@ class K8sRemoteInterpreterProcessTest {
     URL url = Thread.currentThread().getContextClassLoader()
         .getResource("k8s-specs/interpreter-spec.yaml");
     String longInterpreterGroupId = "g".repeat(230);
+    String longInterpreterSettingName = "_" + "S".repeat(64) + "_";
+    assertTrue(longInterpreterSettingName.matches("^[-_a-zA-Z0-9]+$"));
+    assertTrue(longInterpreterSettingName.length() > 63);
     K8sRemoteInterpreterProcess intp = new K8sRemoteInterpreterProcess(
         client, "default", new File(url.getPath()), "interpreter-container:1.0",
-        longInterpreterGroupId, "spark", "myspark", properties, envs,
+        longInterpreterGroupId, "spark", longInterpreterSettingName, properties, envs,
         "zeppelin.server.service", 12320, false, "spark-container:1.0",
         10000, 10, false, true);
     intp.setProviderIdentityAdmission(admitted -> { });
@@ -918,13 +922,18 @@ class K8sRemoteInterpreterProcessTest {
     Pod pod = client.pods().inNamespace("default").withName(intp.getPodName()).get();
     String podLabel = pod.getMetadata().getLabels().get("app");
     String groupLabel = pod.getMetadata().getLabels().get("interpreterGroupId");
+    String settingLabel = pod.getMetadata().getLabels().get("interpreterSettingName");
     assertEquals(intp.getPodName(), podLabel);
     assertEquals(K8sUtils.generateK8sLabelValue(longInterpreterGroupId), groupLabel);
+    assertEquals(K8sUtils.generateK8sLabelValue(longInterpreterSettingName), settingLabel);
     assertTrue(pod.getMetadata().getLabels().values().stream()
-        .allMatch(value -> value.length() <= 63));
+        .allMatch(value -> value.length() <= 63
+            && value.matches("(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?")));
     assertEquals(groupLabel, pod.getMetadata().getLabels().get(
         K8sRemoteInterpreterProcess.GROUP_LABEL));
     assertTrue(pod.getSpec().getContainers().get(0).getArgs().contains(longInterpreterGroupId));
+    assertTrue(pod.getSpec().getContainers().get(0).getArgs()
+        .contains(longInterpreterSettingName));
     assertEquals("workload-identity", pod.getSpec().getServiceAccountName());
     assertEquals(podLabel, client.services().inNamespace("default")
         .withName(intp.getPodName()).get().getSpec().getSelector().get("app"));
