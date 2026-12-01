@@ -24,7 +24,6 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -43,7 +42,6 @@ import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import com.spotify.docker.client.DefaultDockerClient;
 import com.spotify.docker.client.DockerClient;
 import com.spotify.docker.client.LogStream;
 import com.spotify.docker.client.ProgressHandler;
@@ -120,6 +118,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
   @VisibleForTesting
   final String dockerHost;
+  private DockerClientTransport transport;
 
   private static final String CONTAINER_UPLOAD_TAR_DIR = "/tmp/zeppelin-tar";
 
@@ -136,6 +135,25 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
       int connectTimeout,
       int connectionPoolSize
   ) {
+    this(zConf, containerImage, interpreterGroupId, interpreterGroupName,
+        interpreterSettingName, properties, envs, intpEventServerHost,
+        intpEventServerPort, connectTimeout, connectionPoolSize, null);
+  }
+
+  DockerInterpreterProcess(
+      ZeppelinConfiguration zConf,
+      String containerImage,
+      String interpreterGroupId,
+      String interpreterGroupName,
+      String interpreterSettingName,
+      Properties properties,
+      Map<String, String> envs,
+      String intpEventServerHost,
+      int intpEventServerPort,
+      int connectTimeout,
+      int connectionPoolSize,
+      DockerClientTransport transport
+  ) {
     super(connectTimeout, connectionPoolSize, intpEventServerHost, intpEventServerPort);
 
     this.containerImage = containerImage;
@@ -148,6 +166,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     this.commandToken = this.envs.remove(InterpreterRpcSasl.COMMAND_TOKEN_ENV);
 
     this.zConf = zConf;
+    this.transport = transport;
     this.containerName = containerName(interpreterGroupId, getIncarnationId());
 
     containerZeppelinHome = zConf.getString(ConfVars.ZEPPELIN_DOCKER_CONTAINER_HOME);
@@ -175,22 +194,29 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
 
   // allows a mock DockerClient to be injected in unit tests.
   @VisibleForTesting
-  DockerClient createDockerClient(String dockerHost) {
-    return DefaultDockerClient.builder().uri(URI.create(dockerHost)).build();
+  DockerClient createDockerClient(String dockerHost) throws IOException {
+    return requireDockerTransport().createClient();
   }
 
   @VisibleForTesting
   DockerClient createDockerClient(String dockerHost, long deadlineNanos) throws IOException {
     int timeoutMillis = ProviderOperationDeadline.remainingMillis(deadlineNanos);
-    return DefaultDockerClient.builder()
-        .uri(URI.create(dockerHost))
-        .connectTimeoutMillis(timeoutMillis)
-        .readTimeoutMillis(timeoutMillis)
-        .build();
+    return requireDockerTransport().createClient(timeoutMillis);
+  }
+
+  private synchronized DockerClientTransport requireDockerTransport() throws IOException {
+    if (transport == null) {
+      transport = DockerClientTransport.from(zConf);
+    }
+    return transport;
   }
 
   @Override
   public void start(String userName) throws IOException {
+    // Public constructor compatibility permits direct construction. Revalidate before inspecting
+    // credentials or performing any provider operation so this path cannot bypass the launcher
+    // preflight.
+    requireDockerTransport();
     if (callbackToken == null || !callbackToken.matches("[A-Za-z0-9_-]{43}")
         || commandToken == null || !commandToken.matches("[A-Za-z0-9_-]{43}")) {
       throw new IOException("Docker interpreter bootstrap credentials are unavailable");
@@ -205,7 +231,7 @@ public class DockerInterpreterProcess extends RemoteInterpreterProcess {
     docker = createDockerClient(dockerHost, launchAdmissionDeadlineNanos);
     String observedProviderAuthority = ProviderOperationDeadline.call(
         launchAdmissionDeadlineNanos, "Docker provider authority attestation",
-        () -> DockerInterpreterLauncher.providerAuthority(docker, zConf));
+        () -> DockerInterpreterLauncher.providerAuthority(docker, requireDockerTransport()));
     // Persist a durable blocker before Docker can create anything. In-process reconciliation may
     // later replace it with Docker's returned ID; after restart it never authorizes name deletion.
     setProviderAuthority(observedProviderAuthority);

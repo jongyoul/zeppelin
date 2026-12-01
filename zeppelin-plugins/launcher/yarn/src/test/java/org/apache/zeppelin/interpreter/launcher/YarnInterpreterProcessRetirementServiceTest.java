@@ -17,6 +17,9 @@
 package org.apache.zeppelin.interpreter.launcher;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.hadoop.fs.FileSystem;
@@ -30,6 +33,7 @@ import org.apache.hadoop.yarn.exceptions.ApplicationNotFoundException;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -119,5 +123,82 @@ class YarnInterpreterProcessRetirementServiceTest {
         new YarnConfiguration(), observed));
 
     verify(client, never()).start();
+  }
+
+  @Test
+  void retirementUsesDedicatedCleanupWhenAdmissionPoolIsSaturated() throws Exception {
+    YarnClient client = mock(YarnClient.class);
+    ApplicationId applicationId = ApplicationId.newInstance(123L, 1);
+    ApplicationReport running = mock(ApplicationReport.class);
+    ApplicationReport killed = mock(ApplicationReport.class);
+    FileSystem fileSystem = mock(FileSystem.class);
+    when(running.getYarnApplicationState()).thenReturn(YarnApplicationState.ACCEPTED);
+    when(killed.getYarnApplicationState()).thenReturn(YarnApplicationState.KILLED);
+    when(client.getApplicationReport(applicationId)).thenReturn(running, killed);
+    Path home = new Path("hdfs://cluster/user/zeppelin");
+    when(fileSystem.getHomeDirectory()).thenReturn(home);
+    when(fileSystem.delete(new Path(home + "/.zeppelinStaging", applicationId.toString()), true))
+        .thenReturn(true);
+    YarnConfiguration configuration = new YarnConfiguration();
+    String authority = InterpreterProcessLaunchIdentity.providerAuthority(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION, "cluster-a");
+    InterpreterProcessLaunchIdentity identity = new InterpreterProcessLaunchIdentity(
+        InterpreterProcessLaunchIdentity.YARN_APPLICATION,
+        "group",
+        "11111111-1111-1111-1111-111111111111",
+        "yarn-submitting:application_123_0001",
+        authority);
+    YarnInterpreterProcessRetirementService service =
+        new YarnInterpreterProcessRetirementService(() -> client, ignored -> fileSystem);
+
+    try (SaturatedAdmissionPool ignored = new SaturatedAdmissionPool()) {
+      service.retire(identity, System.nanoTime() + TimeUnit.SECONDS.toNanos(1),
+          configuration, authority);
+    }
+
+    verify(client).getApplicationReport(applicationId);
+    verify(client).killApplication(applicationId);
+    verify(client).stop();
+  }
+
+  private static final class SaturatedAdmissionPool implements AutoCloseable {
+    private final CountDownLatch release = new CountDownLatch(1);
+    private final List<ProviderOperationDeadline.PendingOperationException> pending =
+        new ArrayList<>();
+
+    private SaturatedAdmissionPool() throws Exception {
+      CountDownLatch started = new CountDownLatch(
+          ProviderOperationDeadline.MAX_PENDING_PROVIDER_OPERATIONS);
+      for (int index = 0;
+           index < ProviderOperationDeadline.MAX_PENDING_PROVIDER_OPERATIONS;
+           index++) {
+        try {
+          ProviderOperationDeadline.call(
+              System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50),
+              "saturated YARN admission operation", () -> {
+                started.countDown();
+                release.await();
+                return null;
+              });
+          throw new AssertionError("Admission operation unexpectedly completed");
+        } catch (ProviderOperationDeadline.PendingOperationException e) {
+          pending.add(e);
+        }
+      }
+      assertTrue(started.await(1, TimeUnit.SECONDS));
+    }
+
+    @Override
+    public void close() throws Exception {
+      release.countDown();
+      long completionDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      for (ProviderOperationDeadline.PendingOperationException operation : pending) {
+        while (!operation.isComplete() && System.nanoTime() < completionDeadline) {
+          Thread.yield();
+        }
+        assertTrue(operation.isComplete());
+        operation.completedResult();
+      }
+    }
   }
 }

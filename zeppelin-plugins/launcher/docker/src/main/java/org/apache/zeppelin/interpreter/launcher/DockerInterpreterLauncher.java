@@ -16,7 +16,6 @@
  */
 package org.apache.zeppelin.interpreter.launcher;
 
-import com.spotify.docker.client.DefaultDockerClient;
 import com.spotify.docker.client.DockerClient;
 import com.spotify.docker.client.exceptions.ContainerNotFoundException;
 import com.spotify.docker.client.exceptions.DockerException;
@@ -28,7 +27,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.net.URI;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -39,10 +37,14 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
   private static final Logger LOGGER = LoggerFactory.getLogger(DockerInterpreterLauncher.class);
 
   private InterpreterLaunchContext context;
+  private final DockerClientTransport transport;
 
   public DockerInterpreterLauncher(ZeppelinConfiguration zConf, RecoveryStorage recoveryStorage)
       throws IOException {
     super(zConf, recoveryStorage);
+    // The launcher is constructed before callback and command credentials are issued. Load and
+    // validate the authenticated provider transport now so plaintext endpoints fail first.
+    this.transport = DockerClientTransport.from(zConf);
   }
 
   @Override
@@ -79,7 +81,7 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
         env,
         context.getIntpEventServerHost(),
         context.getIntpEventServerPort(),
-        connectTimeout, 10);
+        connectTimeout, 10, transport);
   }
 
   boolean isSpark() {
@@ -105,7 +107,7 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
     try {
       requireProviderAuthority(identity, ProviderOperationDeadline.callCleanup(
           deadlineNanos, "Docker provider authority attestation",
-          () -> providerAuthority(client, zConf)));
+          () -> providerAuthority(client, transport)));
       if (containerId == null) {
         // A caller-chosen name and labels are not provider ownership proof. A timed-out create
         // without its returned container ID remains UNKNOWN and blocks replacement after restart.
@@ -167,19 +169,12 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
   }
 
   DockerClient createDockerClient() {
-    return DefaultDockerClient.builder()
-        .uri(URI.create(zConf.getString(
-            ZeppelinConfiguration.ConfVars.ZEPPELIN_DOCKER_HOST))).build();
+    return transport.createClient();
   }
 
   DockerClient createDockerClient(long deadlineNanos) throws IOException {
     int timeoutMillis = ProviderOperationDeadline.remainingMillis(deadlineNanos);
-    return DefaultDockerClient.builder()
-        .uri(URI.create(zConf.getString(
-            ZeppelinConfiguration.ConfVars.ZEPPELIN_DOCKER_HOST)))
-        .connectTimeoutMillis(timeoutMillis)
-        .readTimeoutMillis(timeoutMillis)
-        .build();
+    return transport.createClient(timeoutMillis);
   }
 
   private static boolean causedByContainerNotFound(Throwable failure) {
@@ -195,12 +190,12 @@ public class DockerInterpreterLauncher extends InterpreterLauncher {
 
   static String providerAuthority(DockerClient client, ZeppelinConfiguration configuration)
       throws IOException {
-    String dockerHost = configuration.getString(
-        ZeppelinConfiguration.ConfVars.ZEPPELIN_DOCKER_HOST);
-    URI normalized = URI.create(dockerHost).normalize();
-    String hostComponent = "unix".equalsIgnoreCase(normalized.getScheme())
-        ? InterpreterProcessLaunchIdentity.localProviderAuthority()
-        : normalized.toString();
+    return providerAuthority(client, DockerClientTransport.from(configuration));
+  }
+
+  static String providerAuthority(DockerClient client, DockerClientTransport transport)
+      throws IOException {
+    String hostComponent = transport.providerAuthorityComponent();
     String daemonId;
     try {
       daemonId = client.info().id();

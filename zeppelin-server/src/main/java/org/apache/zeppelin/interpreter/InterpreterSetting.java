@@ -837,7 +837,7 @@ public class InterpreterSetting {
       return InterpreterLaunchCapability.unsupported(
           "Reserved secure launch is unavailable on Windows");
     }
-    if (!usesStandardUnixInterpreterRunner()) {
+    if (!usesStandardInterpreterRunner()) {
       return InterpreterLaunchCapability.unsupported(
           "Configured interpreter runner requires an explicit secure provider adapter");
     }
@@ -860,15 +860,15 @@ public class InterpreterSetting {
       }
     }
     if ("flink".equals(group)) {
-      String mode = properties.getProperty("flink.execution.mode");
-      if (mode != null && mode.toLowerCase(java.util.Locale.ROOT).contains("application")) {
+      String mode = properties.getProperty("flink.execution.mode", "local");
+      if (isFlinkApplicationMode(mode)) {
         return InterpreterLaunchCapability.releaseBlockingDecision(
             "flink-application-mode",
             "Flink application mode does not support reserved secure launch");
       }
-      if (!"local".equalsIgnoreCase(mode) && !"remote".equalsIgnoreCase(mode)) {
+      if (!isSupportedFlinkSessionMode(mode)) {
         return InterpreterLaunchCapability.unsupported(
-            "Flink YARN mode does not support reserved secure launch");
+            "Flink execution mode requires an explicit secure provider adapter");
       }
     }
     return InterpreterLaunchCapability.supported(
@@ -918,7 +918,7 @@ public class InterpreterSetting {
             "spark-cluster-deploy-mode",
             "Spark cluster mode requires an explicit secure provider adapter");
       }
-      if (!usesStandardUnixInterpreterRunner()) {
+      if (!usesStandardInterpreterRunner()) {
         return InterpreterLaunchCapability.unsupported(
             "Configured interpreter runner requires an explicit secure provider adapter");
       }
@@ -927,12 +927,16 @@ public class InterpreterSetting {
     }
     if ("FlinkInterpreterLauncher".equals(launcherPlugin)) {
       String mode = properties.getProperty("flink.execution.mode", "local");
-      if (!"local".equalsIgnoreCase(mode) && !"remote".equalsIgnoreCase(mode)) {
+      if (isFlinkApplicationMode(mode)) {
         return InterpreterLaunchCapability.releaseBlockingDecision(
             "flink-application-mode",
             "Flink application mode requires an explicit secure provider adapter");
       }
-      if (!usesStandardUnixInterpreterRunner()) {
+      if (!isSupportedFlinkSessionMode(mode)) {
+        return InterpreterLaunchCapability.unsupported(
+            "Flink execution mode requires an explicit secure provider adapter");
+      }
+      if (!usesStandardInterpreterRunner()) {
         return InterpreterLaunchCapability.unsupported(
             "Configured interpreter runner requires an explicit secure provider adapter");
       }
@@ -940,7 +944,7 @@ public class InterpreterSetting {
           InterpreterProcessLaunchIdentity.LOCAL_PROCESS);
     }
     if ("StandardInterpreterLauncher".equals(launcherPlugin)) {
-      if (!usesStandardUnixInterpreterRunner()) {
+      if (!usesStandardInterpreterRunner()) {
         return InterpreterLaunchCapability.unsupported(
             "Configured interpreter runner requires an explicit secure provider adapter");
       }
@@ -951,15 +955,28 @@ public class InterpreterSetting {
         "Interpreter launcher requires an explicit secure provider adapter");
   }
 
-  private boolean usesStandardUnixInterpreterRunner() {
+  private boolean usesStandardInterpreterRunner() {
     String configured = zConf.getInterpreterRemoteRunnerPath();
     String home = zConf.getZeppelinHome();
     if (StringUtils.isAnyBlank(configured, home)) {
       return false;
     }
     Path configuredPath = Path.of(configured).toAbsolutePath().normalize();
-    Path standardPath = Path.of(home, "bin", "interpreter.sh").toAbsolutePath().normalize();
+    String script = System.getProperty("os.name", "").startsWith("Windows")
+        ? "interpreter.cmd" : "interpreter.sh";
+    Path standardPath = Path.of(home, "bin", script).toAbsolutePath().normalize();
     return configuredPath.equals(standardPath);
+  }
+
+  private static boolean isFlinkApplicationMode(String mode) {
+    return "yarn-application".equalsIgnoreCase(mode)
+        || "kubernetes-application".equalsIgnoreCase(mode);
+  }
+
+  private static boolean isSupportedFlinkSessionMode(String mode) {
+    return "local".equalsIgnoreCase(mode)
+        || "remote".equalsIgnoreCase(mode)
+        || "yarn".equalsIgnoreCase(mode);
   }
 
   /**

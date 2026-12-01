@@ -211,6 +211,12 @@ keeps its recovery record after disconnect or shutdown instead of claiming that 
 supervisor reached terminal state; replacement remains blocked pending an approved supervisor
 contract.
 
+On Windows, ordinary interpreters continue to use `bin/interpreter.cmd`. Bootstrap credentials are
+delivered through owner-only ACL-protected files and IPC remains authenticated and confidential.
+Explicit pre-release process reservation and durable restart retirement are unavailable until a
+Windows supervisor adapter can attest the actual interpreter incarnation and its containment; those
+features fail closed rather than treating the batch launcher PID as the interpreter identity.
+
 If restart reconciliation cannot verify the original provider authority or cannot prove an exact
 process terminal, Zeppelin preserves the record and blocks a replacement launch. An operator must
 restore access to the original provider and retry reconciliation rather than deleting the record

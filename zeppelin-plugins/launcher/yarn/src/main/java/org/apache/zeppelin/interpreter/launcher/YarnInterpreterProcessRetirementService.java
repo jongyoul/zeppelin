@@ -99,8 +99,9 @@ public final class YarnInterpreterProcessRetirementService {
     boundedConfiguration.setInt("ipc.client.connect.max.retries.on.timeouts", 0);
     boundedConfiguration.setInt("yarn.client.failover-retries-on-socket-timeouts", 0);
     YarnClient client = clientFactory.create();
-    client.init(boundedConfiguration);
-    ProviderOperationDeadline.run(retirementDeadlineNanos, "YARN client startup", () -> {
+    ProviderOperationDeadline.runCleanup(
+        retirementDeadlineNanos, "YARN client startup", () -> {
+      client.init(boundedConfiguration);
       client.start();
       return null;
     });
@@ -110,7 +111,7 @@ public final class YarnInterpreterProcessRetirementService {
     try {
       while (System.nanoTime() < retirementDeadlineNanos) {
         try {
-          ApplicationReport report = ProviderOperationDeadline.call(
+          ApplicationReport report = ProviderOperationDeadline.callCleanup(
               retirementDeadlineNanos, "YARN application inspection",
               () -> client.getApplicationReport(expectedApplication));
           YarnApplicationState state = report.getYarnApplicationState();
@@ -123,7 +124,7 @@ public final class YarnInterpreterProcessRetirementService {
               && !exactAttempt.equals(report.getCurrentApplicationAttemptId())) {
             throw new IOException("YARN interpreter application attempt was replaced");
           }
-          ProviderOperationDeadline.run(
+          ProviderOperationDeadline.runCleanup(
               retirementDeadlineNanos, "YARN application kill", () -> {
                 client.killApplication(expectedApplication);
                 return null;
@@ -149,7 +150,7 @@ public final class YarnInterpreterProcessRetirementService {
       }
       revokeStaging(configuration, expectedApplication, retirementDeadlineNanos);
     } finally {
-      ProviderOperationDeadline.run(deadlineNanos, "YARN client shutdown", () -> {
+      ProviderOperationDeadline.runCleanup(deadlineNanos, "YARN client shutdown", () -> {
         client.stop();
         return null;
       });
@@ -161,23 +162,27 @@ public final class YarnInterpreterProcessRetirementService {
                              long deadlineNanos) throws IOException {
     long operationDeadlineNanos = reserveFinalPhase(
         deadlineNanos, TimeUnit.MILLISECONDS.toNanos(50));
-    FileSystem fileSystem = ProviderOperationDeadline.call(
+    FileSystem fileSystem = ProviderOperationDeadline.callCleanup(
         operationDeadlineNanos, "YARN recovery filesystem connection",
         () -> fileSystemFactory.create(configuration));
     try {
-      Path staging = new Path(fileSystem.getHomeDirectory() + "/.zeppelinStaging",
+      Path home = ProviderOperationDeadline.callCleanup(
+          operationDeadlineNanos, "YARN recovery home directory inspection",
+          fileSystem::getHomeDirectory);
+      Path staging = new Path(home + "/.zeppelinStaging",
           applicationId.toString());
-      ProviderOperationDeadline.call(
+      ProviderOperationDeadline.callCleanup(
           operationDeadlineNanos, "YARN recovery staging revocation",
           () -> fileSystem.delete(staging, true));
-      boolean remains = ProviderOperationDeadline.call(
+      boolean remains = ProviderOperationDeadline.callCleanup(
           operationDeadlineNanos, "YARN recovery staging revocation verification",
           () -> fileSystem.exists(staging));
       if (remains) {
         throw new IOException("YARN recovery staging remains after application retirement");
       }
     } finally {
-      ProviderOperationDeadline.run(deadlineNanos, "YARN recovery filesystem shutdown", () -> {
+      ProviderOperationDeadline.runCleanup(
+          deadlineNanos, "YARN recovery filesystem shutdown", () -> {
         fileSystem.close();
         return null;
       });

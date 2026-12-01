@@ -70,6 +70,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   private volatile LaunchState launchState = LaunchState.NEW;
   private boolean launcherCleanupPerformed;
   private IOException launchRetirementFailure;
+  private boolean windowsCompatibilityLaunch;
 
   public ExecRemoteInterpreterProcess(
       int intpEventServerPort,
@@ -91,6 +92,10 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   @Override
   public void start(String userName) throws IOException {
+    if (isWindows()) {
+      startWindowsCompatibility(userName);
+      return;
+    }
     prepareStart(userName);
     try {
       admitProviderIdentity();
@@ -103,6 +108,50 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
       throw e;
     }
     releasePreparedStart();
+  }
+
+  /**
+   * Preserves the documented ordinary Windows launcher without claiming a POSIX process-group
+   * reservation or restart-retirement proof. The batch runner still consumes both bootstrap
+   * credentials from owner-only ACL-protected files, and registration binds the exact Java PID and
+   * birth time to the authenticated endpoint. Explicit reservation and durable retirement features
+   * remain unavailable until Windows has an attested supervisor adapter.
+   */
+  private synchronized void startWindowsCompatibility(String userName) throws IOException {
+    if (interpreterProcessLauncher != null) {
+      throw new IOException("Interpreter process has already been started");
+    }
+    windowsCompatibilityLaunch = true;
+    reservedLaunchDeadlineNanos = deadlineAfterMillis(getConnectTimeout());
+    reservedAdmissionDeadlineNanos = reservedLaunchDeadlineNanos;
+    Map<String, String> environment = prepareCredentialEnvironment();
+    try {
+      launch(userName, environment);
+      interpreterProcessLauncher.waitForReadyUntil(reservedAdmissionDeadlineNanos);
+      validateReadyProcess();
+      String locator = interpreterProcessLauncher.waitForProcessIdentity(
+          RemoteInterpreterServer.class.getName(), getInterpreterGroupId(),
+          reservedAdmissionDeadlineNanos);
+      reservedLaunchIdentity = new InterpreterProcessLaunchIdentity(
+          InterpreterProcessLaunchIdentity.LOCAL_PROCESS,
+          getInterpreterGroupId(), getIncarnationId(), locator,
+          InterpreterProcessLaunchIdentity.localProviderAuthority());
+      setProviderAuthority(reservedLaunchIdentity.getProviderAuthority());
+      if (!isProviderIdentityCurrent(locator)) {
+        throw new IOException("Windows interpreter process identity changed during launch");
+      }
+      detectAndMonitorYarnApplication();
+      launchState = LaunchState.RELEASED;
+    } catch (IOException | RuntimeException e) {
+      try {
+        abortPreparedStart();
+      } catch (IOException abortFailure) {
+        e.addSuppressed(abortFailure);
+      }
+      throw e;
+    } finally {
+      cleanupLaunchFiles();
+    }
   }
 
   /**
@@ -328,7 +377,7 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
         || "yarn".equalsIgnoreCase(getEnv().get("ZEPPELIN_INTERPRETER_LAUNCHER"))) {
       throw new IOException("Reserved secure launch requires a local interpreter incarnation");
     }
-    if (System.getProperty("os.name", "").startsWith("Windows")) {
+    if (isWindows()) {
       throw new IOException("Reserved secure launch is unavailable on Windows");
     }
   }
@@ -428,6 +477,10 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   @Override
   public void stop() {
+    if (windowsCompatibilityLaunch) {
+      stopWindowsCompatibility();
+      return;
+    }
     boolean terminal = false;
     InterpreterProcessLauncher launcher = interpreterProcessLauncher;
     // Every explicit reconciliation attempt receives a fresh bounded budget while retaining the
@@ -464,6 +517,42 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
       }
       notifyTermination();
     }
+  }
+
+  private void stopWindowsCompatibility() {
+    InterpreterProcessLauncher launcher = interpreterProcessLauncher;
+    long deadlineNanos = deadlineAfterMillis(Math.max(
+        getConnectTimeout(), RemoteInterpreterServer.DEFAULT_SHUTDOWN_TIMEOUT + 500L));
+    try {
+      if (isRunning()) {
+        try {
+          callRemoteFunction(client -> {
+            client.shutdown();
+            return null;
+          });
+        } catch (Exception e) {
+          LOGGER.warn("Unable to request a clean Windows interpreter shutdown", e);
+        }
+      }
+      super.close();
+      if (launcher != null) {
+        launcher.stop();
+        launcher.waitForTerminationUntil(deadlineNanos);
+      }
+      interpreterProcessLauncher = null;
+      launchState = LaunchState.TERMINAL;
+      LOGGER.info("Windows interpreter launcher for group {} is terminated",
+          getInterpreterGroupId());
+    } catch (IOException e) {
+      throw new UncheckedIOException(
+          "Windows interpreter launcher termination remains pending", e);
+    } finally {
+      notifyTermination();
+    }
+  }
+
+  private static boolean isWindows() {
+    return System.getProperty("os.name", "").startsWith("Windows");
   }
 
   @VisibleForTesting

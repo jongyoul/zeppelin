@@ -56,6 +56,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class DockerInterpreterProcessTest {
@@ -425,17 +426,18 @@ class DockerInterpreterProcessTest {
 
     assertEquals("/opt/spark", interpreterProcess.containerSparkHome);
     assertTrue(interpreterProcess.uploadLocalLibToContainter);
-    assertNotEquals("http://my-docker-host:2375", interpreterProcess.dockerHost);
+    assertEquals("unix:///var/run/docker.sock", interpreterProcess.dockerHost);
   }
 
   @Test
-  void testEnv() throws IOException {
-    when(zConf.getString(ConfVars.ZEPPELIN_DOCKER_CONTAINER_SPARK_HOME))
+  void processConfigurationUsesSecureUnixEndpoint() throws IOException {
+    ZeppelinConfiguration conf = spy(ZeppelinConfiguration.load());
+    when(conf.getString(ConfVars.ZEPPELIN_DOCKER_CONTAINER_SPARK_HOME))
         .thenReturn("my-spark-home");
-    when(zConf.getBoolean(ConfVars.ZEPPELIN_DOCKER_UPLOAD_LOCAL_LIB_TO_CONTAINTER))
+    when(conf.getBoolean(ConfVars.ZEPPELIN_DOCKER_UPLOAD_LOCAL_LIB_TO_CONTAINTER))
         .thenReturn(false);
-    when(zConf.getString(ConfVars.ZEPPELIN_DOCKER_HOST))
-        .thenReturn("http://my-docker-host:2375");
+    when(conf.getString(ConfVars.ZEPPELIN_DOCKER_HOST))
+        .thenReturn("unix:///var/run/docker.sock");
 
     Properties properties = new Properties();
     properties.setProperty(
@@ -444,7 +446,7 @@ class DockerInterpreterProcessTest {
     envs.put("MY_ENV1", "V1");
 
     DockerInterpreterProcess intp = spy(new DockerInterpreterProcess(
-        zConf,
+        conf,
         "interpreter-container:1.0",
         "shared_process",
         "sh",
@@ -457,7 +459,50 @@ class DockerInterpreterProcessTest {
 
     assertEquals("my-spark-home", intp.containerSparkHome);
     assertFalse(intp.uploadLocalLibToContainter);
-    assertEquals("http://my-docker-host:2375", intp.dockerHost);
+    assertEquals("unix:///var/run/docker.sock", intp.dockerHost);
+  }
+
+  @Test
+  void rejectsPlaintextDockerEndpointBeforeProviderSideEffects() throws Exception {
+    ZeppelinConfiguration conf = spy(ZeppelinConfiguration.load());
+    when(conf.getString(ConfVars.ZEPPELIN_DOCKER_HOST))
+        .thenReturn("http://docker.example.test:2375");
+    when(conf.getString(ConfVars.ZEPPELIN_DOCKER_TLS_CERT_PATH)).thenReturn("");
+
+    assertThrows(IOException.class, () -> new DockerInterpreterLauncher(conf, null));
+
+    Map<String, String> environment = new HashMap<>();
+    environment.put(RemoteInterpreterEventClient.CALLBACK_TOKEN_ENV,
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
+    environment.put(InterpreterRpcSasl.COMMAND_TOKEN_ENV,
+        "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD");
+    DockerInterpreterProcess process = spy(new DockerInterpreterProcess(
+        conf,
+        "interpreter-container:1.0",
+        "shared_process",
+        "sh",
+        "shell",
+        new Properties(),
+        environment,
+        "zeppelin.server.hostname",
+        12320,
+        5000, 10));
+    DockerClient mockDocker = mock(DockerClient.class);
+    doReturn(mockDocker).when(process).createDockerClient(anyString(), anyLong());
+
+    assertThrows(IOException.class, () -> process.start("user1"));
+    verify(process, never()).createDockerClient(anyString(), anyLong());
+    verifyNoInteractions(mockDocker);
+  }
+
+  @Test
+  void rejectsHttpsDockerEndpointWithoutPinnedMutualTlsMaterial() {
+    ZeppelinConfiguration conf = spy(ZeppelinConfiguration.load());
+    when(conf.getString(ConfVars.ZEPPELIN_DOCKER_HOST))
+        .thenReturn("https://docker.example.test:2376");
+    when(conf.getString(ConfVars.ZEPPELIN_DOCKER_TLS_CERT_PATH)).thenReturn("");
+
+    assertThrows(IOException.class, () -> new DockerInterpreterLauncher(conf, null));
   }
 
   @Test

@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 
@@ -148,5 +149,19 @@ class K8sStandardInterpreterLauncherTest {
     assertTrue(process.isSpark());
     assertFalse(process.prepareZeppelinSparkConf(context.getUserName()).contains("--proxy-user user1"));
     process.close();
+  }
+
+  @Test
+  void resolvesRemappedServicePortIndependentlyOfDefaultLocale() {
+    Locale original = Locale.getDefault();
+    try {
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+      assertEquals("IRIS_SERVICE_PORT_RPC",
+          K8sStandardInterpreterLauncher.servicePortEnvironmentVariable("iris"));
+      assertEquals(12321, K8sStandardInterpreterLauncher.resolveZeppelinServiceRpcPort(
+          "iris", 12320, Map.of("IRIS_SERVICE_PORT_RPC", "12321")));
+    } finally {
+      Locale.setDefault(original);
+    }
   }
 }

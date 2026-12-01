@@ -309,7 +309,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     if (appId == null) {
       return;
     }
-    ProviderOperationDeadline.run(
+    ProviderOperationDeadline.runCleanup(
         deadlineNanos, "YARN pre-identity application kill", () -> {
       yarnClient.killApplication(appId);
       return null;
@@ -340,9 +340,9 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
   }
 
   private void revokeStaging(long deadlineNanos) throws IOException {
-    ProviderOperationDeadline.call(
+    ProviderOperationDeadline.callCleanup(
         deadlineNanos, "YARN staging revocation", () -> this.fs.delete(stagingDir, true));
-    boolean remains = ProviderOperationDeadline.call(
+    boolean remains = ProviderOperationDeadline.callCleanup(
         deadlineNanos, "YARN staging revocation verification", () -> this.fs.exists(stagingDir));
     if (remains) {
       throw new IOException(
@@ -903,7 +903,8 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
       if (stagingDir != null) {
         revokeStaging(retirementDeadlineNanos);
       }
-      ProviderOperationDeadline.run(retirementDeadlineNanos, "YARN client shutdown", () -> {
+      ProviderOperationDeadline.runCleanup(
+          retirementDeadlineNanos, "YARN client shutdown", () -> {
         yarnClient.stop();
         return null;
       });
@@ -927,7 +928,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
     IOException lastFailure = null;
     while (System.nanoTime() < deadlineNanos) {
       try {
-        ApplicationReport report = ProviderOperationDeadline.call(
+        ApplicationReport report = ProviderOperationDeadline.callCleanup(
             deadlineNanos, "YARN application retirement inspection",
             () -> getApplicationReport(appId));
         YarnApplicationState state = report.getYarnApplicationState();
@@ -940,7 +941,7 @@ public class YarnRemoteInterpreterProcess extends RemoteInterpreterProcess {
             && !StringUtils.equals(providerIdentity, observed)) {
           throw new IOException("YARN application attempt identity was replaced");
         }
-        ProviderOperationDeadline.run(
+        ProviderOperationDeadline.runCleanup(
             deadlineNanos, "YARN application retirement kill", () -> {
               yarnClient.killApplication(appId);
               return null;

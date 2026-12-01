@@ -113,6 +113,20 @@ class InterpreterReservedLaunchCapabilityTest {
   }
 
   @Test
+  void preservesFlinkYarnSessionModeWithoutClassifyingItAsApplicationMode() {
+    PluginManager pluginManager = mock(PluginManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    InterpreterSetting flink = setting(
+        "flink", new InterpreterOption(), pluginManager, eventServer);
+    Properties properties = new Properties();
+    properties.setProperty("flink.execution.mode", "yarn");
+
+    assertTrue(flink.getReservedLaunchCapability(properties).isSupported());
+    assertTrue(flink.getSecureLaunchCapability(properties).isSupported());
+    verifyNoInteractions(pluginManager, eventServer);
+  }
+
+  @Test
   void rejectsConfiguredRunnerWithoutSecureProviderAdapter() {
     PluginManager pluginManager = mock(PluginManager.class);
     RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
@@ -135,6 +149,42 @@ class InterpreterReservedLaunchCapabilityTest {
     assertFalse(setting.getReservedLaunchCapability(new Properties()).isSupported());
     assertFalse(setting.getSecureLaunchCapability(new Properties()).isSupported());
     verifyNoInteractions(pluginManager, eventServer);
+  }
+
+  @Test
+  void preservesOrdinaryWindowsRunnerWhileReservedLaunchRemainsUnavailable() {
+    String originalOsName = System.getProperty("os.name");
+    try {
+      System.setProperty("os.name", "Windows 11");
+      PluginManager pluginManager = mock(PluginManager.class);
+      RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+      ZeppelinConfiguration configuration = ZeppelinConfiguration.load();
+      configuration.setRunMode(ZeppelinConfiguration.RUN_MODE.LOCAL);
+      configuration.setProperty(
+          ZeppelinConfiguration.ConfVars.ZEPPELIN_INTERPRETER_REMOTE_RUNNER.getVarName(),
+          java.nio.file.Path.of(configuration.getZeppelinHome(), "bin", "interpreter.cmd")
+              .toString());
+      InterpreterSetting setting = new InterpreterSetting.Builder()
+          .setId("setting")
+          .setName("setting")
+          .setGroup("test")
+          .setOption(new InterpreterOption())
+          .setConf(configuration)
+          .setPluginManager(pluginManager)
+          .setRemoteInterpreterEventServer(eventServer)
+          .setRecoveryStorage(mock(RecoveryStorage.class))
+          .create();
+
+      assertTrue(setting.getSecureLaunchCapability(new Properties()).isSupported());
+      assertFalse(setting.getReservedLaunchCapability(new Properties()).isSupported());
+      verifyNoInteractions(pluginManager, eventServer);
+    } finally {
+      if (originalOsName == null) {
+        System.clearProperty("os.name");
+      } else {
+        System.setProperty("os.name", originalOsName);
+      }
+    }
   }
 
   private static InterpreterSetting setting(String group,

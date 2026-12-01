@@ -180,6 +180,14 @@ provider-issued incarnation and retirement locator rather than reconstruction as
 Until that supervisor contract exists, attachment may not convert endpoint loss or a shutdown RPC
 into terminal proof, and its durable record continues to block replacement.
 
+The ordinary Windows `interpreter.cmd` launcher remains available for compatibility. It uses
+owner-only ACL-protected bootstrap files and authenticated, confidential IPC, and registration is
+bound to the observed Java PID and birth time. Windows does not yet have the pre-release durable
+process reservation or restart-retirement supervisor used by the POSIX runner, so explicit session
+reservation fails closed there. Clean shutdown remains bounded to the retained launcher process
+tree and is not a portable proof against a detached descendant. This compatibility path does not
+resolve the local containment boundary or make this candidate release-ready.
+
 The restart ledger is a single-server-writer contract. Coordinated `Recreate` deployment prevents
 ordinary overlap; if separate JVMs nevertheless race to publish the same immutable generation, the
 ledger preserves the conflicting provider records and fails closed. Kubernetes multi-resource

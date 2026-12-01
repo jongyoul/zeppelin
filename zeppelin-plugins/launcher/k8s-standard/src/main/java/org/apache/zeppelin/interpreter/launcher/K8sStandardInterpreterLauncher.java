@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 import org.apache.commons.lang3.StringUtils;
@@ -89,13 +90,23 @@ public class K8sStandardInterpreterLauncher extends InterpreterLauncher {
    * Read env variable "<HOSTNAME>_SERVICE_PORT_RPC"
    */
   private int getZeppelinServiceRpcPort(InterpreterLaunchContext context) {
-    String envServicePort = System.getenv(
-            String.format("%s_SERVICE_PORT_RPC", getHostname().replaceAll("[-.]", "_").toUpperCase()));
+    return resolveZeppelinServiceRpcPort(
+        getHostname(), context.getIntpEventServerPort(), System.getenv());
+  }
+
+  static int resolveZeppelinServiceRpcPort(String hostname, int fallbackPort,
+                                           Map<String, String> environment) {
+    String envServicePort = environment.get(servicePortEnvironmentVariable(hostname));
     if (envServicePort != null) {
       return Integer.parseInt(envServicePort);
     } else {
-      return context.getIntpEventServerPort();
+      return fallbackPort;
     }
+  }
+
+  static String servicePortEnvironmentVariable(String hostname) {
+    return String.format("%s_SERVICE_PORT_RPC",
+        hostname.replaceAll("[-.]", "_").toUpperCase(Locale.ROOT));
   }
 
   /**
