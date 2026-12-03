@@ -442,7 +442,9 @@ public class NotebookServer implements AngularObjectRegistryListener,
       }
 
       if (conn.hasDifferentRoles(ticketEntry)) {
-        connectionManager.removeConnectionFromAllNote(conn);
+        authorizationService.setRoles(
+            ticketEntry.getPrincipal(), ticketEntry.getRoles(), false);
+        reauthorizeNoteSubscription(conn, ticketEntry);
       }
       conn.bindTicket(ticketEntry);
       if (Message.isDisabledForRunningNotes(receivedMessage.op)) {
@@ -638,6 +640,20 @@ public class NotebookServer implements AngularObjectRegistryListener,
       } catch (IOException iox) {
         LOGGER.error("Fail to send error info", iox);
       }
+    }
+  }
+
+  private void reauthorizeNoteSubscription(
+      NotebookSocket conn, TicketContainer.Entry ticketEntry) {
+    String noteId = connectionManager.getAssociatedNoteId(conn);
+    if (noteId == null) {
+      return;
+    }
+    Set<String> userAndRoles = new HashSet<>(ticketEntry.getRoles());
+    userAndRoles.add(ticketEntry.getPrincipal());
+    if (JobManagerServiceType.JOB_MANAGER_PAGE.getKey().equals(noteId)
+        || !authorizationService.hasReadPermission(userAndRoles, noteId)) {
+      connectionManager.removeNoteConnection(noteId, conn);
     }
   }
 
@@ -844,17 +860,18 @@ public class NotebookServer implements AngularObjectRegistryListener,
     inlineBroadcastParagraph(note, p, msgId);
   }
 
-  private void inlineBroadcastParagraphs(Map<String, Paragraph> userParagraphMap, String msgId) {
+  private void inlineBroadcastParagraphs(
+      String noteId, Map<String, Paragraph> userParagraphMap, String msgId) {
     if (null != userParagraphMap) {
       for (String user : userParagraphMap.keySet()) {
         Message message = new Message(OP.PARAGRAPH).withMsgId(msgId).put("paragraph", userParagraphMap.get(user));
-        connectionManager.multicastToUser(user, message);
+        connectionManager.multicastToUser(user, noteId, message);
       }
     }
   }
 
   private void broadcastParagraphs(Map<String, Paragraph> userParagraphMap, Paragraph defaultParagraph, String msgId) {
-    inlineBroadcastParagraphs(userParagraphMap, msgId);
+    inlineBroadcastParagraphs(defaultParagraph.getNote().getId(), userParagraphMap, msgId);
   }
 
   private void inlineBroadcastNewParagraph(Note note, Paragraph para, String msgId) {
@@ -875,13 +892,14 @@ public class NotebookServer implements AngularObjectRegistryListener,
   }
 
   public void broadcastNoteListUpdate() {
-    connectionManager.forAllUsers((user, userAndRoles) -> {
-      List<NoteInfo> notesInfo = getNotebook().getNotesInfo(
-          noteId -> authorizationService.isReader(noteId, userAndRoles));
+    connectionManager.forAllUsersWithTicketGenerations(
+        (user, userAndRoles, ticketGenerations) -> {
+          List<NoteInfo> notesInfo = getNotebook().getNotesInfo(
+              noteId -> authorizationService.isReader(noteId, userAndRoles));
 
-      connectionManager.multicastToUser(user,
-          new Message(OP.NOTES_INFO).put("notes", notesInfo));
-    });
+          connectionManager.multicastToUser(user, ticketGenerations,
+              new Message(OP.NOTES_INFO).put("notes", notesInfo));
+        });
   }
 
   public void broadcastNoteList(AuthenticationInfo subject, Set<String> userAndRoles) {
@@ -1319,15 +1337,18 @@ public class NotebookServer implements AngularObjectRegistryListener,
     String noteId = (String) fromMessage.get("noteId");
     String conversationId = (String) fromMessage.get("conversationId");
     String content = (String) fromMessage.get("content");
+    Long subscriptionGeneration =
+        connectionManager.snapshotNoteSubscription(noteId, conn);
+    if (subscriptionGeneration == null) {
+      LOGGER.debug("Dropping assistant request without an active note subscription: {}", noteId);
+      return;
+    }
     AssistantEventListener sink = (type, payload) -> {
-      try {
-        conn.send(serializeMessage(new Message(OP.ASSISTANT_EVENT)
-            .put("conversationId", conversationId)
-            .put("type", type.wireName)
-            .put("payload", payload)));
-      } catch (IOException e) {
-        LOGGER.warn("Failed to send assistant event to connection", e);
-      }
+      connectionManager.unicastIfNoteSubscriptionCurrent(
+          noteId, conn, subscriptionGeneration, new Message(OP.ASSISTANT_EVENT)
+              .put("conversationId", conversationId)
+              .put("type", type.wireName)
+              .put("payload", payload));
     };
     getAssistant().sendMessage(
         noteId,
@@ -1927,7 +1948,7 @@ public class NotebookServer implements AngularObjectRegistryListener,
         } else if (!note.isPersonalizedMode()) {
           connectionManager.broadcast(noteId, msg);
         } else if (executionOwner != null) {
-          connectionManager.multicastToUser(executionOwner, msg);
+          connectionManager.multicastToUser(executionOwner, noteId, msg);
         } else {
           LOGGER.debug("Dropping ownerless personalized output for note {} paragraph {}",
               noteId, paragraphId);
@@ -1977,7 +1998,7 @@ public class NotebookServer implements AngularObjectRegistryListener,
             if (userParagraph != null) {
               userParagraph.updateOutputBuffer(index, type, output);
             }
-            connectionManager.multicastToUser(executionOwner, msg);
+            connectionManager.multicastToUser(executionOwner, noteId, msg);
             return null;
           }
           note.getParagraph(paragraphId).updateOutputBuffer(index, type, output);
@@ -2017,7 +2038,7 @@ public class NotebookServer implements AngularObjectRegistryListener,
                 .containsKey(executionOwner)) {
               Paragraph userParagraph =
                   note.clearPersonalizedParagraphOutput(paragraphId, executionOwner);
-              connectionManager.multicastToUser(executionOwner, new Message(OP.PARAGRAPH)
+              connectionManager.multicastToUser(executionOwner, noteId, new Message(OP.PARAGRAPH)
                   .withMsgId(MSG_ID_NOT_DEFINED).put("paragraph", userParagraph));
             }
             return null;
