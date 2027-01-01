@@ -235,7 +235,11 @@ public class AuthorizationService {
   }
 
   public boolean isOwner(String noteId, Set<String> entities) {
-    return isMember(entities, getOwners(noteId)) || isAdmin(entities);
+    Set<String> owners = getOwners(noteId);
+    if (owners.isEmpty()) {
+      return zConf.isAnonymousAllowed() || isAdmin(entities);
+    }
+    return isMember(entities, owners) || isAdmin(entities);
   }
 
   public boolean isWriter(String noteId, Set<String> entities) {
@@ -267,11 +271,14 @@ public class AuthorizationService {
     return entities.contains(adminRole);
   }
 
-  // return true if b is empty or if (a intersection b) is non-empty
+  // Empty permissions are open only in an explicitly open notebook configuration.
   private boolean isMember(Set<String> a, Set<String> b) {
+    if (b.isEmpty()) {
+      return zConf.isAnonymousAllowed() || zConf.isNotebookPublic();
+    }
     Set<String> intersection = new HashSet<>(b);
     intersection.retainAll(a);
-    return (b.isEmpty() || (intersection.size() > 0));
+    return intersection.size() > 0;
   }
 
   public boolean isOwner(Set<String> userAndRoles, String noteId) {

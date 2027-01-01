@@ -1276,8 +1276,9 @@ class NotebookTest extends AbstractInterpreterTest implements ParagraphJobListen
   void testPermissions() throws IOException {
     // create a note and a paragraph
     String noteId = notebook.createNote("note1", anonymous);
-    // empty owners, readers or writers means note is public
-    assertTrue(authorizationService.isOwner(noteId,
+    // Empty read, write, and run permissions make a public note. Empty ownership is open only
+    // when Zeppelin itself is running in anonymous mode.
+    assertEquals(zConf.isAnonymousAllowed(), authorizationService.isOwner(noteId,
         new HashSet<>(Arrays.asList("user2"))));
     assertTrue(authorizationService.isReader(noteId,
         new HashSet<>(Arrays.asList("user2"))));
