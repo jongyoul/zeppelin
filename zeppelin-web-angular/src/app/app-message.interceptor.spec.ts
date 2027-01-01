@@ -10,14 +10,16 @@
  * limitations under the License.
  */
 
+import { Injector } from '@angular/core';
 import { Router } from '@angular/router';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzNotificationService } from 'ng-zorro-antd/notification';
 
+import { of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MessageReceiveDataTypeMap, OP, WebSocketMessage } from '@zeppelin/sdk';
-import { TicketService } from '@zeppelin/services';
+import { MessageService, TicketService } from '@zeppelin/services';
 
 import authInfoCapture from '../../e2e/fixtures/notebook-auth/ws-global-auth-info.json?raw';
 import errorInfoCapture from '../../e2e/fixtures/notebook-auth/ws-global-error-info.json?raw';
@@ -73,6 +75,9 @@ describe('AppMessageInterceptor with captured shell messages', () => {
   let warning: ReturnType<typeof vi.fn>;
   let create: ReturnType<typeof vi.fn>;
   let confirm: ReturnType<typeof vi.fn>;
+  let close: ReturnType<typeof vi.fn>;
+  let clearTicket: ReturnType<typeof vi.fn>;
+  let logoutRequest: ReturnType<typeof vi.fn>;
   let ticketService: TicketService;
 
   const interceptor = () =>
@@ -80,7 +85,8 @@ describe('AppMessageInterceptor with captured shell messages', () => {
       { navigate } as unknown as Router,
       { warning } as unknown as NzNotificationService,
       ticketService,
-      { create, confirm } as unknown as NzModalService
+      { create, confirm } as unknown as NzModalService,
+      { get: (token: unknown) => (token === MessageService ? { close } : undefined) } as unknown as Injector
     );
 
   beforeEach(() => {
@@ -88,7 +94,14 @@ describe('AppMessageInterceptor with captured shell messages', () => {
     warning = vi.fn();
     create = vi.fn();
     confirm = vi.fn();
-    ticketService = { ticket: { principal: 'signed-in', ticket: 'kept', roles: '["role3"]' } } as TicketService;
+    close = vi.fn();
+    clearTicket = vi.fn();
+    logoutRequest = vi.fn(() => of({}));
+    ticketService = {
+      ticket: { principal: 'signed-in', ticket: 'kept', roles: '["role3"]' },
+      clearTicket,
+      logout: logoutRequest
+    } as unknown as TicketService;
   });
 
   afterEach(() => {
@@ -250,15 +263,15 @@ describe('AppMessageInterceptor with captured shell messages', () => {
   it('prompts once to refresh or sign in for a captured SESSION_LOGOUT', () => {
     const before = structuredClone(ticketService.ticket);
     const host = interceptor();
-    const logout = capturedFrame(sessionLogoutCapture, 'SESSION_LOGOUT');
+    const logoutFrame = capturedFrame(sessionLogoutCapture, 'SESSION_LOGOUT');
 
-    expect(host.received(logout)).toBe(logout);
-    host.received(logout);
+    expect(host.received(logoutFrame)).toBe(logoutFrame);
+    host.received(logoutFrame);
 
     expect(create).toHaveBeenCalledOnce();
     expect(create.mock.calls[0][0]).toMatchObject({
       nzTitle: 'WebSocket session expired',
-      nzContent: (logout.data as { info: string }).info,
+      nzContent: (logoutFrame.data as { info: string }).info,
       nzOkText: 'Refresh',
       nzCancelText: 'Sign in'
     });
@@ -266,8 +279,14 @@ describe('AppMessageInterceptor with captured shell messages', () => {
     expect(warning).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
     expect(ticketService.ticket).toEqual(before);
+    expect(close).toHaveBeenCalledOnce();
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(create.mock.invocationCallOrder[0]);
 
     create.mock.calls[0][0].nzOnCancel();
-    expect(navigate).toHaveBeenCalledExactlyOnceWith(['/login']);
+    expect(close).toHaveBeenCalledOnce();
+    expect(logoutRequest).toHaveBeenCalledOnce();
+    expect(clearTicket).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(logoutRequest.mock.invocationCallOrder[0]);
   });
 });

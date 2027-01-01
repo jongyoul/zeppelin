@@ -290,7 +290,8 @@ public class NotebookService {
       }
     }
     List<NoteInfo> notesInfo = notebook.getNotesInfo(
-            noteId -> authorizationService.isReader(noteId, context.getUserAndRoles()));
+            noteId -> authorizationService.isReaderForDelivery(
+                noteId, context.getUserAndRoles()));
     callback.onSuccess(notesInfo, context);
     return notesInfo;
   }
@@ -1371,7 +1372,8 @@ public class NotebookService {
     try {
       notebook.removeFolder(normalizeFolderPath(folderPath), context.getAutheInfo());
       List<NoteInfo> notesInfo = notebook.getNotesInfo(
-              noteId -> authorizationService.isReader(noteId, context.getUserAndRoles()));
+              noteId -> authorizationService.isReaderForDelivery(
+                  noteId, context.getUserAndRoles()));
       callback.onSuccess(notesInfo, context);
       return notesInfo;
     } catch (IOException e) {
@@ -1390,7 +1392,8 @@ public class NotebookService {
       notebook.moveFolder(normalizeFolderPath(folderPath),
               normalizeFolderPath(newFolderPath), context.getAutheInfo());
       List<NoteInfo> notesInfo = notebook.getNotesInfo(
-              noteId -> authorizationService.isReader(noteId, context.getUserAndRoles()));
+              noteId -> authorizationService.isReaderForDelivery(
+                  noteId, context.getUserAndRoles()));
       callback.onSuccess(notesInfo, context);
       return notesInfo;
     } catch (IOException e) {
