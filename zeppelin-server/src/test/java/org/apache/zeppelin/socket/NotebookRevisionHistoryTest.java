@@ -118,7 +118,7 @@ class NotebookRevisionHistoryTest {
     Message request = new Message(OP.LIST_REVISION_HISTORY)
         .withMsgId("allowed-history")
         .put("noteId", NOTE_ID);
-    NotebookSocket readerSocket = mock(NotebookSocket.class);
+    NotebookSocket readerSocket = NotebookServerTest.createWebSocket();
 
     notebookServer.onMessage(readerSocket, request.toJson());
 
@@ -138,7 +138,7 @@ class NotebookRevisionHistoryTest {
   void deniedStandaloneWebSocketHistorySendsOneCorrelatedAuthThroughOnMessage()
       throws IOException {
     authorizationService.setReaders(NOTE_ID, Set.of("owner"));
-    NotebookSocket otherSocket = mock(NotebookSocket.class);
+    NotebookSocket otherSocket = NotebookServerTest.createWebSocket();
     Message request = new Message(OP.LIST_REVISION_HISTORY)
         .withMsgId("denied-history")
         .put("noteId", "  " + NOTE_ID + "  ");
@@ -159,7 +159,7 @@ class NotebookRevisionHistoryTest {
   @Test
   void pairedNoteAndHistoryDenialsCarryMatchingMetadata() throws IOException {
     authorizationService.setReaders(NOTE_ID, Set.of("owner"));
-    NotebookSocket socket = mock(NotebookSocket.class);
+    NotebookSocket socket = NotebookServerTest.createWebSocket();
 
     notebookServer.onMessage(socket, new Message(OP.GET_NOTE)
         .withMsgId("get-note").put("id", NOTE_ID).toJson());
@@ -186,7 +186,7 @@ class NotebookRevisionHistoryTest {
   @Test
   void pairedRevisionAndHistoryDenialsCarryMatchingMetadata() throws IOException {
     authorizationService.setReaders(NOTE_ID, Set.of("owner"));
-    NotebookSocket socket = mock(NotebookSocket.class);
+    NotebookSocket socket = NotebookServerTest.createWebSocket();
 
     notebookServer.onMessage(socket, new Message(OP.NOTE_REVISION)
         .withMsgId("get-revision")
@@ -216,7 +216,7 @@ class NotebookRevisionHistoryTest {
   @Test
   void blankAndNonStringHistoryGroupsAreNotEchoed() throws IOException {
     authorizationService.setReaders(NOTE_ID, Set.of("owner"));
-    NotebookSocket socket = mock(NotebookSocket.class);
+    NotebookSocket socket = NotebookServerTest.createWebSocket();
 
     notebookServer.onMessage(socket, new Message(OP.LIST_REVISION_HISTORY)
         .withMsgId("blank-group")
@@ -239,7 +239,7 @@ class NotebookRevisionHistoryTest {
 
   @Test
   void malformedHistoryRequestReturnsCorrelatedErrorThroughOnMessage() throws IOException {
-    NotebookSocket socket = mock(NotebookSocket.class);
+    NotebookSocket socket = NotebookServerTest.createWebSocket();
 
     notebookServer.onMessage(socket, new Message(OP.LIST_REVISION_HISTORY)
         .withMsgId("malformed-history").put("noteId", 42).toJson());
@@ -253,7 +253,7 @@ class NotebookRevisionHistoryTest {
     when(throwingService.listRevisionHistory(eq(NOTE_ID), any(), any()))
         .thenThrow(new IOException("history failed"));
     notebookServer.setNotebookService(() -> throwingService);
-    NotebookSocket socket = mock(NotebookSocket.class);
+    NotebookSocket socket = NotebookServerTest.createWebSocket();
 
     notebookServer.onMessage(socket, new Message(OP.LIST_REVISION_HISTORY)
         .withMsgId("throwing-history").put("noteId", NOTE_ID).toJson());
@@ -264,7 +264,7 @@ class NotebookRevisionHistoryTest {
   @Test
   void historyRequestsWithoutMsgIdKeepLegacyRepliesUncorrelated() throws IOException {
     authorizationService.setReaders(NOTE_ID, Set.of("anonymous"));
-    NotebookSocket socket = mock(NotebookSocket.class);
+    NotebookSocket socket = NotebookServerTest.createWebSocket();
 
     notebookServer.onMessage(socket,
         new Message(OP.LIST_REVISION_HISTORY).put("noteId", NOTE_ID).toJson());
