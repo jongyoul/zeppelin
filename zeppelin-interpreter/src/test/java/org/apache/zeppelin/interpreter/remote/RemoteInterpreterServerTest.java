@@ -25,6 +25,7 @@ import org.apache.zeppelin.interpreter.InterpreterResult;
 import org.apache.zeppelin.interpreter.LazyOpenInterpreter;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterContext;
 import org.apache.zeppelin.interpreter.thrift.RemoteInterpreterResult;
+import org.apache.zeppelin.user.AuthenticationInfo;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,6 +53,10 @@ class RemoteInterpreterServerTest {
         RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(), ":", "groupId", true);
 
     startRemoteInterpreterServer(server, 10 * 1000);
+    assertTrue(server.getStatus(
+        AuthenticationInfo.TERMINAL_PROTOCOL_STATUS_SESSION,
+        AuthenticationInfo.TERMINAL_PROTOCOL_STATUS_JOB).startsWith(
+            AuthenticationInfo.TERMINAL_PROTOCOL_VERSION + ":"));
     stopRemoteInterpreterServer(server, 10 * 10000);
   }
 
@@ -64,6 +69,30 @@ class RemoteInterpreterServerTest {
 
     server.intpEventClient.onAppStatusUpdate("", "", "", "");
     stopRemoteInterpreterServer(server, 10 * 10000);
+  }
+
+  @Test
+  void shutdownAcknowledgesOnlyAfterTerminalListenerClose() throws Exception {
+    RemoteInterpreterServer server = new RemoteInterpreterServer(
+        "localhost",
+        RemoteInterpreterUtils.findRandomAvailablePortOnAllLocalInterfaces(),
+        ":",
+        "groupId",
+        true);
+    startRemoteInterpreterServer(server, 10 * 1000);
+    SynchronousTerminalCloseInterpreter terminal =
+        new SynchronousTerminalCloseInterpreter(new Properties());
+    server.getInterpreterGroup().addInterpreterToSession(terminal, "terminal-session");
+
+    server.shutdown();
+
+    assertTrue(terminal.closed.get(),
+        "shutdown RPC must not return before the terminal listener is closed");
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (server.isRunning() && System.currentTimeMillis() < deadline) {
+      Thread.sleep(50);
+    }
+    assertFalse(server.isRunning());
   }
 
   private void startRemoteInterpreterServer(RemoteInterpreterServer server, int timeout)
@@ -328,5 +357,16 @@ class RemoteInterpreterServerTest {
 
     }
 
+  }
+
+  public static class SynchronousTerminalCloseInterpreter extends Test1Interpreter {
+    public SynchronousTerminalCloseInterpreter(Properties properties) {
+      super(properties);
+    }
+
+    @Override
+    public String getClassName() {
+      return "org.apache.zeppelin.shell.TerminalInterpreter";
+    }
   }
 }

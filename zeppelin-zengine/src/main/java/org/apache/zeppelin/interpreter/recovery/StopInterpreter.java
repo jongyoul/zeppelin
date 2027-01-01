@@ -23,7 +23,6 @@ import org.apache.zeppelin.interpreter.InterpreterSettingManager;
 import org.apache.zeppelin.interpreter.launcher.InterpreterClient;
 import org.apache.zeppelin.plugin.PluginManager;
 import org.apache.zeppelin.storage.ConfigStorage;
-import org.apache.zeppelin.util.ReflectionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,10 +45,7 @@ public class StopInterpreter {
     InterpreterSettingManager interpreterSettingManager =
         new InterpreterSettingManager(zConf, null, null, null, storage, pluginManager);
 
-    RecoveryStorage recoveryStorage =
-        ReflectionUtils.createClazzInstance(zConf.getRecoveryStorageClass(),
-            new Class[] { ZeppelinConfiguration.class, InterpreterSettingManager.class },
-            new Object[] { zConf, interpreterSettingManager });
+    RecoveryStorage recoveryStorage = interpreterSettingManager.getRecoveryStorage();
 
     LOGGER.info("Using RecoveryStorage: {}", recoveryStorage.getClass().getName());
     Map<String, InterpreterClient> restoredClients = recoveryStorage.restore();

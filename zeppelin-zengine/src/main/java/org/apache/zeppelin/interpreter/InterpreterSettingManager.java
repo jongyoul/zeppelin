@@ -201,6 +201,7 @@ public class InterpreterSettingManager implements NoteEventListener {
             zConf.getRecoveryStorageClass(),
             new Class[] {ZeppelinConfiguration.class, InterpreterSettingManager.class},
             new Object[] {zConf, this});
+    this.recoveryStorage.attachInterpreterSettingManager(this);
 
     LOGGER.info("Using RecoveryStorage: {}", this.recoveryStorage.getClass().getName());
 

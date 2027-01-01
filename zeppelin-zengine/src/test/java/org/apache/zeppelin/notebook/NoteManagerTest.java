@@ -31,6 +31,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -172,6 +173,24 @@ class NoteManagerTest {
     // since all dirty notes in the cache are with a read flag, the cache removes noteNew3, because it has no read flag
     assertEquals(cacheThreshold, noteManager.getCacheSize());
     assertTrue(noteManager.containsNote(noteNew3.getPath()));
+  }
+
+  @Test
+  void cacheThresholdOneReportsExactEvictedNoteForTerminalRevocation() throws IOException {
+    ZeppelinConfiguration thresholdOne = ZeppelinConfiguration.load();
+    thresholdOne.setProperty(
+        ZeppelinConfiguration.ConfVars.ZEPPELIN_NOTE_CACHE_THRESHOLD.getVarName(), "1");
+    NoteManager manager = new NoteManager(new InMemoryNotebookRepo(), thresholdOne);
+    AtomicReference<String> evictedNoteId = new AtomicReference<>();
+    manager.setNoteEvictionListener(note -> evictedNoteId.set(note.getId()));
+    Note first = createNote("/terminal/first");
+    Note second = createNote("/terminal/second");
+
+    manager.addNote(first, AuthenticationInfo.ANONYMOUS);
+    manager.addNote(second, AuthenticationInfo.ANONYMOUS);
+
+    assertEquals(first.getId(), evictedNoteId.get());
+    assertEquals(1, manager.getCacheSize());
   }
 
   @Test

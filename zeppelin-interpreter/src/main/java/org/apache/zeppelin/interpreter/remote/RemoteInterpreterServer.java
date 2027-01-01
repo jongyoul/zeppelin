@@ -70,6 +70,7 @@ import org.apache.zeppelin.scheduler.JobListener;
 import org.apache.zeppelin.scheduler.Scheduler;
 import org.apache.zeppelin.scheduler.SchedulerFactory;
 import org.apache.zeppelin.user.AuthenticationInfo;
+import org.apache.zeppelin.user.SessionProof;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.io.IOException;
@@ -81,11 +82,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executors;
@@ -146,12 +149,17 @@ public class RemoteInterpreterServer extends Thread
   private Properties zProperties;
 
   private static Thread shutdownThread;
+  private final String terminalProtocolProcessIdentity = SessionProof.generateKey();
+  private String interpreterRegistrationKey;
+  private final TerminalProcessBootstrap.LaunchReceipt terminalLaunchReceipt;
+  private final Set<Interpreter> terminalsClosedBeforeShutdown =
+      Collections.newSetFromMap(new IdentityHashMap<>());
 
   public RemoteInterpreterServer(String intpEventServerHost,
                                  int intpEventServerPort,
                                  String interpreterGroupId,
                                  String portRange) throws Exception {
-    this(intpEventServerHost, intpEventServerPort, portRange, interpreterGroupId, false);
+    this(intpEventServerHost, intpEventServerPort, portRange, interpreterGroupId, false, null);
   }
 
   public RemoteInterpreterServer(String intpEventServerHost,
@@ -159,6 +167,27 @@ public class RemoteInterpreterServer extends Thread
                                  String portRange,
                                  String interpreterGroupId,
                                  boolean isTest) throws Exception {
+    this(intpEventServerHost, intpEventServerPort, portRange, interpreterGroupId, isTest, null);
+  }
+
+  RemoteInterpreterServer(String intpEventServerHost,
+                          int intpEventServerPort,
+                          String portRange,
+                          String interpreterGroupId,
+                          boolean isTest,
+                          String interpreterRegistrationKey) throws Exception {
+    this(intpEventServerHost, intpEventServerPort, portRange, interpreterGroupId, isTest,
+        interpreterRegistrationKey, null);
+  }
+
+  RemoteInterpreterServer(String intpEventServerHost,
+                          int intpEventServerPort,
+                          String portRange,
+                          String interpreterGroupId,
+                          boolean isTest,
+                          String interpreterRegistrationKey,
+                          TerminalProcessBootstrap.LaunchReceipt terminalLaunchReceipt)
+      throws Exception {
     super("RemoteInterpreterServer-Thread");
     if (null != intpEventServerHost) {
       this.intpEventServerHost = intpEventServerHost;
@@ -170,7 +199,9 @@ public class RemoteInterpreterServer extends Thread
       this.port = intpEventServerPort;
     }
     this.isTest = isTest;
+    this.terminalLaunchReceipt = terminalLaunchReceipt;
     this.interpreterGroupId = interpreterGroupId;
+    this.interpreterRegistrationKey = interpreterRegistrationKey;
   }
 
   @Override
@@ -221,6 +252,14 @@ public class RemoteInterpreterServer extends Thread
 
   @Override
   public void shutdown() throws InterpreterRPCException, TException {
+    closeTerminalInterpretersBeforeShutdown();
+    try {
+      TerminalProcessBootstrap.writeShutdownReceiptFromEnvironment(
+          terminalLaunchReceipt, terminalProtocolIdentity());
+    } catch (IOException e) {
+      throw new InterpreterRPCException(
+          "Unable to durably record terminal listener shutdown: " + e.getMessage());
+    }
     // unRegisterInterpreterProcess should be a sync operation (outside of shutdown thread),
     // otherwise it would cause data mismatch between zeppelin server & interpreter process.
     // e.g. zeppelin server start a new interpreter process, while previous interpreter process
@@ -244,6 +283,30 @@ public class RemoteInterpreterServer extends Thread
 
     Thread shutDownThread = new ShutdownThread(ShutdownThread.CAUSE_SHUTDOWN_CALL);
     shutDownThread.start();
+  }
+
+  private void closeTerminalInterpretersBeforeShutdown() throws InterpreterRPCException {
+    if (interpreterGroup == null) {
+      return;
+    }
+    synchronized (interpreterGroup) {
+      for (List<Interpreter> session : interpreterGroup.values()) {
+        for (Interpreter interpreter : session) {
+          if (!"org.apache.zeppelin.shell.TerminalInterpreter".equals(
+              interpreter.getClassName())
+              || terminalsClosedBeforeShutdown.contains(interpreter)) {
+            continue;
+          }
+          try {
+            interpreter.close();
+            terminalsClosedBeforeShutdown.add(interpreter);
+          } catch (Exception e) {
+            throw new InterpreterRPCException(
+                "Unable to close terminal listener before interpreter shutdown: " + e);
+          }
+        }
+      }
+    }
   }
 
   public Properties getProperties() {
@@ -281,6 +344,8 @@ public class RemoteInterpreterServer extends Thread
     int port = Constants.ZEPPELIN_INTERPRETER_DEFAUlT_PORT;
     String portRange = ":";
     String interpreterGroupId = null;
+    String interpreterRegistrationKey = null;
+    TerminalProcessBootstrap.LaunchReceipt terminalLaunchReceipt = null;
     if (args.length > 0) {
       zeppelinServerHost = args[0];
       port = Integer.parseInt(args[1]);
@@ -288,9 +353,17 @@ public class RemoteInterpreterServer extends Thread
       if (args.length > 3) {
         portRange = args[3];
       }
+      if (args.length > 4) {
+        throw new IOException("Interpreter bootstrap arguments are not accepted");
+      }
+      interpreterRegistrationKey =
+          TerminalProcessBootstrap.consumeRegistrationKeyFromEnvironment();
+      terminalLaunchReceipt = TerminalProcessBootstrap.writeLaunchReceiptFromEnvironment();
     }
     RemoteInterpreterServer remoteInterpreterServer =
-        new RemoteInterpreterServer(zeppelinServerHost, port, interpreterGroupId, portRange);
+        new RemoteInterpreterServer(
+            zeppelinServerHost, port, portRange, interpreterGroupId, false,
+            interpreterRegistrationKey, terminalLaunchReceipt);
     remoteInterpreterServer.start();
 
     /*
@@ -593,14 +666,22 @@ public class RemoteInterpreterServer extends Thread
         }
       }
       if (!Thread.currentThread().isInterrupted()) {
-        RegisterInfo registerInfo = new RegisterInfo(host, port, interpreterGroupId);
+        String registrationIdentity = interpreterGroupId;
+        if (interpreterRegistrationKey != null) {
+          String proof = SessionProof.createInterpreterRegistrationProof(
+              interpreterRegistrationKey, interpreterGroupId, host, port);
+          registrationIdentity = SessionProof.authenticatedInterpreterGroupId(
+              interpreterGroupId, proof);
+          interpreterRegistrationKey = null;
+        }
+        RegisterInfo registerInfo = new RegisterInfo(host, port, registrationIdentity);
         try {
           intpEventClient = new RemoteInterpreterEventClient(intpEventServerHost, intpEventServerPort, 10);
           LOGGER.info("Registering interpreter process");
           intpEventClient.registerInterpreterProcess(registerInfo);
           LOGGER.info("Registered interpreter process");
         } catch (Exception e) {
-          LOGGER.error("Error while registering interpreter: {}, cause: {}", registerInfo, e);
+          LOGGER.error("Error while registering interpreter process", e);
           try {
             shutdown();
           } catch (Exception e1) {
@@ -643,6 +724,9 @@ public class RemoteInterpreterServer extends Thread
         synchronized (interpreterGroup) {
           for (List<Interpreter> session : interpreterGroup.values()) {
             for (Interpreter interpreter : session) {
+              if (terminalsClosedBeforeShutdown.contains(interpreter)) {
+                continue;
+              }
               try {
                 interpreter.close();
               } catch (InterpreterException e) {
@@ -888,6 +972,19 @@ public class RemoteInterpreterServer extends Thread
           throws InterpreterRPCException, TException {
     LOGGER.info("cancel {} {}", className, interpreterContext.getParagraphId());
     Interpreter intp = getInterpreter(sessionId, className);
+    if (AuthenticationInfo.TERMINAL_REVOCATION_VERSION.equals(
+            interpreterContext.getLocalProperties().get(
+                AuthenticationInfo.TERMINAL_REVOCATION_LOCAL_PROPERTY))
+        || AuthenticationInfo.TERMINAL_LEASE_VERSION.equals(
+            interpreterContext.getLocalProperties().get(
+                AuthenticationInfo.TERMINAL_LEASE_RENEWAL_LOCAL_PROPERTY))) {
+      try {
+        intp.cancel(convert(interpreterContext, null));
+        return;
+      } catch (InterpreterException e) {
+        throw new InterpreterRPCException(e.toString());
+      }
+    }
     String jobId = interpreterContext.getParagraphId();
     Job<?> job = intp.getScheduler().getJob(jobId);
 
@@ -1039,6 +1136,12 @@ public class RemoteInterpreterServer extends Thread
   public String getStatus(String sessionId, String jobId)
           throws InterpreterRPCException, TException{
 
+    if (AuthenticationInfo.TERMINAL_PROTOCOL_STATUS_SESSION.equals(sessionId)
+        && AuthenticationInfo.TERMINAL_PROTOCOL_STATUS_JOB.equals(jobId)) {
+      return AuthenticationInfo.TERMINAL_PROTOCOL_VERSION + ":"
+          + terminalProtocolProcessIdentity;
+    }
+
     lifecycleManager.onInterpreterUse(interpreterGroupId);
     if (interpreterGroup == null) {
       return Status.UNKNOWN.name();
@@ -1061,6 +1164,11 @@ public class RemoteInterpreterServer extends Thread
       }
     }
     return Status.UNKNOWN.name();
+  }
+
+  private String terminalProtocolIdentity() {
+    return AuthenticationInfo.TERMINAL_PROTOCOL_VERSION + ":"
+        + terminalProtocolProcessIdentity;
   }
 
   /**

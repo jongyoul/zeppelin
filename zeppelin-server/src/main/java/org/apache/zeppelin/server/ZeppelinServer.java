@@ -45,9 +45,14 @@ import java.net.MalformedURLException;
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.util.Base64;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.EnumSet;
 import jakarta.inject.Singleton;
@@ -59,7 +64,13 @@ import jakarta.websocket.server.ServerEndpointConfig;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shiro.web.env.EnvironmentLoaderListener;
+import org.apache.shiro.web.env.WebEnvironment;
 import org.apache.shiro.web.servlet.ShiroFilter;
+import org.apache.shiro.web.util.WebUtils;
+import org.apache.shiro.mgt.DefaultSecurityManager;
+import org.apache.shiro.session.SessionListener;
+import org.apache.shiro.session.mgt.AbstractNativeSessionManager;
+import org.apache.shiro.session.mgt.SessionManager;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.conf.ZeppelinConfiguration.ConfVars;
 import org.apache.zeppelin.conf.ZeppelinConfiguration.DEFAULT_UI;
@@ -266,6 +277,7 @@ public class ZeppelinServer implements AutoCloseable {
      */
     try {
       jettyWebServer.start(); // Instantiates ZeppelinServer
+      registerTerminalSessionListeners(notebook, newUiWebApp, classicUiWebApp);
     } catch (Exception e) {
       LOGGER.error("Error while running jettyServer", e);
       shutdown(-1);
@@ -299,6 +311,53 @@ public class ZeppelinServer implements AutoCloseable {
         Thread.currentThread().interrupt();
       }
     }
+  }
+
+  private void registerTerminalSessionListeners(
+      Notebook notebook, WebAppContext... webAppContexts) {
+    if (!zConf.isAuthenticationEnabled()) {
+      return;
+    }
+    TerminalSessionListener listener = new TerminalSessionListener(notebook);
+    Set<Object> registered = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (WebAppContext webAppContext : webAppContexts) {
+      WebEnvironment environment =
+          WebUtils.getRequiredWebEnvironment(webAppContext.getServletContext());
+      org.apache.shiro.mgt.SecurityManager securityManager =
+          environment.getWebSecurityManager();
+      if (registered.add(securityManager)) {
+        registerTerminalSessionListener(securityManager, listener);
+      }
+    }
+  }
+
+  static void registerTerminalSessionListener(
+      org.apache.shiro.mgt.SecurityManager securityManager, SessionListener listener) {
+    if (securityManager instanceof TerminalSessionListenerRegistrar) {
+      ((TerminalSessionListenerRegistrar) securityManager)
+          .registerTerminalSessionListener(listener);
+      return;
+    }
+    if (!(securityManager instanceof DefaultSecurityManager)) {
+      throw new IllegalStateException(
+          "Terminal revocation requires a Shiro session-listener adapter");
+    }
+    SessionManager sessionManager = ((DefaultSecurityManager) securityManager).getSessionManager();
+    if (sessionManager instanceof TerminalSessionListenerRegistrar) {
+      ((TerminalSessionListenerRegistrar) sessionManager)
+          .registerTerminalSessionListener(listener);
+      return;
+    }
+    if (!(sessionManager instanceof AbstractNativeSessionManager)) {
+      throw new IllegalStateException(
+          "Terminal revocation requires a Shiro native session manager or adapter");
+    }
+    AbstractNativeSessionManager nativeSessionManager =
+        (AbstractNativeSessionManager) sessionManager;
+    Collection<SessionListener> listeners =
+        new ArrayList<>(nativeSessionManager.getSessionListeners());
+    listeners.add(listener);
+    nativeSessionManager.setSessionListeners(listeners);
   }
 
   public static void main(String[] args) throws Exception {

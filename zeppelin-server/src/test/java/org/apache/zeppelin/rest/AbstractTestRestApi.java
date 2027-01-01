@@ -201,6 +201,14 @@ public abstract class AbstractTestRestApi {
     return response;
   }
 
+  protected CloseableHttpResponse httpPostWithSession(
+      String path, String request, String sessionId) throws IOException {
+    HttpPost httpPost = new HttpPost(getUrlToTest(zConf) + path);
+    httpPost.setEntity(new StringEntity(request, ContentType.APPLICATION_JSON));
+    httpPost.setHeader("Cookie", "JSESSIONID=" + sessionId);
+    return getHttpClient().execute(httpPost);
+  }
+
   public CloseableHttpResponse httpPut(String path, String body)
       throws IOException {
     return httpPut(path, body, StringUtils.EMPTY, StringUtils.EMPTY);
@@ -220,7 +228,7 @@ public abstract class AbstractTestRestApi {
     return response;
   }
 
-  private String getCookie(String user, String password)
+  protected String getCookie(String user, String password)
       throws IOException {
     HttpPost httpPost = new HttpPost(getUrlToTest(zConf) + "/login");
     httpPost.addHeader("Origin", getUrlToTest(zConf));

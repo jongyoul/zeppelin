@@ -35,12 +35,39 @@ import com.google.gson.Gson;
  *
  */
 public class AuthenticationInfo implements JsonSerializable {
+  public static final String TERMINAL_REVOCATION_LOCAL_PROPERTY =
+      "zeppelin.terminal.execution.revoke";
+  public static final String TERMINAL_REVOCATION_VERSION = "1";
+  public static final String TERMINAL_LEASE_RENEWAL_LOCAL_PROPERTY =
+      "zeppelin.terminal.execution.lease.renew";
+  public static final String TERMINAL_LEASE_VERSION = "1";
+  public static final String TERMINAL_PROTOCOL_VERSION = "terminal-auth-v2";
+  public static final String TERMINAL_PROTOCOL_PROBE =
+      "zeppelin-internal-terminal-capability-probe-v2";
+  public static final String TERMINAL_PROTOCOL_PROBE_META =
+      "zeppelin-internal-terminal-capability-ack";
+  public static final String TERMINAL_PROTOCOL_STATUS_SESSION =
+      "zeppelin-internal-terminal-protocol";
+  public static final String TERMINAL_PROTOCOL_STATUS_JOB =
+      "zeppelin-internal-terminal-process-identity";
   private static final Logger LOGGER = LoggerFactory.getLogger(AuthenticationInfo.class);
   private static final Gson GSON = new Gson();
 
   String user;
   Set<String> roles;
   String ticket;
+  String executionProofKey;
+  boolean terminalPersonalizedExecution;
+  String terminalAuthorizationId;
+  String terminalExecutionGeneration;
+  String terminalSessionGeneration;
+  String terminalInterpreterProcessId;
+  String terminalInterpreterSessionId;
+  String terminalInterpreterProtocolId;
+  String terminalServerGeneration;
+  String terminalRoleFingerprint;
+  String terminalControlLeaseKey;
+  long terminalControlLeaseSequence;
   UserCredentials userCredentials;
   public static final AuthenticationInfo ANONYMOUS = new AuthenticationInfo("anonymous", new HashSet<>(),
       "anonymous");
@@ -107,6 +134,102 @@ public class AuthenticationInfo implements JsonSerializable {
 
   public void setTicket(String ticket) {
     this.ticket = ticket;
+  }
+
+  public String getExecutionProofKey() {
+    return executionProofKey;
+  }
+
+  public void setExecutionProofKey(String executionProofKey) {
+    this.executionProofKey = executionProofKey;
+  }
+
+  public boolean isTerminalPersonalizedExecution() {
+    return terminalPersonalizedExecution;
+  }
+
+  public void setTerminalPersonalizedExecution(boolean terminalPersonalizedExecution) {
+    this.terminalPersonalizedExecution = terminalPersonalizedExecution;
+  }
+
+  public String getTerminalAuthorizationId() {
+    return terminalAuthorizationId;
+  }
+
+  public void setTerminalAuthorizationId(String value) {
+    terminalAuthorizationId = value;
+  }
+
+  public String getTerminalExecutionGeneration() {
+    return terminalExecutionGeneration;
+  }
+
+  public void setTerminalExecutionGeneration(String value) {
+    terminalExecutionGeneration = value;
+  }
+
+  public String getTerminalSessionGeneration() {
+    return terminalSessionGeneration;
+  }
+
+  public void setTerminalSessionGeneration(String value) {
+    terminalSessionGeneration = value;
+  }
+
+  public String getTerminalInterpreterProcessId() {
+    return terminalInterpreterProcessId;
+  }
+
+  public void setTerminalInterpreterProcessId(String value) {
+    terminalInterpreterProcessId = value;
+  }
+
+  public String getTerminalInterpreterSessionId() {
+    return terminalInterpreterSessionId;
+  }
+
+  public void setTerminalInterpreterSessionId(String value) {
+    terminalInterpreterSessionId = value;
+  }
+
+  public String getTerminalInterpreterProtocolId() {
+    return terminalInterpreterProtocolId;
+  }
+
+  public void setTerminalInterpreterProtocolId(String value) {
+    terminalInterpreterProtocolId = value;
+  }
+
+  public String getTerminalServerGeneration() {
+    return terminalServerGeneration;
+  }
+
+  public void setTerminalServerGeneration(String value) {
+    terminalServerGeneration = value;
+  }
+
+  public String getTerminalRoleFingerprint() {
+    return terminalRoleFingerprint;
+  }
+
+  public void setTerminalRoleFingerprint(String value) {
+    terminalRoleFingerprint = value;
+  }
+
+  public String getTerminalControlLeaseKey() {
+    return terminalControlLeaseKey;
+  }
+
+  public void setTerminalControlLeaseKey(String value) {
+    terminalControlLeaseKey = value;
+  }
+
+  public long getTerminalControlLeaseSequence() {
+    return terminalControlLeaseSequence;
+  }
+
+  public void setTerminalControlLeaseSequence(long value) {
+    terminalControlLeaseSequence = value;
   }
 
   public UserCredentials getUserCredentials() {

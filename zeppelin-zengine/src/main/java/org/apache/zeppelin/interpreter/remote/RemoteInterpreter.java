@@ -41,6 +41,8 @@ import org.apache.zeppelin.scheduler.Job;
 import org.apache.zeppelin.scheduler.RemoteScheduler;
 import org.apache.zeppelin.scheduler.Scheduler;
 import org.apache.zeppelin.scheduler.SchedulerFactory;
+import org.apache.zeppelin.user.AuthenticationInfo;
+import org.apache.zeppelin.user.SessionProof;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -206,6 +208,16 @@ public class RemoteInterpreter extends Interpreter {
       return new InterpreterResult(InterpreterResult.Code.ERROR,
               "Interpreter process is not running\n" + interpreterProcess.getErrorMessage());
     }
+    AuthenticationInfo authenticationInfo = context.getAuthenticationInfo();
+    if ("org.apache.zeppelin.shell.TerminalInterpreter".equals(className)) {
+      if (authenticationInfo == null) {
+        rejectTerminalProtocol(interpreterProcess, null);
+      }
+      authenticationInfo.setTerminalInterpreterProcessId(
+          interpreterProcess.getProcessIdentity());
+      authenticationInfo.setTerminalInterpreterSessionId(sessionId);
+      verifyTerminalProtocolCapability(interpreterProcess, context);
+    }
     return interpreterProcess.callRemoteFunction(client -> {
           RemoteInterpreterResult remoteResult = client.interpret(
               sessionId, className, st, convert(context));
@@ -242,8 +254,87 @@ public class RemoteInterpreter extends Interpreter {
 
   }
 
+  @VisibleForTesting
+  void verifyTerminalProtocolCapability(
+      RemoteInterpreterProcess targetProcess, InterpreterContext context)
+      throws InterpreterException {
+    if (!targetProcess.isAuthenticatedRegistrationComplete()) {
+      rejectTerminalProtocol(targetProcess, null);
+      return;
+    }
+    AuthenticationInfo authenticationInfo = context.getAuthenticationInfo();
+    String protocolIdentity;
+    try {
+      protocolIdentity = targetProcess.queryTerminalProtocolIdentity();
+    } catch (RuntimeException e) {
+      rejectTerminalProtocol(targetProcess, e);
+      return;
+    }
+    if (StringUtils.isEmpty(protocolIdentity)
+        || !protocolIdentity.startsWith(AuthenticationInfo.TERMINAL_PROTOCOL_VERSION + ":")) {
+      rejectTerminalProtocol(targetProcess, null);
+      return;
+    }
+    authenticationInfo.setTerminalInterpreterProtocolId(protocolIdentity);
+    List<InterpreterCompletion> acknowledgments;
+    try {
+      acknowledgments = targetProcess.callRemoteFunction(client -> client.completion(
+          sessionId,
+          className,
+          AuthenticationInfo.TERMINAL_PROTOCOL_PROBE,
+          0,
+          convert(context)));
+    } catch (RuntimeException e) {
+      rejectTerminalProtocol(targetProcess, e);
+      return;
+    }
+    boolean verified = acknowledgments != null && acknowledgments.size() == 1;
+    if (verified) {
+      InterpreterCompletion acknowledgment = acknowledgments.get(0);
+      verified = AuthenticationInfo.TERMINAL_PROTOCOL_VERSION.equals(
+              acknowledgment.getName())
+          && AuthenticationInfo.TERMINAL_PROTOCOL_PROBE_META.equals(
+              acknowledgment.getMeta())
+          && SessionProof.verifiesTerminalProtocolAck(
+              acknowledgment.getValue(), authenticationInfo,
+              context.getNoteId(), context.getParagraphId());
+    }
+    if (!verified) {
+      rejectTerminalProtocol(targetProcess, null);
+      return;
+    }
+    targetProcess.markTerminalProtocolVerified(protocolIdentity);
+    if (!getInterpreterGroup().persistTerminalProtocolCapability(targetProcess)) {
+      rejectTerminalProtocol(targetProcess, null);
+    }
+  }
+
+  private void rejectTerminalProtocol(
+      RemoteInterpreterProcess targetProcess, RuntimeException cause)
+      throws InterpreterException {
+    boolean stopped = getInterpreterGroup().stopInterpreterProcess(targetProcess);
+    synchronized (this) {
+      if (stopped && interpreterProcess == targetProcess) {
+        interpreterProcess = null;
+        isOpened = false;
+        isCreated = false;
+      }
+    }
+    String message = stopped
+        ? "Terminal interpreter does not support the required authorization protocol"
+        : "Terminal interpreter capability is unknown and the process could not be stopped";
+    if (cause == null) {
+      throw new InterpreterException(message);
+    }
+    throw new InterpreterException(message, cause);
+  }
+
   @Override
   public void cancel(final InterpreterContext context) throws InterpreterException {
+    if (isTerminalControlRequest(context)) {
+      revokeTerminalExecution(context);
+      return;
+    }
     if (!isOpened) {
       LOGGER.warn("Cancel is called when RemoterInterpreter is not opened for {}", className);
       return;
@@ -258,6 +349,64 @@ public class RemoteInterpreter extends Interpreter {
       client.cancel(sessionId, className, convert(context));
       return null;
     });
+  }
+
+  private boolean isTerminalControlRequest(InterpreterContext context) {
+    return AuthenticationInfo.TERMINAL_REVOCATION_VERSION.equals(
+            context.getLocalProperties().get(
+                AuthenticationInfo.TERMINAL_REVOCATION_LOCAL_PROPERTY))
+        || AuthenticationInfo.TERMINAL_LEASE_VERSION.equals(
+            context.getLocalProperties().get(
+                AuthenticationInfo.TERMINAL_LEASE_RENEWAL_LOCAL_PROPERTY));
+  }
+
+  public synchronized boolean isTerminalExecutionCurrent(AuthenticationInfo authenticationInfo) {
+    return authenticationInfo != null
+        && interpreterProcess != null
+        && interpreterProcess.isRunning()
+        && authenticationInfo.getTerminalInterpreterProcessId() != null
+        && authenticationInfo.getTerminalInterpreterProcessId().equals(
+            interpreterProcess.getProcessIdentity())
+        && sessionId.equals(authenticationInfo.getTerminalInterpreterSessionId())
+        && authenticationInfo.getTerminalInterpreterProtocolId() != null
+        && authenticationInfo.getTerminalInterpreterProtocolId().equals(
+            interpreterProcess.getVerifiedTerminalProtocolIdentity());
+  }
+
+  private void revokeTerminalExecution(InterpreterContext context) throws InterpreterException {
+    AuthenticationInfo authenticationInfo = context.getAuthenticationInfo();
+    RemoteInterpreterProcess targetProcess;
+    synchronized (this) {
+      targetProcess = interpreterProcess;
+    }
+    if (authenticationInfo == null || targetProcess == null
+        || !targetProcess.getProcessIdentity().equals(
+            authenticationInfo.getTerminalInterpreterProcessId())
+        || !sessionId.equals(authenticationInfo.getTerminalInterpreterSessionId())) {
+      return;
+    }
+    try {
+      targetProcess.callRemoteFunction(client -> {
+        client.cancel(sessionId, className, convert(context));
+        return null;
+      });
+    } catch (RuntimeException e) {
+      boolean stopped = getInterpreterGroup().stopInterpreterProcess(targetProcess);
+      synchronized (this) {
+        if (interpreterProcess == targetProcess) {
+          interpreterProcess = null;
+          isOpened = false;
+          isCreated = false;
+        }
+      }
+      if (!stopped || targetProcess.isRunning()) {
+        throw new InterpreterException(
+            "Terminal revocation transport failed and the interpreter process is still running",
+            e);
+      }
+      LOGGER.warn(
+          "Stopped interpreter process after terminal revocation transport failure", e);
+    }
   }
 
   @Override

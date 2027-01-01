@@ -104,7 +104,10 @@ public class Notebook {
       {
     this.zConf = zConf;
     this.authorizationService = authorizationService;
+    LiveTerminalExecutionRegistry.instance.configure(authorizationService);
     this.noteManager = noteManager;
+    this.noteManager.setNoteEvictionListener(
+        LiveTerminalExecutionRegistry.instance::revokeEvictedNote);
     this.notebookRepo = notebookRepo;
     this.replFactory = replFactory;
     this.interpreterSettingManager = interpreterSettingManager;
@@ -427,6 +430,7 @@ public class Notebook {
 
   private void removeNote(Note note, AuthenticationInfo subject) throws IOException {
     LOGGER.info("Remove note: {}", note.getId());
+    LiveTerminalExecutionRegistry.instance.revokeNote(note);
     // Set Remove to true to cancel saving this note
     note.setRemoved(true);
     noteManager.removeNote(note.getId(), subject);
@@ -436,6 +440,7 @@ public class Notebook {
 
   public void removeCorruptedNote(String noteId, AuthenticationInfo subject) throws IOException {
     LOGGER.info("Remove corrupted note: {}", noteId);
+    LiveTerminalExecutionRegistry.instance.revokeNote(noteId);
     noteManager.removeNote(noteId, subject);
     authorizationService.removeNoteAuth(noteId);
   }
@@ -454,6 +459,10 @@ public class Notebook {
         }
         return null;
     });
+  }
+
+  public void revokeTerminalExecutions(String principal, String ticket) throws IOException {
+    LiveTerminalExecutionRegistry.instance.revokeSession(principal, ticket);
   }
 
   /**
@@ -483,6 +492,14 @@ public class Notebook {
    * @throws IOException when fail to get it from {@link NotebookRepo}
    */
   public <T> T processNote(String noteId, boolean reload, NoteProcessor<T> noteProcessor) throws IOException {
+    if (reload) {
+      noteManager.processNote(noteId, false, currentNote -> {
+        if (currentNote != null) {
+          LiveTerminalExecutionRegistry.instance.revokeNote(currentNote);
+        }
+        return null;
+      });
+    }
     return noteManager.processNote(noteId, reload, note -> {
       if (note == null) {
         return noteProcessor.process(note);
@@ -552,6 +569,18 @@ public class Notebook {
 
   public void removeFolder(String folderPath, AuthenticationInfo subject) throws IOException {
     LOGGER.info("Remove folder {}", folderPath);
+    String folderPrefix = folderPath.endsWith("/") ? folderPath : folderPath + "/";
+    for (NoteInfo noteInfo : getNotesInfo()) {
+      if (noteInfo.getPath().equals(folderPath)
+          || noteInfo.getPath().startsWith(folderPrefix)) {
+        processNote(noteInfo.getId(), note -> {
+          if (note != null) {
+            LiveTerminalExecutionRegistry.instance.revokeNote(note);
+          }
+          return null;
+        });
+      }
+    }
     // TODO(zjffdu) NotebookRepo.remove is called twice here
     List<NoteInfo> noteInfos = noteManager.removeFolder(folderPath, subject);
     for (NoteInfo noteInfo : noteInfos) {

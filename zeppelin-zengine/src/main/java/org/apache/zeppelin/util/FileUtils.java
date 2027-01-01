@@ -24,11 +24,15 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.Set;
 
@@ -57,8 +61,12 @@ public class FileUtils {
     }
     try {
       file.getParentFile().mkdirs();
+      // A plain replace is not atomic, so two writers moving their own temp file onto the
+      // same destination can make one of them fail with NoSuchFileException and leave its
+      // temp file behind. The temp file is created in the destination directory, so this
+      // move never crosses file systems and the atomic move is always supported.
       Files.move(tempFile.toPath(), destinationFilePath,
-              StandardCopyOption.REPLACE_EXISTING); //StandardCopyOption.ATOMIC_MOVE);
+              StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     } catch (IOException iox) {
       if (!tempFile.delete()) {
         tempFile.deleteOnExit();
@@ -69,6 +77,47 @@ public class FileUtils {
 
   public static void atomicWriteToFile(String content, File file) throws IOException {
     atomicWriteToFile(content, file, null);
+  }
+
+  /**
+   * Writes security lifecycle state using a unique temporary file, file fsync, atomic replacement,
+   * and directory fsync. Filesystems that cannot provide these guarantees are rejected.
+   */
+  public static void atomicDurableWriteToFile(String content, File file) throws IOException {
+    Path destination = file.getCanonicalFile().toPath();
+    Path directory = destination.getParent();
+    Files.createDirectories(directory);
+    Path temporary = Files.createTempFile(directory, file.getName() + ".", ".tmp");
+    boolean moved = false;
+    try {
+      byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+      try (FileChannel channel = FileChannel.open(
+          temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes);
+        while (buffer.hasRemaining()) {
+          channel.write(buffer);
+        }
+        channel.force(true);
+      }
+      try {
+        Files.move(temporary, destination,
+            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+      } catch (AtomicMoveNotSupportedException e) {
+        throw new IOException("Terminal supervision requires atomic file replacement", e);
+      }
+      moved = true;
+      fsyncDirectory(directory);
+    } finally {
+      if (!moved) {
+        Files.deleteIfExists(temporary);
+      }
+    }
+  }
+
+  public static void fsyncDirectory(Path directory) throws IOException {
+    try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
+      channel.force(true);
+    }
   }
 
   public static String readFromFile(File file) throws IOException {

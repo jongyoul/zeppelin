@@ -22,6 +22,8 @@ import com.google.common.io.Resources;
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import com.hubspot.jinjava.Jinjava;
+import org.apache.commons.exec.CommandLine;
+import org.apache.commons.exec.DefaultExecutor;
 import org.apache.commons.io.Charsets;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.zeppelin.interpreter.ZeppelinContext;
@@ -34,14 +36,21 @@ import org.apache.zeppelin.interpreter.remote.RemoteInterpreterUtils;
 import org.apache.zeppelin.interpreter.thrift.InterpreterCompletion;
 import org.apache.zeppelin.scheduler.Scheduler;
 import org.apache.zeppelin.scheduler.SchedulerFactory;
+import org.apache.zeppelin.shell.terminal.TerminalAuthorizationRegistry;
+import org.apache.zeppelin.shell.terminal.TerminalExecutionIdentity;
 import org.apache.zeppelin.shell.terminal.TerminalManager;
 import org.apache.zeppelin.shell.terminal.TerminalThread;
+import org.apache.zeppelin.user.AuthenticationInfo;
+import org.apache.zeppelin.user.SessionProof;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -87,14 +96,13 @@ public class TerminalInterpreter extends KerberosInterpreter {
   }
 
   @Override
-  public void close() {
-    intpContext.getAngularObjectRegistry().add(TERMINAL_SOCKET_STATUS, TERMINAL_SOCKET_CLOSE,
-        intpContext.getNoteId(), intpContext.getParagraphId());
-    if (null != terminalThread) {
-      TerminalManager.getInstance().cleanIntpContext(intpContext.getNoteId());
-      terminalThread.stopRunning();
-    }
+  public synchronized void close() {
+    boolean terminalStopped = stopTerminalThread();
     super.close();
+    if (!terminalStopped) {
+      throw new IllegalStateException(
+          "Unable to stop terminal server; retry interpreter shutdown");
+    }
   }
 
   @Override
@@ -103,9 +111,23 @@ public class TerminalInterpreter extends KerberosInterpreter {
   }
 
   @Override
-  public InterpreterResult internalInterpret(String cmd, InterpreterContext context) {
+  public synchronized InterpreterResult internalInterpret(String cmd, InterpreterContext context) {
+    if (context.getAuthenticationInfo() == null
+        || StringUtils.isEmpty(context.getAuthenticationInfo().getUser())
+        || StringUtils.isEmpty(context.getAuthenticationInfo().getExecutionProofKey())
+        || !TerminalExecutionIdentity.from(
+            context.getNoteId(), context.getParagraphId(),
+            context.getAuthenticationInfo()).isComplete()) {
+      return new InterpreterResult(Code.ERROR, "Terminal session authentication is unavailable");
+    }
     this.intpContext = context;
-    TerminalManager.getInstance().setInterpreterContext(context);
+
+    if (terminalThread != null
+        && (terminalThread.isStopRequested() || !terminalThread.isRunning())
+        && !stopTerminalThread()) {
+      return new InterpreterResult(
+          Code.ERROR, "Unable to stop the previous terminal server; retry the paragraph");
+    }
 
     if (null == terminalThread) {
       try {
@@ -121,18 +143,34 @@ public class TerminalInterpreter extends KerberosInterpreter {
         return new InterpreterResult(Code.ERROR, e.getMessage());
       }
 
-      for (int i = 0; i < 10 && !terminalThread.isRunning(); i++) {
-        try {
-          LOGGER.info("loop = " + i);
-          Thread.sleep(500);
-        } catch (InterruptedException e) {
-          LOGGER.error(e.getMessage(), e);
-        }
+      boolean started = false;
+      try {
+        started = terminalThread.awaitStartup();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
       }
-
-      if (!terminalThread.isRunning()) {
-        LOGGER.error("Terminal interpreter can not running!");
+      if (!started) {
+        boolean stopped = stopTerminalThread();
+        return new InterpreterResult(
+            Code.ERROR, stopped
+                ? "Unable to start terminal server"
+                : "Unable to stop the failed terminal server; retry the paragraph");
       }
+    }
+    TerminalAuthorizationRegistry authorizationRegistry =
+        terminalThread.getAuthorizationRegistry();
+    TerminalExecutionIdentity executionIdentity = TerminalExecutionIdentity.from(
+        context.getNoteId(), context.getParagraphId(), context.getAuthenticationInfo());
+    boolean personalizedExecution =
+        context.getAuthenticationInfo().isTerminalPersonalizedExecution();
+    String terminalChallenge = authorizationRegistry.issue(
+        executionIdentity, context.getAuthenticationInfo().getExecutionProofKey(),
+        personalizedExecution);
+    String terminalStatusName = TerminalAuthorizationRegistry.terminalStatusName(
+        terminalChallenge);
+    if (!TerminalManager.getInstance().setInterpreterContext(
+        authorizationRegistry, context, executionIdentity, terminalStatusName)) {
+      return new InterpreterResult(Code.ERROR, "Terminal server is shutting down");
     }
     setParagraphConfig();
     Properties properties = getProperties();
@@ -141,13 +179,32 @@ public class TerminalInterpreter extends KerberosInterpreter {
       mapIpMapping = gson.fromJson(strIpMapping, new TypeToken<Map<String, String>>(){}.getType());
     }
 
-    createTerminalDashboard(context.getNoteId(), context.getParagraphId(),
-        terminalHostIp, terminalPort);
+    createTerminalDashboard(
+        context, terminalHostIp, terminalPort, terminalChallenge, terminalStatusName);
 
     return new InterpreterResult(Code.SUCCESS);
   }
 
-  public void createTerminalDashboard(String noteId, String paragraphId, String hostIp, int port) {
+  private boolean stopTerminalThread() {
+    if (terminalThread == null) {
+      return true;
+    }
+    TerminalAuthorizationRegistry authorizationRegistry =
+        terminalThread.getAuthorizationRegistry();
+    authorizationRegistry.close();
+    boolean stopped = terminalThread.stopRunningAndWait();
+    TerminalManager manager = TerminalManager.getInstance();
+    manager.cleanTerminalServices(authorizationRegistry);
+    manager.cleanInterpreterContexts(authorizationRegistry);
+    if (stopped) {
+      terminalThread = null;
+    }
+    return stopped;
+  }
+
+  private void createTerminalDashboard(
+      InterpreterContext context, String hostIp, int port, String challenge,
+      String terminalStatusName) {
     String hostName = "";
     URL urlTemplate = Resources.getResource("ui_templates/terminal-dashboard.jinja");
     String template = null;
@@ -169,17 +226,20 @@ public class TerminalInterpreter extends KerberosInterpreter {
     Jinjava jinjava = new Jinjava();
     HashMap<String, Object> jinjaParams = new HashMap();
     Date now = new Date();
-    String terminalServerUrl = generateOrigin(hostIp, port) +
-        "?noteId=" + noteId + "&paragraphId=" + paragraphId + "&t=" + now.getTime();
+    String terminalServerUrl = generateOrigin(hostIp, port)
+        + "?t=" + now.getTime()
+        + "#noteId=" + encodeFragmentValue(context.getNoteId())
+        + "&paragraphId=" + encodeFragmentValue(context.getParagraphId())
+        + "&challenge=" + encodeFragmentValue(challenge);
     jinjaParams.put("HOST_NAME", hostName);
     jinjaParams.put("HOST_IP", hostIp);
     jinjaParams.put("TERMINAL_SERVER_URL", terminalServerUrl);
+    jinjaParams.put("TERMINAL_STATUS_NAME", terminalStatusName);
     String terminalDashboardTemplate = jinjava.render(template, jinjaParams);
 
-    LOGGER.info(terminalDashboardTemplate);
     try {
-      intpContext.out.setType(InterpreterResult.Type.ANGULAR);
-      InterpreterResultMessageOutput outputUI = intpContext.out.getOutputAt(0);
+      context.out.setType(InterpreterResult.Type.ANGULAR);
+      InterpreterResultMessageOutput outputUI = context.out.getOutputAt(0);
       outputUI.clear();
       outputUI.write(terminalDashboardTemplate);
       outputUI.flush();
@@ -188,12 +248,50 @@ public class TerminalInterpreter extends KerberosInterpreter {
     }
   }
 
+  /**
+   * @deprecated a dashboard without an execution-bound challenge cannot be authorized safely
+   */
+  @Deprecated
+  public void createTerminalDashboard(
+      String noteId, String paragraphId, String hostIp, int port) {
+    throw new UnsupportedOperationException(
+        "Terminal dashboards require an execution-bound authorization challenge");
+  }
+
   private String generateOrigin(String hostIp, int port) {
     return "http://" + hostIp + ":" + port;
   }
 
+  private String encodeFragmentValue(String value) {
+    return URLEncoder.encode(value, StandardCharsets.UTF_8);
+  }
+
   @Override
   public void cancel(InterpreterContext context) {
+    boolean revoke = AuthenticationInfo.TERMINAL_REVOCATION_VERSION.equals(
+        context.getLocalProperties().get(
+            AuthenticationInfo.TERMINAL_REVOCATION_LOCAL_PROPERTY));
+    boolean renewLease = AuthenticationInfo.TERMINAL_LEASE_VERSION.equals(
+        context.getLocalProperties().get(
+            AuthenticationInfo.TERMINAL_LEASE_RENEWAL_LOCAL_PROPERTY));
+    if (!revoke && !renewLease) {
+      return;
+    }
+    TerminalExecutionIdentity identity = TerminalExecutionIdentity.from(
+        context.getNoteId(), context.getParagraphId(), context.getAuthenticationInfo());
+    if (identity == null || !identity.isComplete() || terminalThread == null) {
+      return;
+    }
+    if (revoke) {
+      TerminalManager.getInstance().revokeTerminalExecution(
+          terminalThread.getAuthorizationRegistry(), identity);
+    } else {
+      AuthenticationInfo authenticationInfo = context.getAuthenticationInfo();
+      TerminalManager.getInstance().renewTerminalExecution(
+          terminalThread.getAuthorizationRegistry(), identity,
+          authenticationInfo.getTerminalControlLeaseKey(),
+          authenticationInfo.getTerminalControlLeaseSequence());
+    }
   }
 
   @Override
@@ -215,22 +313,51 @@ public class TerminalInterpreter extends KerberosInterpreter {
   @Override
   public List<InterpreterCompletion> completion(String buf, int cursor,
       InterpreterContext interpreterContext) {
-    return null;
+    if (AuthenticationInfo.TERMINAL_PROTOCOL_PROBE.equals(buf)
+        && interpreterContext != null
+        && interpreterContext.getAuthenticationInfo() != null) {
+      AuthenticationInfo authenticationInfo = interpreterContext.getAuthenticationInfo();
+      try {
+        return Collections.singletonList(new InterpreterCompletion(
+            AuthenticationInfo.TERMINAL_PROTOCOL_VERSION,
+            SessionProof.createTerminalProtocolAck(
+                authenticationInfo,
+                interpreterContext.getNoteId(),
+                interpreterContext.getParagraphId()),
+            AuthenticationInfo.TERMINAL_PROTOCOL_PROBE_META));
+      } catch (IllegalArgumentException e) {
+        LOGGER.warn("Rejected incomplete terminal capability probe", e);
+        return Collections.emptyList();
+      }
+    }
+    return Collections.emptyList();
   }
 
   @Override
   protected boolean runKerberosLogin() {
     try {
-      String kinitCommand = String.format("kinit -k -t %s %s",
-          properties.getProperty("zeppelin.shell.keytab.location"),
-          properties.getProperty("zeppelin.shell.principal"));
-
-      TerminalManager.getInstance().runCommand(kinitCommand);
+      String keytab = properties.getProperty("zeppelin.shell.keytab.location");
+      String principal = properties.getProperty("zeppelin.shell.principal");
+      if (StringUtils.isAnyBlank(keytab, principal)) {
+        LOGGER.error("Kerberos keytab and principal are required for terminal authentication");
+        return false;
+      }
+      executeKerberosLogin(keytab, principal);
       return true;
     } catch (Exception e) {
       LOGGER.error("Unable to run kinit for zeppelin", e);
     }
     return false;
+  }
+
+  @VisibleForTesting
+  protected void executeKerberosLogin(String keytab, String principal) throws IOException {
+    CommandLine commandLine = new CommandLine("kinit");
+    commandLine.addArgument("-k");
+    commandLine.addArgument("-t");
+    commandLine.addArgument(keytab, false);
+    commandLine.addArgument(principal, false);
+    new DefaultExecutor().execute(commandLine);
   }
 
   @Override
@@ -254,6 +381,6 @@ public class TerminalInterpreter extends KerberosInterpreter {
 
   @VisibleForTesting
   public boolean terminalThreadIsRunning() {
-    return terminalThread.isRunning();
+    return terminalThread != null && terminalThread.isRunning();
   }
 }

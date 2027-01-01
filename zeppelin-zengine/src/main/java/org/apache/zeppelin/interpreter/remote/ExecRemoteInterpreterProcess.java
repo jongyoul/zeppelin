@@ -18,7 +18,12 @@
 package org.apache.zeppelin.interpreter.remote;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Map;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -27,6 +32,7 @@ import org.apache.commons.exec.ExecuteException;
 import org.apache.hadoop.yarn.util.ConverterUtils;
 import org.apache.zeppelin.interpreter.YarnAppMonitor;
 import org.apache.zeppelin.interpreter.util.ProcessLauncher;
+import org.apache.zeppelin.user.SessionProof;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,6 +46,15 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
 
   private final String interpreterRunner;
   private InterpreterProcessLauncher interpreterProcessLauncher;
+  private Path bootstrapDirectory;
+  private Path registrationKeyFile;
+  private Path launchMetadataFile;
+  private Path launchReceiptFile;
+  private Path launchTransactionFile;
+  private Path launchTransactionLockFile;
+  private Path shutdownReceiptFile;
+  private String launchNonce;
+  private volatile String recoveryProcessHandle;
 
   public ExecRemoteInterpreterProcess(
       int intpEventServerPort,
@@ -57,6 +72,82 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     super(intpEventServerPort, intpEventServerHost, interpreterPortRange, intpDir, localRepoDir, env, connectTimeout,
         connectionPoolSize, interpreterSettingName, interpreterGroupId, isUserImpersonated);
     this.interpreterRunner = intpRunner;
+  }
+
+  @Override
+  public synchronized boolean prepareAuthenticatedRegistration() throws IOException {
+    if (isUserImpersonated()) {
+      // A 0600 bootstrap file owned by the server user cannot safely be handed through the
+      // configured impersonation command. Do not weaken its permissions or expose its contents.
+      return false;
+    }
+    String registrationKey = SessionProof.generateKey();
+    bootstrapDirectory = createOwnerOnlyTempDirectory();
+    registrationKeyFile = createOwnerOnlyFile(bootstrapDirectory.resolve("registration.key"));
+    Files.write(registrationKeyFile, registrationKey.getBytes(StandardCharsets.UTF_8));
+    launchMetadataFile = bootstrapDirectory.resolve("launch.metadata");
+    launchReceiptFile = bootstrapDirectory.resolve("launch.receipt");
+    launchTransactionFile = bootstrapDirectory.resolve("launch.transaction");
+    launchTransactionLockFile = createOwnerOnlyFile(
+        bootstrapDirectory.resolve("launch.transaction.lock"));
+    shutdownReceiptFile = bootstrapDirectory.resolve("shutdown.receipt");
+    launchNonce = UUID.randomUUID().toString();
+    TerminalProcessBootstrap.writeLaunchMetadata(
+        launchMetadataFile, getProcessIdentity(), launchNonce);
+    TerminalProcessBootstrap.prepareLaunchTransaction(
+        launchTransactionFile, launchTransactionLockFile, getProcessIdentity(), launchNonce);
+    getEnv().put(TerminalProcessBootstrap.REGISTRATION_KEY_FILE_ENV,
+        registrationKeyFile.toAbsolutePath().toString());
+    getEnv().put(TerminalProcessBootstrap.LAUNCH_METADATA_FILE_ENV,
+        launchMetadataFile.toAbsolutePath().toString());
+    getEnv().put(TerminalProcessBootstrap.LAUNCH_RECEIPT_FILE_ENV,
+        launchReceiptFile.toAbsolutePath().toString());
+    getEnv().put(TerminalProcessBootstrap.LAUNCH_TRANSACTION_FILE_ENV,
+        launchTransactionFile.toAbsolutePath().toString());
+    getEnv().put(TerminalProcessBootstrap.LAUNCH_TRANSACTION_LOCK_FILE_ENV,
+        launchTransactionLockFile.toAbsolutePath().toString());
+    getEnv().put(TerminalProcessBootstrap.SHUTDOWN_RECEIPT_FILE_ENV,
+        shutdownReceiptFile.toAbsolutePath().toString());
+    setRegistrationKey(registrationKey);
+    return true;
+  }
+
+  private Path createOwnerOnlyTempDirectory() throws IOException {
+    try {
+      return Files.createTempDirectory(
+          "zeppelin-interpreter-bootstrap-",
+          PosixFilePermissions.asFileAttribute(
+              PosixFilePermissions.fromString("rwx------")));
+    } catch (UnsupportedOperationException e) {
+      Path path = Files.createTempDirectory("zeppelin-interpreter-bootstrap-");
+      if (!path.toFile().setReadable(false, false)
+          || !path.toFile().setWritable(false, false)
+          || !path.toFile().setExecutable(false, false)
+          || !path.toFile().setReadable(true, true)
+          || !path.toFile().setWritable(true, true)
+          || !path.toFile().setExecutable(true, true)) {
+        Files.deleteIfExists(path);
+        throw new IOException("Unable to protect interpreter bootstrap directory");
+      }
+      return path;
+    }
+  }
+
+  private Path createOwnerOnlyFile(Path path) throws IOException {
+    try {
+      return Files.createFile(path, PosixFilePermissions.asFileAttribute(
+          PosixFilePermissions.fromString("rw-------")));
+    } catch (UnsupportedOperationException e) {
+      Files.createFile(path);
+      if (!path.toFile().setReadable(false, false)
+          || !path.toFile().setWritable(false, false)
+          || !path.toFile().setReadable(true, true)
+          || !path.toFile().setWritable(true, true)) {
+        Files.deleteIfExists(path);
+        throw new IOException("Unable to protect interpreter registration bootstrap file");
+      }
+      return path;
+    }
   }
 
   @Override
@@ -81,7 +172,6 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     cmdLine.addArgument(getLocalRepoDir(), false);
     cmdLine.addArgument("-g", false);
     cmdLine.addArgument(getInterpreterSettingName(), false);
-
     interpreterProcessLauncher = new InterpreterProcessLauncher(cmdLine, getEnv());
     interpreterProcessLauncher.launch();
     interpreterProcessLauncher.waitForReady(getConnectTimeout());
@@ -120,12 +210,19 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
   @Override
   public void processStarted(int port, String host) {
     super.processStarted(port, host);
+    captureRecoveryProcessHandle();
+    deleteRegistrationKeyFile();
+  }
+
+  @Override
+  protected void processRegistrationCommitted() {
     // for yarn cluster it may be transitioned from COMPLETED to RUNNING.
     interpreterProcessLauncher.onProcessRunning();
   }
 
   @Override
   public void stop() {
+    deleteRegistrationKeyFile();
     if (isRunning()) {
       super.stop();
       // wait for a clean shutdown
@@ -137,7 +234,108 @@ public class ExecRemoteInterpreterProcess extends RemoteInterpreterManagedProces
     } else {
       // Shutdown connection
       super.close();
+      if (recoveryProcessHandle == null && getHost() == null) {
+        deleteBootstrapFiles();
+      }
       LOGGER.warn("Try to stop a not running interpreter process of interpreter group: {}", getInterpreterGroupId());
+    }
+  }
+
+  @Override
+  public synchronized String getRecoveryProcessHandle() {
+    if (recoveryProcessHandle == null) {
+      captureRecoveryProcessHandle();
+    }
+    return recoveryProcessHandle;
+  }
+
+  @Override
+  public synchronized String getRecoveryProcessHandleSource() {
+    return launchReceiptFile == null ? null : launchReceiptFile.toAbsolutePath().toString();
+  }
+
+  @Override
+  public synchronized String getRecoveryLaunchTransactionSource() {
+    return launchTransactionFile == null
+        ? null : launchTransactionFile.toAbsolutePath().toString();
+  }
+
+  @Override
+  public synchronized String getRecoveryLaunchTransactionLockSource() {
+    return launchTransactionLockFile == null
+        ? null : launchTransactionLockFile.toAbsolutePath().toString();
+  }
+
+  @Override
+  public synchronized String getRecoveryLaunchNonce() {
+    return launchNonce;
+  }
+
+  @Override
+  public synchronized String getRecoveryShutdownReceiptSource() {
+    return shutdownReceiptFile == null ? null : shutdownReceiptFile.toAbsolutePath().toString();
+  }
+
+  @Override
+  protected void onTerminalTerminationConfirmed() {
+    deleteRegistrationKeyFile();
+    deleteBootstrapFiles();
+    interpreterProcessLauncher = null;
+  }
+
+  private synchronized void captureRecoveryProcessHandle() {
+    if (launchReceiptFile == null || launchNonce == null) {
+      return;
+    }
+    try {
+      recoveryProcessHandle = TerminalProcessBootstrap.readLaunchReceipt(
+          launchReceiptFile, getProcessIdentity(), launchNonce).getProviderHandle();
+    } catch (IOException e) {
+      LOGGER.warn("Unable to capture exact interpreter provider process identity", e);
+    }
+  }
+
+  private synchronized void deleteBootstrapFiles() {
+    if (bootstrapDirectory == null) {
+      return;
+    }
+    try {
+      deleteIfPresent(registrationKeyFile);
+      deleteIfPresent(launchMetadataFile);
+      deleteIfPresent(launchReceiptFile);
+      deleteIfPresent(launchTransactionFile);
+      deleteIfPresent(launchTransactionLockFile);
+      deleteIfPresent(shutdownReceiptFile);
+      Files.deleteIfExists(bootstrapDirectory);
+    } catch (IOException e) {
+      LOGGER.warn("Unable to remove interpreter bootstrap directory", e);
+    } finally {
+      registrationKeyFile = null;
+      launchMetadataFile = null;
+      launchReceiptFile = null;
+      launchTransactionFile = null;
+      launchTransactionLockFile = null;
+      shutdownReceiptFile = null;
+      bootstrapDirectory = null;
+    }
+  }
+
+  private void deleteIfPresent(Path path) throws IOException {
+    if (path != null) {
+      Files.deleteIfExists(path);
+    }
+  }
+
+  private synchronized void deleteRegistrationKeyFile() {
+    if (registrationKeyFile == null) {
+      return;
+    }
+    try {
+      Files.deleteIfExists(registrationKeyFile);
+    } catch (IOException e) {
+      LOGGER.warn("Unable to remove interpreter registration bootstrap file", e);
+    } finally {
+      registrationKeyFile = null;
     }
   }
 

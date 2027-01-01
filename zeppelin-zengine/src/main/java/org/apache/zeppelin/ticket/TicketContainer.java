@@ -17,41 +17,75 @@
 
 package org.apache.zeppelin.ticket;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
 import java.util.Calendar;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Very simple ticket container
- * No cleanup is done, since the same user accross different devices share the same ticket
- * The Map size is at most the number of different user names having access to a Zeppelin instance
+ * WebSocket ticket container. Authenticated Shiro sessions receive independent ticket
+ * generations, so ending one browser session cannot revoke another session for the same user.
  */
-
-
 public class TicketContainer {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(TicketContainer.class);
 
   public static final Entry ANONYMOUS_ENTRY = new Entry("anonymous", "anonymous", new HashSet<>());
 
+  @FunctionalInterface
+  public interface SessionValidator {
+    SessionState currentState();
+
+    default Object getSessionBindingKey() {
+      return null;
+    }
+  }
+
+  public static final class SessionState {
+    private final boolean current;
+    private final Set<String> roles;
+
+    public SessionState(boolean current, Set<String> roles) {
+      this.current = current;
+      this.roles = roles == null ? Collections.emptySet() : new HashSet<>(roles);
+    }
+  }
+
   public static class Entry {
     private final String ticket;
     private final String principal;
     private final Set<String> roles;
+    private final String roleFingerprint;
+    private final SessionValidator sessionValidator;
+    private final Object sessionBindingKey;
 
     // lastAccessTime still unused
     public final long lastAccessTime;
 
     Entry(String ticket, String principal, Set<String> roles) {
+      this(ticket, principal, roles, null);
+    }
+
+    Entry(
+        String ticket, String principal, Set<String> roles,
+        SessionValidator sessionValidator) {
       this.ticket = ticket;
       this.principal = principal;
-      this.roles = roles;
+      this.roles = roles == null ? Collections.emptySet() : new HashSet<>(roles);
+      this.roleFingerprint = roleFingerprint(this.roles);
+      this.sessionValidator = sessionValidator;
+      this.sessionBindingKey = sessionValidator == null
+          ? null : sessionValidator.getSessionBindingKey();
       this.lastAccessTime = Calendar.getInstance().getTimeInMillis();
     }
 
@@ -64,11 +98,26 @@ public class TicketContainer {
     }
 
     public Set<String> getRoles() {
-      return roles;
+      return Collections.unmodifiableSet(roles);
+    }
+
+    public String getRoleFingerprint() {
+      return roleFingerprint;
+    }
+
+    private boolean isCurrent() {
+      if (sessionValidator == null) {
+        return true;
+      }
+      SessionState state = sessionValidator.currentState();
+      return state != null && state.current
+          && roleFingerprint.equals(roleFingerprint(state.roles));
     }
   }
 
-  private Map<String, Entry> sessions = new ConcurrentHashMap<>();
+  private final Map<String, Map<String, Entry>> sessions = new HashMap<>();
+  private final Map<String, String> latestTickets = new HashMap<>();
+  private final Map<Object, Entry> sessionBindings = new HashMap<>();
 
   public static final TicketContainer instance = new TicketContainer();
 
@@ -81,8 +130,45 @@ public class TicketContainer {
   public boolean isValid(String principal, String ticket) {
     if ("anonymous".equals(principal) && "anonymous".equals(ticket))
       return true;
-    Entry entry = sessions.get(principal);
-    return entry != null && entry.ticket.equals(ticket);
+    Entry entry;
+    synchronized (this) {
+      entry = getTicketEntry(principal, ticket);
+    }
+    return entry != null && entry.isCurrent();
+  }
+
+  /** Create a new ticket generation for one authenticated Shiro session. */
+  public synchronized Entry createTicketEntry(String principal, Set<String> roles) {
+    return createTicketEntry(principal, roles, null);
+  }
+
+  public synchronized Entry createTicketEntry(
+      String principal, Set<String> roles, SessionValidator sessionValidator) {
+    if ("anonymous".equals(principal)) {
+      return ANONYMOUS_ENTRY;
+    }
+    Object sessionBindingKey = sessionValidator == null
+        ? null : sessionValidator.getSessionBindingKey();
+    Entry existing = sessionBindingKey == null ? null : sessionBindings.get(sessionBindingKey);
+    String requestedRoleFingerprint = roleFingerprint(
+        roles == null ? Collections.emptySet() : roles);
+    if (existing != null
+        && principal.equals(existing.principal)
+        && requestedRoleFingerprint.equals(existing.roleFingerprint)) {
+      latestTickets.put(principal, existing.ticket);
+      return existing;
+    }
+    if (existing != null) {
+      removeEntry(existing);
+    }
+    String ticket = UUID.randomUUID().toString();
+    Entry entry = new Entry(ticket, principal, roles, sessionValidator);
+    sessions.computeIfAbsent(principal, ignored -> new HashMap<>()).put(ticket, entry);
+    latestTickets.put(principal, ticket);
+    if (entry.sessionBindingKey != null) {
+      sessionBindings.put(entry.sessionBindingKey, entry);
+    }
+    return entry;
   }
 
   /**
@@ -92,41 +178,56 @@ public class TicketContainer {
    * @return
    */
   public synchronized Entry getTicketEntry(String principal, Set<String> roles) {
-    Entry entry = sessions.get(principal);
+    Entry entry = getTicketEntry(principal);
     if (entry == null) {
-      String ticket;
-      if (principal.equals("anonymous")) {
-        ticket = "anonymous";
-      } else {
-        ticket = UUID.randomUUID().toString();
-      }
-      entry = new Entry(ticket, principal, roles);
-      sessions.put(principal, entry);
+      entry = createTicketEntry(principal, roles);
     }
     return entry;
   }
 
   public synchronized String getTicket(String principal, Set<String> roles) {
-    Entry entry = sessions.get(principal);
-    String ticket;
-    if (entry == null) {
-      if (principal.equals("anonymous"))
-        ticket = "anonymous";
-      else
-        ticket = UUID.randomUUID().toString();
-    } else {
-      ticket = entry.ticket;
-    }
-    entry = new Entry(ticket, principal, roles);
-    sessions.put(principal, entry);
-    return ticket;
+    return getTicketEntry(principal, roles).ticket;
   }
 
-  public Entry getTicketEntry(String ticket) {
-    if ("anonymous".equals(ticket)) {
+  public synchronized Entry getTicketEntry(String principal) {
+    if ("anonymous".equals(principal)) {
       return ANONYMOUS_ENTRY;
     }
-    return sessions.get(ticket);
+    String latestTicket = latestTickets.get(principal);
+    return latestTicket == null ? null : getTicketEntry(principal, latestTicket);
+  }
+
+  public synchronized Entry getTicketEntry(String principal, String ticket) {
+    if ("anonymous".equals(principal) && "anonymous".equals(ticket)) {
+      return ANONYMOUS_ENTRY;
+    }
+    Map<String, Entry> principalSessions = sessions.get(principal);
+    return principalSessions == null ? null : principalSessions.get(ticket);
+  }
+
+  public Entry getCurrentTicketEntry(String principal, String ticket) {
+    Entry entry;
+    synchronized (this) {
+      entry = getTicketEntry(principal, ticket);
+    }
+    return entry != null && entry.isCurrent() ? entry : null;
+  }
+
+  private static String roleFingerprint(Set<String> roles) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      for (String role : new java.util.TreeSet<>(roles)) {
+        byte[] bytes = role.getBytes(StandardCharsets.UTF_8);
+        digest.update((byte) (bytes.length >>> 24));
+        digest.update((byte) (bytes.length >>> 16));
+        digest.update((byte) (bytes.length >>> 8));
+        digest.update((byte) bytes.length);
+        digest.update(bytes);
+      }
+      return Base64.getUrlEncoder().withoutPadding().encodeToString(digest.digest());
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException("SHA-256 is unavailable", e);
+    }
   }
 
   /**
@@ -135,11 +236,57 @@ public class TicketContainer {
    */
   public synchronized void removeTicket(String principal) {
     try {
-      if (sessions.get(principal) != null) {
-        sessions.remove(principal);
+      Map<String, Entry> removed = sessions.remove(principal);
+      if (removed != null) {
+        for (Entry entry : removed.values()) {
+          if (entry.sessionBindingKey != null) {
+            sessionBindings.remove(entry.sessionBindingKey, entry);
+          }
+        }
       }
+      latestTickets.remove(principal);
     } catch (Exception e) {
       LOGGER.error("Error removing ticket", e);
+    }
+  }
+
+  /**
+   * Remove only the ticket generation that a caller observed.
+   *
+   * <p>This prevents a delayed session-expiration callback from invalidating a newer login.
+   */
+  public synchronized boolean removeTicket(String principal, String expectedTicket) {
+    Map<String, Entry> principalSessions = sessions.get(principal);
+    Entry removed = principalSessions == null || expectedTicket == null
+        ? null : principalSessions.remove(expectedTicket);
+    if (removed == null) {
+      return false;
+    }
+    if (removed.sessionBindingKey != null) {
+      sessionBindings.remove(removed.sessionBindingKey, removed);
+    }
+    if (principalSessions.isEmpty()) {
+      sessions.remove(principal);
+      latestTickets.remove(principal);
+    } else if (expectedTicket.equals(latestTickets.get(principal))) {
+      latestTickets.put(principal, principalSessions.keySet().iterator().next());
+    }
+    return true;
+  }
+
+  private void removeEntry(Entry entry) {
+    Map<String, Entry> principalSessions = sessions.get(entry.principal);
+    if (principalSessions != null) {
+      principalSessions.remove(entry.ticket, entry);
+      if (principalSessions.isEmpty()) {
+        sessions.remove(entry.principal);
+        latestTickets.remove(entry.principal);
+      } else if (entry.ticket.equals(latestTickets.get(entry.principal))) {
+        latestTickets.put(entry.principal, principalSessions.keySet().iterator().next());
+      }
+    }
+    if (entry.sessionBindingKey != null) {
+      sessionBindings.remove(entry.sessionBindingKey, entry);
     }
   }
 }

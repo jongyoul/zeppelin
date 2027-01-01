@@ -79,8 +79,15 @@ public class LocalRecoveryStorage extends RecoveryStorage {
       String interpreterSettingName = fileName.substring(0,
               fileName.length() - ".recovery".length());
       String recoveryData = org.apache.zeppelin.util.FileUtils.readFromFile(recoveryFile);
-      clients.putAll(RecoveryUtils.restoreFromRecoveryData(
-              recoveryData, interpreterSettingName, interpreterSettingManager, zConf));
+      InterpreterSetting setting = interpreterSettingManager.getByName(interpreterSettingName);
+      if (setting != null && setting.hasTerminalInterpreter()) {
+        recoverLegacyTerminalData(interpreterSettingName, recoveryData);
+        org.apache.zeppelin.util.FileUtils.atomicDurableWriteToFile("", recoveryFile);
+        continue;
+      }
+      Map<String, InterpreterClient> restored = RecoveryUtils.restoreFromRecoveryData(
+              recoveryData, interpreterSettingName, interpreterSettingManager, zConf);
+      clients.putAll(restored);
     }
 
     return clients;
@@ -89,6 +96,10 @@ public class LocalRecoveryStorage extends RecoveryStorage {
   private void save(String interpreterSettingName) throws IOException {
     InterpreterSetting interpreterSetting =
             interpreterSettingManager.getInterpreterSettingByName(interpreterSettingName);
+    if (interpreterSetting != null && interpreterSetting.hasTerminalInterpreter()) {
+      throw new IOException(
+          "Terminal interpreter state must use the per-group durable supervision journal");
+    }
     String recoveryData = RecoveryUtils.getRecoveryData(interpreterSetting);
     LOGGER.debug("Updating recovery data of {}: {}", interpreterSettingName, recoveryData);
     File recoveryFile = new File(recoveryDir, interpreterSettingName + ".recovery");

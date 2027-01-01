@@ -35,6 +35,53 @@ So, copying `notebook` and `conf` directory should be enough.
 
 ## Migration Guide
 
+Stop all shell interpreter JVMs before starting the upgraded server. New terminal processes use a
+launcher-generated, one-time registration proof whose secret bytes are never placed in argv,
+environment variables, logs, or interpreter execution context. Owner-only bootstrap file locations
+are inherited by the child environment; these paths are metadata rather than credentials and are
+visible to other processes running under the same operating-system UID. The registration secret is
+deleted before interpreter code can run, and bootstrap read failures do not log its path. The
+standard local launcher also records the exact machine, node, boot, PID namespace/container,
+PID, and original OS process start instant in a child-written launch receipt. A callback cannot
+replace the endpoint after that proof is consumed.
+Terminal use with an existing, impersonating, or custom launcher fails closed until that launcher
+provides an equivalent authenticated bootstrap and provider-verifiable process handle.
+Per-execution terminal authorization state is intentionally not persisted across a server restart,
+so terminal-capable processes are never recovered. A shutdown RPC alone is insufficient; recovery
+must also terminate the exact provider process and confirm that its endpoint is gone before atomically
+tombstoning the recovery record. Endpoint unreachability alone is not proof of termination. A
+legacy record without a provider handle blocks startup. In that case, terminate the reported shell
+interpreter JVM with its launcher or process manager, remove the stale recovery state only after
+confirming termination, and restart Zeppelin.
+Terminal supervision is mandatory even when the general interpreter recovery implementation is
+`NullRecoveryStorage`. It uses per-interpreter-group records on a node-local Linux filesystem with
+atomic replacement, file and directory durability, and a kernel boot identity. A remote/shared
+recovery URI, a filesystem without those guarantees, a second controller, or a platform without a
+kernel boot identity disables terminal startup rather than accepting an unsupervised process. The
+launcher helper and recovery use one durable ACTIVE/CONSUMED/REVOKED transaction: recovery can
+revoke a launch that has not started, or terminate the exact receipted process, without guessing a
+PID. A same-node reboot safely tombstones records from the old boot generation, while another node
+or another PID/container scope remains fail closed. The registration callback is acknowledged only
+after its exact process-generation launch receipt is durable. The child writes a generation-bound
+shutdown receipt after closing terminal listeners and
+before replying to shutdown, so a server crash between that reply and its journal update is
+recoverable without replaying shutdown to an unverified or port-reused endpoint. Normal
+shutdown is complete only after the terminal listener acknowledges close, that acknowledgment is
+durable, the exact provider process is dead, and the endpoint is unreachable; uncertain state
+remains quarantined and blocks replacement. After a crash, exact provider death together with
+endpoint death is also terminal proof even when no clean shutdown receipt could be written.
+Active terminal sessions also require a
+short-lived control lease from the current server generation, so a server stop or control-plane
+partition closes them after the lease expires.
+Terminal-capable interpreter processes are single-controller: do not attach the same process to
+multiple Zeppelin servers. The exact server and process generations are part of capability and
+lease validation, so a replaced controller fails closed rather than adopting an existing PTY.
+Anonymous-mode installations keep terminal output available: the browser must still obtain an
+execution-bound, one-time proof for the current anonymous paragraph execution. Authenticated
+installations additionally bind that proof and the terminal control lease to the exact Shiro
+session and its current roles, so logout, session expiry, role removal, or loss of note run/read
+permission closes only the affected terminal executions.
+
 ### Upgrading from Zeppelin 0.9, 0.10 to 0.11
  - From 0.11, The type of `Pegdown` for parsing markdown was deprecated ([ZEPPELIN-5529](https://issues.apache.org/jira/browse/ZEPPELIN-2619)). It will use `Flexmark` instead.
 

@@ -864,9 +864,34 @@ public class InterpreterSetting {
     InterpreterLaunchContext launchContext = new
         InterpreterLaunchContext(properties, option, interpreterRunner, userName,
         interpreterGroupId, id, group, name, interpreterEventServer.getPort(), interpreterEventServer.getHost());
+    if (hasTerminalInterpreter()
+        && !"org.apache.zeppelin.interpreter.launcher.StandardInterpreterLauncher".equals(
+            launcher.getClass().getName())) {
+      throw new IOException(
+          "Terminal interpreters require the exact-process standard local launcher");
+    }
     RemoteInterpreterProcess process = (RemoteInterpreterProcess) launcher.launch(launchContext);
-    recoveryStorage.onInterpreterClientStart(process);
+    if (hasTerminalInterpreter()) {
+      if (!recoveryStorage.supportsTerminalProcessSupervision()) {
+        process.close();
+        throw new IOException(
+            "Terminal interpreters require crash-safe node-local process supervision");
+      }
+      if (!process.prepareAuthenticatedRegistration()) {
+        process.close();
+        throw new IOException(
+            "The configured interpreter launcher cannot authenticate terminal process registration");
+      }
+      recoveryStorage.onTerminalLaunchIntent(process);
+    } else {
+      recoveryStorage.onInterpreterClientStart(process);
+    }
     return process;
+  }
+
+  public boolean hasTerminalInterpreter() {
+    return interpreterInfos.stream().anyMatch(info ->
+        "org.apache.zeppelin.shell.TerminalInterpreter".equals(info.getClassName()));
   }
 
   List<Interpreter> getOrCreateSession(String user, String noteId) {

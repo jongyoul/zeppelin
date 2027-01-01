@@ -25,14 +25,22 @@ import java.util.Map;
 import java.util.Set;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.Context;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.shiro.SecurityUtils;
+import org.apache.shiro.session.Session;
+import org.apache.shiro.subject.Subject;
+import org.apache.shiro.web.util.WebUtils;
 import org.apache.zeppelin.annotation.ZeppelinApi;
 import org.apache.zeppelin.server.JsonResponse;
+import org.apache.zeppelin.server.ShiroTerminalSessionValidator;
+import org.apache.zeppelin.server.TerminalSessionListener;
 import org.apache.zeppelin.service.AuthenticationService;
 import org.apache.zeppelin.ticket.TicketContainer;
 import org.slf4j.Logger;
@@ -46,6 +54,8 @@ import org.slf4j.LoggerFactory;
 @Singleton
 public class SecurityRestApi extends AbstractRestApi {
   private static final Logger LOGGER = LoggerFactory.getLogger(SecurityRestApi.class);
+  @Context
+  private HttpServletRequest servletRequest;
 
   @Inject
   public SecurityRestApi(AuthenticationService authenticationService) {
@@ -71,7 +81,25 @@ public class SecurityRestApi extends AbstractRestApi {
     if ("anonymous".equals(principal)) {
       ticketEntry = TicketContainer.ANONYMOUS_ENTRY;
     } else {
-      ticketEntry = TicketContainer.instance.getTicketEntry(principal, roles);
+      Subject subject = SecurityUtils.getSubject();
+      Session session = subject.getSession(true);
+      Object storedTicket = session.getAttribute(
+          TerminalSessionListener.TERMINAL_TICKET_ATTRIBUTE);
+      ticketEntry = storedTicket instanceof String
+          ? TicketContainer.instance.getCurrentTicketEntry(principal, (String) storedTicket) : null;
+      if (ticketEntry == null) {
+        if (storedTicket instanceof String) {
+          TicketContainer.instance.removeTicket(principal, (String) storedTicket);
+        }
+        ticketEntry = TicketContainer.instance.createTicketEntry(
+            principal, roles,
+            ShiroTerminalSessionValidator.current(
+                issuingSecurityManager(), subject, principal, roles));
+        session.setAttribute(
+            TerminalSessionListener.TERMINAL_PRINCIPAL_ATTRIBUTE, principal);
+        session.setAttribute(
+            TerminalSessionListener.TERMINAL_TICKET_ATTRIBUTE, ticketEntry.getTicket());
+      }
     }
 
     Map<String, String> data = new HashMap<>();
@@ -83,6 +111,14 @@ public class SecurityRestApi extends AbstractRestApi {
     LOGGER.info("WebSocket ticket request completed: principal={}, success=true",
         ticketEntry.getPrincipal());
     return response.build();
+  }
+
+  private org.apache.shiro.mgt.SecurityManager issuingSecurityManager() {
+    if (servletRequest == null) {
+      return SecurityUtils.getSecurityManager();
+    }
+    return WebUtils.getRequiredWebEnvironment(servletRequest.getServletContext())
+        .getWebSecurityManager();
   }
 
   /**

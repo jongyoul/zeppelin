@@ -15,13 +15,16 @@
 # limitations under the License.
 -#}
 <div class="row" style="width:100%">
-  <div class="col-md-12" ng-switch=TERMINAL_SOCKET_STATUS>
+  <div class="col-md-12" ng-init="terminalStatus='TERMINAL_SOCKET_CLOSE'">
+    <span style="display:none" ng-bind="{{ TERMINAL_STATUS_NAME }} &amp;&amp; (terminalStatus={{ TERMINAL_STATUS_NAME }})"></span>
     <b>Terminal - {{ HOST_NAME }} ({{ HOST_IP }})</b>
     <b style="color: #999; margin-left:10px;">STATUS: </b>
-    <i ng-switch-when='TERMINAL_SOCKET_CONNECT' ng-style="{'color':'green'}">CONNECTED</i>
-    <i ng-switch-when='TERMINAL_SOCKET_CLOSE' ng-style="{'color':'red'}">DISCONNECTED</i>
-    <i ng-switch-default ng-style="{'color':'red'}">ERROR</i>
-    <a ng-if="TERMINAL_SOCKET_STATUS!='TERMINAL_SOCKET_CONNECT'" class="fa fa-info-circle interpreter-binding-mode-info-link" aria-hidden="true" tooltip-placement="bottom" uib-tooltip="Please run this paragraph again"></a>
+    <span ng-switch="terminalStatus">
+      <i ng-switch-when='TERMINAL_SOCKET_CONNECT' ng-style="{'color':'green'}">CONNECTED</i>
+      <i ng-switch-when='TERMINAL_SOCKET_ERROR' ng-style="{'color':'red'}">ERROR</i>
+      <i ng-switch-default ng-style="{'color':'red'}">DISCONNECTED</i>
+    </span>
+    <a ng-if="terminalStatus!='TERMINAL_SOCKET_CONNECT'" class="fa fa-info-circle interpreter-binding-mode-info-link" aria-hidden="true" tooltip-placement="bottom" uib-tooltip="Please run this paragraph again"></a>
 
     <!--button class="btn btn-default btn-xs" style="margin-left:40px;"
       ng-click="" tooltip-placement="top" uib-tooltip="upload file to host"><span class="icon-plus shortcut-icon"></span> Upload File
@@ -36,5 +39,5 @@
 <hr style="margin-top: 10px; margin-bottom: 10px;"/>
 
 <form style="width:100%">
-  <iframe src="{{ TERMINAL_SERVER_URL }}" height="400" width="100%" frameborder="0" scrolling="0"></iframe>
+  <iframe data-zeppelin-terminal="true" src="{{ TERMINAL_SERVER_URL }}" height="400" width="100%" frameborder="0" scrolling="0"></iframe>
 </form>

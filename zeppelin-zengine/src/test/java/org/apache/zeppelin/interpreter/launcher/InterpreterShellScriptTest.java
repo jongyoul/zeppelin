@@ -35,6 +35,85 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class InterpreterShellScriptTest {
 
   @Test
+  void bootstrapPathsAndRegistrationSecretAreAbsentFromArgvAndLaunchLog(
+      @TempDir Path temporaryDirectory) throws Exception {
+    Path zeppelinHome = Paths.get("..").toAbsolutePath().normalize();
+    Path javaHome = Files.createDirectories(temporaryDirectory.resolve("java-home/bin"))
+        .getParent();
+    Path captureFile = temporaryDirectory.resolve("java-arguments");
+    Path fakeJava = javaHome.resolve("bin/java");
+    Files.writeString(fakeJava,
+        "#!/bin/bash\n"
+            + "if [[ \"$1\" == \"-version\" ]]; then exit 0; fi\n"
+            + "printf '<%s>\\n' \"$@\" >> \"${CAPTURE_FILE}\"\n",
+        StandardCharsets.UTF_8);
+    fakeJava.toFile().setExecutable(true);
+    Path keyFile = temporaryDirectory.resolve("registration.key");
+    String registrationKey = "registration-secret-not-for-argv";
+    Files.writeString(keyFile, registrationKey, StandardCharsets.UTF_8);
+    Path launchMetadataFile = temporaryDirectory.resolve("launch.metadata");
+    Path launchReceiptFile = temporaryDirectory.resolve("launch.receipt");
+    Path launchTransactionFile = temporaryDirectory.resolve("launch.transaction");
+    Path launchTransactionLockFile = temporaryDirectory.resolve("launch.transaction.lock");
+    Path shutdownReceiptFile = temporaryDirectory.resolve("shutdown.receipt");
+    Path confDirectory = Files.createDirectory(temporaryDirectory.resolve("conf"));
+    Path interpreterDirectory = Files.createDirectory(temporaryDirectory.resolve("test"));
+    Path localRepository = Files.createDirectory(temporaryDirectory.resolve("local-repo"));
+    Path logDirectory = Files.createDirectory(temporaryDirectory.resolve("logs"));
+    Path pidDirectory = Files.createDirectory(temporaryDirectory.resolve("run"));
+
+    ProcessBuilder processBuilder = new ProcessBuilder(
+        zeppelinHome.resolve("bin/interpreter.sh").toString(),
+        "-p", "12345", "-r", ":", "-i", "group-id",
+        "-d", interpreterDirectory.toString(), "-l", localRepository.toString(),
+        "-g", "test");
+    processBuilder.redirectErrorStream(true);
+    Map<String, String> environment = processBuilder.environment();
+    environment.put("JAVA_HOME", javaHome.toString());
+    environment.put("ZEPPELIN_HOME", zeppelinHome.toString());
+    environment.put("ZEPPELIN_CONF_DIR", confDirectory.toString());
+    environment.put("ZEPPELIN_LOG_DIR", logDirectory.toString());
+    environment.put("ZEPPELIN_PID_DIR", pidDirectory.toString());
+    environment.put("INTERPRETER_GROUP_ID", "group-id");
+    environment.put("CAPTURE_FILE", captureFile.toString());
+    environment.put("ZEPPELIN_INTP_CLASSPATH", "safe-classpath");
+    environment.put("ZEPPELIN_INTERPRETER_REGISTRATION_KEY_FILE", keyFile.toString());
+    environment.put("ZEPPELIN_INTERPRETER_LAUNCH_METADATA_FILE", launchMetadataFile.toString());
+    environment.put("ZEPPELIN_INTERPRETER_LAUNCH_RECEIPT_FILE", launchReceiptFile.toString());
+    environment.put(
+        "ZEPPELIN_INTERPRETER_LAUNCH_TRANSACTION_FILE", launchTransactionFile.toString());
+    environment.put(
+        "ZEPPELIN_INTERPRETER_LAUNCH_TRANSACTION_LOCK_FILE",
+        launchTransactionLockFile.toString());
+    environment.put("ZEPPELIN_INTERPRETER_SHUTDOWN_RECEIPT_FILE", shutdownReceiptFile.toString());
+
+    Process process = processBuilder.start();
+    assertTrue(process.waitFor(30, TimeUnit.SECONDS));
+    String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    String arguments = Files.readString(captureFile, StandardCharsets.UTF_8);
+
+    assertEquals(0, process.exitValue(), output);
+    assertFalse(arguments.contains(registrationKey), arguments);
+    assertTrue(arguments.contains(
+        "<org.apache.zeppelin.interpreter.remote.TerminalProcessBootstrap>"), arguments);
+    assertTrue(arguments.contains(
+        "<org.apache.zeppelin.interpreter.remote.RemoteInterpreterServer>"), arguments);
+    assertFalse(arguments.contains(keyFile.toString()), arguments);
+    assertFalse(arguments.contains(launchMetadataFile.toString()), arguments);
+    assertFalse(arguments.contains(launchReceiptFile.toString()), arguments);
+    assertFalse(arguments.contains(launchTransactionFile.toString()), arguments);
+    assertFalse(arguments.contains(launchTransactionLockFile.toString()), arguments);
+    assertFalse(arguments.contains(shutdownReceiptFile.toString()), arguments);
+    assertFalse(output.contains(registrationKey), output);
+    assertFalse(output.contains(keyFile.toString()), output);
+    assertFalse(output.contains(launchMetadataFile.toString()), output);
+    assertFalse(output.contains(launchReceiptFile.toString()), output);
+    assertFalse(output.contains(launchTransactionFile.toString()), output);
+    assertFalse(output.contains(launchTransactionLockFile.toString()), output);
+    assertFalse(output.contains(shutdownReceiptFile.toString()), output);
+  }
+
+  @Test
   void doesNotEvaluateDownloaderArguments(
       @TempDir Path temporaryDirectory) throws Exception {
     Path zeppelinHome = Paths.get("..").toAbsolutePath().normalize();

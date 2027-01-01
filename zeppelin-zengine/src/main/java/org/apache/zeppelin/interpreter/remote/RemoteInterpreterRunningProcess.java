@@ -30,6 +30,11 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
   private final String interpreterSettingName;
   private final String interpreterGroupId;
   private final boolean isRecovery;
+  private volatile boolean shutdownAcknowledged;
+  private volatile String recoveryProcessHandle;
+  private volatile String recoveryRecordProcessIdentity;
+  private volatile String recoveryLaunchNonce;
+  private volatile String recoveryShutdownReceiptSource;
 
   public RemoteInterpreterRunningProcess(
       String interpreterSettingName,
@@ -79,22 +84,59 @@ public class RemoteInterpreterRunningProcess extends RemoteInterpreterProcess {
     // assume process is externally managed. nothing to do. But will kill it
     // when you want to force stop it. ENV ZEPPELIN_FORCE_STOP control that.
     if (System.getenv("ZEPPELIN_FORCE_STOP") != null || isRecovery) {
-      if (isRunning()) {
-        LOGGER.info("Kill interpreter process of interpreter group: {}", interpreterGroupId);
-        try {
-          callRemoteFunction(client -> {
-            client.shutdown();
-            return null;
-          });
-        } catch (Exception e) {
-          LOGGER.warn("ignore the exception when shutting down interpreter process.", e);
-        }
-
-        // Shutdown connection
+      shutdownAcknowledged = false;
+      LOGGER.info("Kill interpreter process of interpreter group: {}", interpreterGroupId);
+      try {
+        callRemoteFunction(client -> {
+          client.shutdown();
+          return null;
+        });
+        shutdownAcknowledged = true;
+      } catch (Exception e) {
+        LOGGER.warn("Interpreter shutdown was not acknowledged.", e);
+      } finally {
+        // Shutdown the client connection. Endpoint reachability is checked separately and is not
+        // treated as a shutdown acknowledgment.
         super.close();
-        LOGGER.info("Remote process of interpreter group: {} is terminated.", getInterpreterGroupId());
       }
+      LOGGER.info("Remote process shutdown requested for interpreter group: {}",
+          getInterpreterGroupId());
     }
+  }
+
+  public boolean wasShutdownAcknowledged() {
+    return shutdownAcknowledged;
+  }
+
+  public void setRecoveryProcessHandle(String recoveryProcessHandle) {
+    this.recoveryProcessHandle = recoveryProcessHandle;
+  }
+
+  public void setRecoveryReceiptIdentity(
+      String processIdentity, String launchNonce, String shutdownReceiptSource) {
+    this.recoveryRecordProcessIdentity = processIdentity;
+    this.recoveryLaunchNonce = launchNonce;
+    this.recoveryShutdownReceiptSource = shutdownReceiptSource;
+  }
+
+  @Override
+  public String getRecoveryProcessHandle() {
+    return recoveryProcessHandle;
+  }
+
+  @Override
+  protected String getRecoveryRecordProcessIdentity() {
+    return recoveryRecordProcessIdentity;
+  }
+
+  @Override
+  public String getRecoveryLaunchNonce() {
+    return recoveryLaunchNonce;
+  }
+
+  @Override
+  public String getRecoveryShutdownReceiptSource() {
+    return recoveryShutdownReceiptSource;
   }
 
   @Override

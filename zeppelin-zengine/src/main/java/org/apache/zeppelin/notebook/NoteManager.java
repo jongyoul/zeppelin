@@ -25,8 +25,11 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.Lock;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -115,6 +118,10 @@ public class NoteManager {
    */
   public int getCacheSize() {
     return this.noteCache.getSize();
+  }
+
+  public void setNoteEvictionListener(Consumer<Note> listener) {
+    this.noteCache.setEvictionListener(listener);
   }
 
   private void addOrUpdateNoteNode(NoteInfo noteInfo, boolean checkDuplicates) throws IOException {
@@ -700,6 +707,8 @@ public class NoteManager {
     private final Map<String, Note> lruCache;
     private final Counter cacheHit;
     private final Counter cacheMiss;
+    private final Queue<Note> evictedNotes = new ConcurrentLinkedQueue<>();
+    private volatile Consumer<Note> evictionListener = ignored -> { };
 
     public NoteCache(final int threshold) {
       // Registering the threshold to compare the configured threshold with the actual note cache
@@ -726,6 +735,18 @@ public class NoteManager {
 
     public void putNote(Note note) {
       lruCache.put(note.getId(), note);
+      drainEvictions();
+    }
+
+    public void setEvictionListener(Consumer<Note> listener) {
+      this.evictionListener = listener == null ? ignored -> { } : listener;
+    }
+
+    private void drainEvictions() {
+      Note note;
+      while ((note = evictedNotes.poll()) != null) {
+        evictionListener.accept(note);
+      }
     }
 
     public Note removeNote(String noteId) {
@@ -749,6 +770,7 @@ public class NoteManager {
         final Lock lock = eldestNote.getLock().writeLock();
         if (lock.tryLock()) { // avoid eviction in case the note is in use
           try {
+            evictedNotes.add(eldestNote);
             return true;
           } finally {
             lock.unlock();
@@ -772,6 +794,7 @@ public class NoteManager {
           if (lock.tryLock()) { // avoid eviction in case the note is in use
             try {
               iterator.remove(); // remove LRU element from LinkedHashMap
+              evictedNotes.add(note);
               LOGGER.debug("Remove note {} from LRU Cache", note.getId());
               ++count;
             } finally {

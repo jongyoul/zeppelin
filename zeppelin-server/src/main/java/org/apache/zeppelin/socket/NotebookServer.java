@@ -284,10 +284,15 @@ public class NotebookServer implements AngularObjectRegistryListener,
       LOGGER.trace("WebSocket message processing started: operation={}, principal={}",
           receivedMessage.op, receivedMessage.principal);
 
-      TicketContainer.Entry ticketEntry = TicketContainer.instance.getTicketEntry(receivedMessage.principal);
+      TicketContainer.Entry ticketEntry = TicketContainer.instance.getCurrentTicketEntry(
+          receivedMessage.principal, receivedMessage.ticket);
       if (ticketEntry == null || StringUtils.isEmpty(ticketEntry.getTicket())) {
-        LOGGER.debug("{} message: no ticket on file for principal {}",
+        LOGGER.debug("{} message: no current ticket on file for principal {}",
             receivedMessage.op, receivedMessage.principal);
+        if (!receivedMessage.op.equals(OP.PING)) {
+          conn.send(serializeMessage(new Message(OP.SESSION_LOGOUT).put("info",
+              "Your session is no longer current. Please login again.")));
+        }
         return;
       } else if (!ticketEntry.getTicket().equals(receivedMessage.ticket)) {
         /* not to pollute logs, log instead of exception */
@@ -840,12 +845,27 @@ public class NotebookServer implements AngularObjectRegistryListener,
       RemoteAngularObjectRegistry registry = (RemoteAngularObjectRegistry)
           interpreterGroup.getAngularObjectRegistry();
 
-      List<AngularObject> angularObjects = note.getAngularObjects(interpreterGroup.getId());
+      List<AngularObject> angularObjects =
+          new ArrayList<>(note.getAngularObjects(interpreterGroup.getId()));
+      boolean removedStaleTerminalStatus = false;
       for (AngularObject ao : angularObjects) {
+        if (isServerOwnedAngularObject(ao.getName())) {
+          note.deleteAngularObject(
+              interpreterGroup.getId(), ao.getNoteId(), ao.getParagraphId(), ao.getName());
+          removedStaleTerminalStatus = true;
+          continue;
+        }
         if (Strings.CS.equals(ao.getNoteId(), note.getId())
             && Strings.CS.equals(ao.getParagraphId(), paragraph.getId())) {
           pushAngularObjectToRemoteRegistry(ao.getNoteId(), ao.getParagraphId(),
               ao.getName(), ao.get(), registry, interpreterGroup.getId(), conn);
+        }
+      }
+      if (removedStaleTerminalStatus) {
+        try {
+          getNotebook().saveNote(note, AuthenticationInfo.ANONYMOUS);
+        } catch (IOException e) {
+          LOGGER.warn("Unable to remove stale terminal status from note {}", note.getId(), e);
         }
       }
     }
@@ -1296,15 +1316,18 @@ public class NotebookServer implements AngularObjectRegistryListener,
    * @param conn        the web socket.
    * @param fromMessage the message.
    */
-  private void angularObjectUpdated(NotebookSocket conn,
-                                    ServiceContext context,
-                                    Message fromMessage) throws IOException {
+  void angularObjectUpdated(NotebookSocket conn,
+                            ServiceContext context,
+                            Message fromMessage) throws IOException {
     String noteId = (String) fromMessage.get("noteId");
     String paragraphId = (String) fromMessage.get("paragraphId");
     String interpreterGroupId = (String) fromMessage.get("interpreterGroupId");
     String varName = (String) fromMessage.get("name");
     Object varValue = fromMessage.get("value");
-    String user = fromMessage.principal;
+    if (isServerOwnedAngularObject(varName)) {
+      LOGGER.warn("Ignoring client update of server-owned Angular object namespace");
+      return;
+    }
 
     getNotebookService().updateAngularObject(noteId, paragraphId, interpreterGroupId,
         varName, varValue, context,
@@ -1338,6 +1361,10 @@ public class NotebookServer implements AngularObjectRegistryListener,
     String varName = fromMessage.getType("name");
     Object varValue = fromMessage.get("value");
     String paragraphId = fromMessage.getType("paragraphId");
+    if (isServerOwnedAngularObject(varName)) {
+      LOGGER.warn("Ignoring client bind of server-owned Angular object namespace");
+      return;
+    }
     if (paragraphId == null) {
       throw new IllegalArgumentException(
           "target paragraph not specified for " + "angular value bind");
@@ -1372,6 +1399,10 @@ public class NotebookServer implements AngularObjectRegistryListener,
     String noteId = fromMessage.getType("noteId");
     String varName = fromMessage.getType("name");
     String paragraphId = fromMessage.getType("paragraphId");
+    if (isServerOwnedAngularObject(varName)) {
+      LOGGER.warn("Ignoring client unbind of server-owned Angular object namespace");
+      return;
+    }
     if (paragraphId == null) {
       throw new IllegalArgumentException(
           "target paragraph not specified for " + "angular value unBind");
@@ -1403,6 +1434,10 @@ public class NotebookServer implements AngularObjectRegistryListener,
       throw new IllegalArgumentException("Unknown paragraph with id : " + paragraphId);
     }
     return paragraph.getBindedInterpreter().getInterpreterGroup();
+  }
+
+  private boolean isServerOwnedAngularObject(String name) {
+    return name != null && name.startsWith("TERMINAL_SOCKET_STATUS_");
   }
 
   private AngularObject pushAngularObjectToRemoteRegistry(String noteId, String paragraphId, String varName,

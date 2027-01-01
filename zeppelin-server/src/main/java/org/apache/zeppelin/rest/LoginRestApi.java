@@ -16,6 +16,7 @@
  */
 package org.apache.zeppelin.rest;
 
+import java.io.IOException;
 import java.text.ParseException;
 import java.util.Collection;
 import java.util.HashMap;
@@ -23,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.FormParam;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
@@ -40,14 +42,19 @@ import org.apache.shiro.authc.AuthenticationToken;
 import org.apache.shiro.authc.UsernamePasswordToken;
 import org.apache.shiro.realm.Realm;
 import org.apache.shiro.subject.Subject;
+import org.apache.shiro.session.Session;
+import org.apache.shiro.web.util.WebUtils;
 import org.apache.zeppelin.annotation.ZeppelinApi;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.notebook.AuthorizationService;
+import org.apache.zeppelin.notebook.Notebook;
 import org.apache.zeppelin.realm.jwt.JWTAuthenticationToken;
 import org.apache.zeppelin.realm.jwt.KnoxJwtRealm;
 import org.apache.zeppelin.realm.kerberos.KerberosRealm;
 import org.apache.zeppelin.realm.kerberos.KerberosToken;
 import org.apache.zeppelin.server.JsonResponse;
+import org.apache.zeppelin.server.ShiroTerminalSessionValidator;
+import org.apache.zeppelin.server.TerminalSessionListener;
 import org.apache.zeppelin.service.AuthenticationService;
 import org.apache.zeppelin.ticket.TicketContainer;
 import org.slf4j.Logger;
@@ -61,17 +68,22 @@ import org.slf4j.LoggerFactory;
 @Singleton
 public class LoginRestApi extends AbstractRestApi {
   private static final Logger LOGGER = LoggerFactory.getLogger(LoginRestApi.class);
+  @Context
+  private HttpServletRequest servletRequest;
   private final ZeppelinConfiguration zConf;
 
   private final AuthorizationService authorizationService;
+  private final Notebook notebook;
 
   @Inject
   public LoginRestApi(ZeppelinConfiguration zConf,
                       AuthenticationService authenticationService,
-                      AuthorizationService authorizationService) {
+                      AuthorizationService authorizationService,
+                      Notebook notebook) {
     super(authenticationService);
     this.zConf = zConf;
     this.authorizationService = authorizationService;
+    this.notebook = notebook;
   }
 
   @GET
@@ -189,7 +201,15 @@ public class LoginRestApi extends AbstractRestApi {
       Set<String> roles = authenticationService.getAssociatedRoles();
       String principal = authenticationService.getPrincipal();
       TicketContainer.Entry ticketEntry = "anonymous".equals(principal) ?
-              TicketContainer.ANONYMOUS_ENTRY : TicketContainer.instance.getTicketEntry(principal, roles);
+              TicketContainer.ANONYMOUS_ENTRY :
+              TicketContainer.instance.createTicketEntry(
+                  principal, roles,
+                  ShiroTerminalSessionValidator.current(
+                      issuingSecurityManager(), currentUser, principal, roles));
+      currentUser.getSession().setAttribute(
+          TerminalSessionListener.TERMINAL_PRINCIPAL_ATTRIBUTE, ticketEntry.getPrincipal());
+      currentUser.getSession().setAttribute(
+          TerminalSessionListener.TERMINAL_TICKET_ATTRIBUTE, ticketEntry.getTicket());
 
       Map<String, String> data = new HashMap<>();
       data.put("principal", ticketEntry.getPrincipal());
@@ -226,17 +246,9 @@ public class LoginRestApi extends AbstractRestApi {
     LOGGER.debug("userName: {}", userName);
     // ticket set to anonymous for anonymous user. Simplify testing.
     Subject currentUser = SecurityUtils.getSubject();
-    if (currentUser.isAuthenticated()) {
-      currentUser.logout();
-    }
     LOGGER.debug("currentUser: {}", currentUser);
-    JsonResponse<Map<String, String>> response = null;
-    if (!currentUser.isAuthenticated()) {
-
-      UsernamePasswordToken token = new UsernamePasswordToken(userName, password);
-
-      response = proceedToLogin(currentUser, token);
-    }
+    UsernamePasswordToken token = new UsernamePasswordToken(userName, password);
+    JsonResponse<Map<String, String>> response = proceedToLogin(currentUser, token);
 
     if (response == null) {
       response = new JsonResponse<>(Response.Status.FORBIDDEN, "", null);
@@ -291,8 +303,56 @@ public class LoginRestApi extends AbstractRestApi {
 
   private void logoutCurrentUser() {
     Subject currentUser = SecurityUtils.getSubject();
-    TicketContainer.instance.removeTicket(authenticationService.getPrincipal());
-    currentUser.getSession().stop();
-    currentUser.logout();
+    Session session = currentUser.getSession(false);
+    String principal = session == null ? null : stringAttribute(
+        session, TerminalSessionListener.TERMINAL_PRINCIPAL_ATTRIBUTE);
+    String ticket = session == null ? null : stringAttribute(
+        session, TerminalSessionListener.TERMINAL_TICKET_ATTRIBUTE);
+    RuntimeException failure = null;
+    if (principal != null && ticket != null && !"anonymous".equals(principal)) {
+      TicketContainer.instance.removeTicket(principal, ticket);
+      try {
+        notebook.revokeTerminalExecutions(principal, ticket);
+      } catch (IOException | RuntimeException e) {
+        failure = new IllegalStateException(
+            "Unable to revoke terminal sessions during logout", e);
+      }
+    }
+    try {
+      if (session != null) {
+        session.stop();
+      }
+    } catch (RuntimeException e) {
+      failure = appendFailure(failure, e);
+    }
+    try {
+      currentUser.logout();
+    } catch (RuntimeException e) {
+      failure = appendFailure(failure, e);
+    }
+    if (failure != null) {
+      throw failure;
+    }
+  }
+
+  private static RuntimeException appendFailure(RuntimeException failure, RuntimeException next) {
+    if (failure == null) {
+      return next;
+    }
+    failure.addSuppressed(next);
+    return failure;
+  }
+
+  private org.apache.shiro.mgt.SecurityManager issuingSecurityManager() {
+    if (servletRequest == null) {
+      return SecurityUtils.getSecurityManager();
+    }
+    return WebUtils.getRequiredWebEnvironment(servletRequest.getServletContext())
+        .getWebSecurityManager();
+  }
+
+  private static String stringAttribute(Session session, String name) {
+    Object value = session.getAttribute(name);
+    return value instanceof String ? (String) value : null;
   }
 }

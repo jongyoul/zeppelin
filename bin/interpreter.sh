@@ -131,6 +131,18 @@ if [[ "${INTERPRETER_ID}" != "flink" ]]; then
   addJarInDirForIntp "${INTERPRETER_DIR}"
 fi
 
+# The helper records the exact shell PID/start identity before exec preserves that identity for
+# the interpreter JVM. It accepts no argv data. Owner-only bootstrap paths (not secret bytes) stay
+# in the child environment and are never printed by the launch-command diagnostic below.
+if [[ -n "${ZEPPELIN_INTERPRETER_LAUNCH_METADATA_FILE}" ]]; then
+  if ! "${ZEPPELIN_RUNNER}" -cp \
+      "${ZEPPELIN_INTP_CLASSPATH_OVERRIDES}:${ZEPPELIN_INTP_CLASSPATH}" \
+      org.apache.zeppelin.interpreter.remote.TerminalProcessBootstrap; then
+    echo "Unable to durably record exact interpreter provider identity" >&2
+    exit 1
+  fi
+fi
+
 ZEPPELIN_PID="${ZEPPELIN_PID_DIR}/zeppelin-interpreter-${INTP_GROUP_ID}-${ZEPPELIN_IDENT_STRING}-${HOSTNAME}-${PORT}.pid"
 
 if [[ "${ZEPPELIN_INTERPRETER_LAUNCHER}" == "yarn" ]]; then

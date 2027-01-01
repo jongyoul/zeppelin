@@ -31,6 +31,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.awaitility.Awaitility.await;
 
@@ -756,6 +757,42 @@ class NotebookServerTest extends AbstractTestRestApi {
       verify(otherConn).send(mdMsg1);
     } finally {
       // reset these so that it won't affect other tests
+      notebookServer.setNotebook(() -> NotebookServerTest.notebook);
+      notebookServer.setNotebookService(() -> NotebookServerTest.notebookService);
+    }
+  }
+
+  @Test
+  void clientCannotMutateServerOwnedTerminalStatusNamespace() throws Exception {
+    Notebook foreignNotebook = mock(Notebook.class);
+    NotebookService foreignNotebookService = mock(NotebookService.class);
+    NotebookSocket foreignSocket = mock(NotebookSocket.class);
+    String statusName = "TERMINAL_SOCKET_STATUS_opaque_execution";
+    Message update = new Message(OP.ANGULAR_OBJECT_UPDATED)
+        .put("noteId", "noteId")
+        .put("paragraphId", "paragraphId")
+        .put("interpreterGroupId", "sharedGroup")
+        .put("name", statusName)
+        .put("value", "TERMINAL_SOCKET_ERROR");
+    Message bind = new Message(OP.ANGULAR_OBJECT_CLIENT_BIND)
+        .put("noteId", "noteId")
+        .put("paragraphId", "paragraphId")
+        .put("name", statusName)
+        .put("value", "TERMINAL_SOCKET_ERROR");
+    Message unbind = new Message(OP.ANGULAR_OBJECT_CLIENT_UNBIND)
+        .put("noteId", "noteId")
+        .put("paragraphId", "paragraphId")
+        .put("name", statusName);
+    try {
+      notebookServer.setNotebook(() -> foreignNotebook);
+      notebookServer.setNotebookService(() -> foreignNotebookService);
+
+      notebookServer.angularObjectUpdated(foreignSocket, null, update);
+      notebookServer.angularObjectClientBind(foreignSocket, bind);
+      notebookServer.angularObjectClientUnbind(foreignSocket, unbind);
+
+      verifyNoInteractions(foreignNotebook, foreignNotebookService, foreignSocket);
+    } finally {
       notebookServer.setNotebook(() -> NotebookServerTest.notebook);
       notebookServer.setNotebookService(() -> NotebookServerTest.notebookService);
     }

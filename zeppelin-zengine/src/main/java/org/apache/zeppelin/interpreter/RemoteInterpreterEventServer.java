@@ -26,6 +26,7 @@ import org.apache.thrift.transport.TServerSocket;
 import org.apache.thrift.transport.TTransportException;
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.display.AngularObject;
+import org.apache.zeppelin.display.AngularObjectRegistry;
 import org.apache.zeppelin.helium.ApplicationEventListener;
 import org.apache.zeppelin.interpreter.remote.AppendOutputRunner;
 import org.apache.zeppelin.interpreter.remote.InvokeResourceMethodEventMessage;
@@ -53,6 +54,7 @@ import org.apache.zeppelin.resource.ResourceId;
 import org.apache.zeppelin.resource.ResourcePool;
 import org.apache.zeppelin.resource.ResourceSet;
 import org.apache.zeppelin.user.AuthenticationInfo;
+import org.apache.zeppelin.user.SessionProof;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -75,6 +77,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 public class RemoteInterpreterEventServer implements RemoteInterpreterEventService.Iface {
+
+  private static final String TERMINAL_STATUS_PREFIX = "TERMINAL_SOCKET_STATUS_";
 
   private static final Logger LOGGER = LoggerFactory.getLogger(RemoteInterpreterEventServer.class);
   private static final Gson GSON = new Gson();
@@ -167,23 +171,37 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
 
   @Override
   public void registerInterpreterProcess(RegisterInfo registerInfo) throws InterpreterRPCException, TException {
+    String registrationIdentity = registerInfo.getInterpreterGroupId();
+    String interpreterGroupId = SessionProof.interpreterGroupIdFromRegistration(
+        registrationIdentity);
     InterpreterGroup interpreterGroup =
-        interpreterSettingManager.getInterpreterGroupById(registerInfo.getInterpreterGroupId());
+        interpreterSettingManager.getInterpreterGroupById(interpreterGroupId);
     if (interpreterGroup == null) {
       LOGGER.warn("Unable to register interpreter process, because no such interpreterGroup: {}",
-              registerInfo.getInterpreterGroupId());
+              interpreterGroupId);
       return;
     }
-    RemoteInterpreterProcess interpreterProcess =
-        ((ManagedInterpreterGroup) interpreterGroup).getInterpreterProcess();
+    ManagedInterpreterGroup managedInterpreterGroup = (ManagedInterpreterGroup) interpreterGroup;
+    RemoteInterpreterProcess interpreterProcess = managedInterpreterGroup.getInterpreterProcess();
     if (interpreterProcess == null) {
       LOGGER.warn("Unable to register interpreter process, because no interpreter process associated with " +
-              "interpreterGroup: {}", registerInfo.getInterpreterGroupId());
+              "interpreterGroup: {}", interpreterGroupId);
       return;
     }
-    LOGGER.info("Register interpreter process: {}:{}, interpreterGroup: {}",
-            registerInfo.getHost(), registerInfo.getPort(), registerInfo.getInterpreterGroupId());
-    interpreterProcess.processStarted(registerInfo.port, registerInfo.host);
+    String proof = SessionProof.proofFromInterpreterRegistration(registrationIdentity);
+    try {
+      if (!managedInterpreterGroup.registerInterpreterProcess(
+          registerInfo.port, registerInfo.host, proof)) {
+        LOGGER.warn("Rejected unauthenticated, repeated, or stale interpreter registration for {}",
+            interpreterGroupId);
+        throw new InterpreterRPCException("Interpreter process registration was rejected");
+      }
+    } catch (IOException e) {
+      LOGGER.error("Unable to durably commit interpreter process registration", e);
+      throw new InterpreterRPCException("Interpreter process registration was rejected");
+    }
+    LOGGER.info("Registered interpreter process endpoint for interpreterGroup: {}",
+        interpreterGroupId);
   }
 
   @Override
@@ -194,6 +212,13 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     if (interpreterGroup == null) {
       LOGGER.warn("Unable to unregister interpreter process because no such interpreterGroup: {}",
               intpGroupId);
+      return;
+    }
+    ManagedInterpreterGroup managedInterpreterGroup =
+        (ManagedInterpreterGroup) interpreterGroup;
+    removeTerminalStatusObjects(interpreterGroup.getAngularObjectRegistry());
+    if (managedInterpreterGroup.getInterpreterSetting().hasTerminalInterpreter()
+        && managedInterpreterGroup.isTerminalTerminationInProgress()) {
       return;
     }
     // Close RemoteInterpreter when RemoteInterpreterServer already timeout.
@@ -297,7 +322,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     interpreterGroup.getAngularObjectRegistry().add(angularObject.getName(),
         angularObject.get(), angularObject.getNoteId(), angularObject.getParagraphId());
 
-    if (angularObject.getNoteId() != null) {
+    if (angularObject.getNoteId() != null
+        && !isTerminalStatusName(angularObject.getName())) {
       try {
         interpreterSettingManager.getNotebook().processNote(angularObject.getNoteId(),
           note -> {
@@ -331,7 +357,8 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
       localAngularObject.set(angularObject.get());
     }
 
-    if (angularObject.getNoteId() != null) {
+    if (angularObject.getNoteId() != null
+        && !isTerminalStatusName(angularObject.getName())) {
       try {
         interpreterSettingManager.getNotebook().processNote(angularObject.getNoteId(),
             note -> {
@@ -359,7 +386,7 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
     }
     interpreterGroup.getAngularObjectRegistry().remove(name, noteId, paragraphId);
 
-    if (noteId != null) {
+    if (noteId != null && !isTerminalStatusName(name)) {
       try {
         interpreterSettingManager.getNotebook().processNote(noteId,
           note -> {
@@ -367,12 +394,30 @@ public class RemoteInterpreterEventServer implements RemoteInterpreterEventServi
               throw new IOException("Fail to get note: " + noteId);
             }
             note.deleteAngularObject(intpGroupId, noteId, paragraphId, name);
+            interpreterSettingManager.getNotebook()
+                .saveNote(note, AuthenticationInfo.ANONYMOUS);
             return null;
           });
       } catch (IOException e) {
         LOGGER.warn("Fail to removeAngularObject of note: {}", noteId, e);
       }
     }
+  }
+
+  private void removeTerminalStatusObjects(AngularObjectRegistry registry) {
+    for (Map<String, AngularObject> scopedObjects : registry.getRegistry().values()) {
+      for (AngularObject angularObject : new ArrayList<>(scopedObjects.values())) {
+        if (isTerminalStatusName(angularObject.getName())) {
+          registry.remove(
+              angularObject.getName(), angularObject.getNoteId(),
+              angularObject.getParagraphId());
+        }
+      }
+    }
+  }
+
+  private boolean isTerminalStatusName(String name) {
+    return name != null && name.startsWith(TERMINAL_STATUS_PREFIX);
   }
 
   @Override

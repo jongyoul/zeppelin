@@ -20,6 +20,7 @@ package org.apache.zeppelin.interpreter;
 
 import org.apache.zeppelin.conf.ZeppelinConfiguration;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess;
+import org.apache.zeppelin.interpreter.remote.RemoteInterpreterProcess.TerminalTerminationResult;
 import org.apache.zeppelin.scheduler.Job;
 import org.apache.zeppelin.scheduler.Scheduler;
 import org.apache.zeppelin.scheduler.SchedulerFactory;
@@ -40,9 +41,11 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
   private static final Logger LOGGER = LoggerFactory.getLogger(ManagedInterpreterGroup.class);
 
   private InterpreterSetting interpreterSetting;
-  private RemoteInterpreterProcess remoteInterpreterProcess; // attached remote interpreter process
+  private volatile RemoteInterpreterProcess remoteInterpreterProcess;
   private Object interpreterProcessCreationLock = new Object();
   private final ZeppelinConfiguration zConf;
+  private volatile boolean terminalTerminationInProgress;
+  private static final long TERMINAL_STOP_TIMEOUT_MILLIS = 10_000;
 
   /**
    * Create InterpreterGroup with given id and interpreterSetting, used in ZeppelinServer
@@ -66,12 +69,34 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
     synchronized (interpreterProcessCreationLock) {
       if (remoteInterpreterProcess == null) {
         LOGGER.info("Create InterpreterProcess for InterpreterGroup: {}", getId());
-        remoteInterpreterProcess = interpreterSetting.createInterpreterProcess(id, userName,
-                properties);
-        remoteInterpreterProcess.start(userName);
-        remoteInterpreterProcess.init(zConf);
-        getInterpreterSetting().getRecoveryStorage()
-                .onInterpreterClientStart(remoteInterpreterProcess);
+        try {
+          remoteInterpreterProcess = interpreterSetting.createInterpreterProcess(id, userName,
+                  properties);
+          remoteInterpreterProcess.start(userName);
+          remoteInterpreterProcess.init(zConf);
+          if (!interpreterSetting.hasTerminalInterpreter()) {
+            getInterpreterSetting().getRecoveryStorage()
+                    .onInterpreterClientStart(remoteInterpreterProcess);
+          }
+        } catch (IOException | RuntimeException e) {
+          if (remoteInterpreterProcess != null) {
+            if (interpreterSetting.hasTerminalInterpreter()) {
+              if (terminateTerminalProcess(remoteInterpreterProcess)) {
+                remoteInterpreterProcess = null;
+              } else {
+                LOGGER.error(
+                    "Retaining terminal process attachment because shutdown was not proven");
+              }
+            } else {
+              remoteInterpreterProcess.stop();
+              remoteInterpreterProcess = null;
+            }
+          }
+          if (e instanceof IOException) {
+            throw (IOException) e;
+          }
+          throw new IOException("Unable to persist safe interpreter recovery state", e);
+        }
       }
       return remoteInterpreterProcess;
     }
@@ -83,6 +108,107 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
 
   public RemoteInterpreterProcess getRemoteInterpreterProcess() {
     return remoteInterpreterProcess;
+  }
+
+  public boolean isTerminalTerminationInProgress() {
+    return terminalTerminationInProgress;
+  }
+
+  public boolean registerInterpreterProcess(int port, String host, String proof)
+      throws IOException {
+    RemoteInterpreterProcess expected = remoteInterpreterProcess;
+    if (expected == null) {
+      return false;
+    }
+    return expected.registerProcess(port, host, proof, process -> {
+      if (remoteInterpreterProcess != expected) {
+        throw new IOException("Interpreter process attachment changed during registration");
+      }
+      if (interpreterSetting.hasTerminalInterpreter()) {
+        interpreterSetting.getRecoveryStorage().onTerminalProcessRegistered(process);
+      }
+      if (remoteInterpreterProcess != expected) {
+        throw new IOException("Interpreter process attachment changed during registration");
+      }
+    });
+  }
+
+  public boolean stopInterpreterProcess(RemoteInterpreterProcess expectedProcess) {
+    synchronized (interpreterProcessCreationLock) {
+      if (expectedProcess == null) {
+        return true;
+      }
+      boolean attached = remoteInterpreterProcess == expectedProcess;
+      if (interpreterSetting.hasTerminalInterpreter()) {
+        if (!terminateTerminalProcess(expectedProcess)) {
+          return false;
+        }
+        if (attached) {
+          remoteInterpreterProcess = null;
+        }
+        return true;
+      }
+      expectedProcess.stop();
+      if (expectedProcess.isRunning()) {
+        return false;
+      }
+      if (!attached) {
+        return true;
+      }
+      try {
+        interpreterSetting.getRecoveryStorage().onInterpreterClientStop(expectedProcess);
+      } catch (IOException e) {
+        LOGGER.error("Fail to store recovery data", e);
+      }
+      remoteInterpreterProcess = null;
+      return true;
+    }
+  }
+
+  /** Persists the capability of only the currently attached process for crash recovery. */
+  public boolean persistTerminalProtocolCapability(RemoteInterpreterProcess expectedProcess) {
+    synchronized (interpreterProcessCreationLock) {
+      if (expectedProcess == null || remoteInterpreterProcess != expectedProcess) {
+        return false;
+      }
+      try {
+        interpreterSetting.getRecoveryStorage().onTerminalProtocolCapability(expectedProcess);
+        return true;
+      } catch (IOException e) {
+        LOGGER.error("Unable to persist terminal protocol capability", e);
+        return false;
+      }
+    }
+  }
+
+  private boolean terminateTerminalProcess(RemoteInterpreterProcess process) {
+    TerminalTerminationResult result;
+    terminalTerminationInProgress = true;
+    try {
+      result = process.terminateTerminalProcess(
+          false,
+          () -> interpreterSetting.getRecoveryStorage()
+              .onTerminalShutdownAcknowledged(process),
+          TERMINAL_STOP_TIMEOUT_MILLIS);
+    } finally {
+      terminalTerminationInProgress = false;
+    }
+    if (!result.isConfirmed()) {
+      LOGGER.error(
+          "Terminal shutdown was not proven for interpreter group {}: "
+              + "shutdownAck={}, listenerClosed={}, journaled={}, providerDead={}, endpointDead={}",
+          id, result.isShutdownAcknowledged(), result.isListenerClosed(),
+          result.isShutdownJournaled(), result.isProviderTerminated(),
+          result.isEndpointTerminated());
+      return false;
+    }
+    try {
+      interpreterSetting.getRecoveryStorage().onTerminalProcessStopped(process);
+      return true;
+    } catch (IOException e) {
+      LOGGER.error("Unable to durably tombstone terminated terminal process", e);
+      return false;
+    }
   }
 
 
@@ -101,22 +227,22 @@ public class ManagedInterpreterGroup extends InterpreterGroup {
    * Close all interpreter instances in this session
    * @param sessionId
    */
-  public synchronized void close(String sessionId) {
+  public void close(String sessionId) {
     LOGGER.info("Close Session: {} for interpreter setting: {}", sessionId, interpreterSetting.getName());
     close(sessions.remove(sessionId));
     //TODO(zjffdu) whether close InterpreterGroup if there's no session left in Zeppelin Server
-    if (sessions.isEmpty() && interpreterSetting != null) {
-      LOGGER.info("Remove this InterpreterGroup: {} as all the sessions are closed", id);
-      interpreterSetting.removeInterpreterGroup(id);
-      if (remoteInterpreterProcess != null) {
-        LOGGER.info("Kill RemoteInterpreterProcess");
-        remoteInterpreterProcess.stop();
-        try {
-          interpreterSetting.getRecoveryStorage().onInterpreterClientStop(remoteInterpreterProcess);
-        } catch (IOException e) {
-          LOGGER.error("Fail to store recovery data", e);
-        }
-        remoteInterpreterProcess = null;
+    RemoteInterpreterProcess processToStop = remoteInterpreterProcess;
+    if (sessions.isEmpty() && processToStop != null
+        && !stopInterpreterProcess(processToStop)) {
+      LOGGER.error(
+          "Keeping InterpreterGroup {} because process shutdown was not proven", id);
+      return;
+    }
+    synchronized (this) {
+      if (sessions.isEmpty() && interpreterSetting != null
+          && remoteInterpreterProcess == null) {
+        LOGGER.info("Remove this InterpreterGroup: {} as all the sessions are closed", id);
+        interpreterSetting.removeInterpreterGroup(id);
       }
     }
   }

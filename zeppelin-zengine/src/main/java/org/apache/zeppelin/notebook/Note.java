@@ -57,6 +57,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -500,16 +501,41 @@ public class Note implements JsonSerializable {
    * @return a paragraph that was deleted, or <code>null</code> otherwise
    */
   public Paragraph removeParagraph(String user, String paragraphId) {
-    removeAllAngularObjectInParagraph(user, paragraphId);
-    interpreterSettingManager.removeResourcesBelongsToParagraph(getId(), paragraphId);
     for (Paragraph p : paragraphs) {
       if (p.getId().equals(paragraphId)) {
+        LiveTerminalExecutionRegistry.instance.revokeParagraph(p);
+        removeAllAngularObjectInParagraph(user, paragraphId);
+        interpreterSettingManager.removeResourcesBelongsToParagraph(getId(), paragraphId);
         paragraphs.remove(p);
         fireParagraphRemoveEvent(p);
         return p;
       }
     }
     return null;
+  }
+
+  public void revokeTerminalExecutions() {
+    revokeTerminalExecutions(executionAuth -> true);
+  }
+
+  public void revokeTerminalExecutions(Predicate<AuthenticationInfo> shouldRevoke) {
+    for (Paragraph paragraph : paragraphs) {
+      revokeTerminalExecutions(paragraph, shouldRevoke);
+    }
+  }
+
+  private void revokeTerminalExecutions(
+      Paragraph paragraph, Predicate<AuthenticationInfo> shouldRevoke) {
+    AuthenticationInfo executionAuth = paragraph.getTerminalExecutionAuth();
+    if (executionAuth != null && shouldRevoke.test(executionAuth)) {
+      paragraph.revokeTerminalExecution();
+    }
+    for (Paragraph userParagraph : paragraph.getUserParagraphMap().values()) {
+      executionAuth = userParagraph.getTerminalExecutionAuth();
+      if (executionAuth != null && shouldRevoke.test(executionAuth)) {
+        userParagraph.revokeTerminalExecution();
+      }
+    }
   }
 
   public void clearParagraphOutputFields(Paragraph p) {

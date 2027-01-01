@@ -16,6 +16,7 @@ import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
   Component,
+  ElementRef,
   EventEmitter,
   Injector,
   Input,
@@ -68,6 +69,29 @@ import {
   TableVisualization
 } from '@zeppelin/visualizations';
 
+import { NotebookService } from '../../../../services/notebook.service';
+
+interface TerminalAuthorizationRequest {
+  type: string;
+  noteId: string;
+  paragraphId: string;
+  challenge: string;
+}
+
+interface TerminalAuthorizationState {
+  key: string;
+  iframe: HTMLIFrameElement;
+  frame: Window;
+  src: string;
+  origin: string;
+  request: TerminalAuthorizationRequest;
+  proof?: string;
+  failed?: boolean;
+  inFlight?: boolean;
+  retryTimer?: number;
+  deadline: number;
+}
+
 interface VisualizationItem {
   id: string;
   name: string;
@@ -97,9 +121,12 @@ type VisualizationItemType = ClassicVisualizationItem | ModernVisualizationItem;
   changeDetection: ChangeDetectionStrategy.OnPush
 })
 export class NotebookParagraphResultComponent implements OnInit, AfterViewInit, OnDestroy {
+  private static readonly TERMINAL_AUTHORIZATION_RETRY_WINDOW_MS = 120_000;
+  private static readonly TERMINAL_AUTHORIZATION_RETRY_DELAY_MS = 250;
   @Input() result!: ParagraphIResultsMsgItem;
   @Input() config?: ParagraphConfigResult;
   @Input() id!: string;
+  @Input() noteId?: string | null;
   @Input() published = false;
   @Input() currentCol?: number = 12;
   @Input() isPending!: boolean;
@@ -108,6 +135,7 @@ export class NotebookParagraphResultComponent implements OnInit, AfterViewInit, 
   @ViewChild(CdkPortalOutlet, { static: false }) portalOutlet!: CdkPortalOutlet;
 
   private destroy$ = new Subject();
+  private terminalAuthorizationStates = new Map<Window, TerminalAuthorizationState>();
   datasetType = DatasetType;
   angularComponent: DynamicTemplate | null = null;
   innerHTML: string | SafeHtml = '';
@@ -174,6 +202,8 @@ export class NotebookParagraphResultComponent implements OnInit, AfterViewInit, 
 
   constructor(
     public injector: Injector,
+    private host: ElementRef<HTMLElement>,
+    private notebookService: NotebookService,
     private viewContainerRef: ViewContainerRef,
     private cdr: ChangeDetectorRef,
     private runtimeCompilerService: RuntimeCompilerService,
@@ -549,11 +579,190 @@ export class NotebookParagraphResultComponent implements OnInit, AfterViewInit, 
     this.sizeChange.emit({ width, height, col });
   }
 
+  private isCurrentTerminalAuthorizationState(state: TerminalAuthorizationState): boolean {
+    const host = this.host.nativeElement;
+    return (
+      this.terminalAuthorizationStates.get(state.frame) === state &&
+      this.noteId === state.request.noteId &&
+      this.id === state.request.paragraphId &&
+      host.contains(state.iframe) &&
+      state.iframe.contentWindow === state.frame &&
+      state.iframe.src === state.src
+    );
+  }
+
+  private postTerminalAuthorizationProof(state: TerminalAuthorizationState): void {
+    if (!state.proof || !this.isCurrentTerminalAuthorizationState(state)) {
+      return;
+    }
+    state.frame.postMessage(
+      {
+        type: 'ZEPPELIN_TERMINAL_AUTH_RESPONSE',
+        noteId: state.request.noteId,
+        paragraphId: state.request.paragraphId,
+        challenge: state.request.challenge,
+        proof: state.proof
+      },
+      state.origin
+    );
+  }
+
+  private postTerminalAuthorizationPending(state: TerminalAuthorizationState): void {
+    if (!this.isCurrentTerminalAuthorizationState(state)) {
+      return;
+    }
+    state.frame.postMessage(
+      {
+        type: 'ZEPPELIN_TERMINAL_AUTH_PENDING',
+        noteId: state.request.noteId,
+        paragraphId: state.request.paragraphId,
+        challenge: state.request.challenge
+      },
+      state.origin
+    );
+  }
+
+  private postTerminalAuthorizationError(state: TerminalAuthorizationState): void {
+    if (!this.isCurrentTerminalAuthorizationState(state)) {
+      return;
+    }
+    state.frame.postMessage(
+      {
+        type: 'ZEPPELIN_TERMINAL_AUTH_ERROR',
+        noteId: state.request.noteId,
+        paragraphId: state.request.paragraphId,
+        challenge: state.request.challenge
+      },
+      state.origin
+    );
+  }
+
+  private failTerminalAuthorization(state: TerminalAuthorizationState): void {
+    if (!this.isCurrentTerminalAuthorizationState(state) || state.failed) {
+      return;
+    }
+    state.failed = true;
+    this.postTerminalAuthorizationError(state);
+  }
+
+  private requestTerminalAuthorizationProof(state: TerminalAuthorizationState): void {
+    if (state.inFlight || state.proof || state.failed || !this.isCurrentTerminalAuthorizationState(state)) {
+      return;
+    }
+    if (Date.now() >= state.deadline) {
+      this.failTerminalAuthorization(state);
+      return;
+    }
+    state.inFlight = true;
+    this.notebookService
+      .createTerminalAuthorizationProof(
+        state.request.noteId, state.request.paragraphId, state.request.challenge)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: proof => {
+          state.inFlight = false;
+          if (this.isCurrentTerminalAuthorizationState(state)) {
+            state.proof = proof;
+            this.postTerminalAuthorizationProof(state);
+          }
+        },
+        error: (error: { status?: number } | null) => {
+          state.inFlight = false;
+          if (!this.isCurrentTerminalAuthorizationState(state)) {
+            return;
+          }
+          if (error?.status === 409 && Date.now() < state.deadline) {
+            this.postTerminalAuthorizationPending(state);
+            state.retryTimer = window.setTimeout(() => {
+              state.retryTimer = undefined;
+              this.requestTerminalAuthorizationProof(state);
+            }, NotebookParagraphResultComponent.TERMINAL_AUTHORIZATION_RETRY_DELAY_MS);
+            return;
+          }
+          this.failTerminalAuthorization(state);
+        }
+      });
+  }
+
+  private readonly authorizeTerminal = (event: MessageEvent<TerminalAuthorizationRequest | null>): void => {
+    const request = event.data;
+    if (
+      request?.type !== 'ZEPPELIN_TERMINAL_AUTH_REQUEST' ||
+      !this.noteId ||
+      request.noteId !== this.noteId ||
+      request.paragraphId !== this.id ||
+      typeof request.challenge !== 'string' ||
+      !/^[A-Za-z0-9_-]{43}$/.test(request.challenge)
+    ) {
+      return;
+    }
+    const host = this.host.nativeElement;
+    const iframe = Array.from(host.querySelectorAll<HTMLIFrameElement>('iframe[data-zeppelin-terminal="true"]')).find(
+      candidate => candidate.contentWindow === event.source
+    );
+    const frame = iframe?.contentWindow;
+    if (!iframe || !frame) {
+      return;
+    }
+    const src = iframe.src;
+    let url: URL;
+    try {
+      url = new URL(src, document.baseURI);
+    } catch {
+      return;
+    }
+    const fragment = new URLSearchParams(url.hash.slice(1));
+    if (
+      url.origin !== event.origin ||
+      fragment.get('noteId') !== this.noteId ||
+      fragment.get('paragraphId') !== this.id ||
+      fragment.get('challenge') !== request.challenge
+    ) {
+      return;
+    }
+    const key = `${request.noteId}\u0000${request.paragraphId}\u0000${request.challenge}`;
+    const existingState = this.terminalAuthorizationStates.get(frame);
+    if (existingState?.key === key) {
+      if (existingState.failed) {
+        return;
+      }
+      this.postTerminalAuthorizationPending(existingState);
+      this.postTerminalAuthorizationProof(existingState);
+      if (!existingState.retryTimer) {
+        this.requestTerminalAuthorizationProof(existingState);
+      }
+      return;
+    }
+    if (existingState?.retryTimer) {
+      window.clearTimeout(existingState.retryTimer);
+    }
+    const state: TerminalAuthorizationState = {
+      key,
+      iframe,
+      frame,
+      src,
+      origin: event.origin,
+      request,
+      deadline: Date.now() + NotebookParagraphResultComponent.TERMINAL_AUTHORIZATION_RETRY_WINDOW_MS
+    };
+    this.terminalAuthorizationStates.set(frame, state);
+    this.postTerminalAuthorizationPending(state);
+    this.requestTerminalAuthorizationProof(state);
+  };
+
   ngAfterViewInit(): void {
+    window.addEventListener('message', this.authorizeTerminal);
     this.renderDefaultDisplay();
   }
 
   ngOnDestroy(): void {
+    window.removeEventListener('message', this.authorizeTerminal);
+    this.terminalAuthorizationStates.forEach(state => {
+      if (state.retryTimer) {
+        window.clearTimeout(state.retryTimer);
+      }
+    });
+    this.terminalAuthorizationStates.clear();
     this.destroyVisualizations();
     this.classicVisualizationService.destroyAllInstances(true);
     this.destroy$.next();

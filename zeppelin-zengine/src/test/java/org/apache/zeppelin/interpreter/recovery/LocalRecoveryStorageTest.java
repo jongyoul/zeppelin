@@ -26,7 +26,10 @@ import org.apache.zeppelin.interpreter.Interpreter;
 import org.apache.zeppelin.interpreter.InterpreterContext;
 import org.apache.zeppelin.interpreter.InterpreterException;
 import org.apache.zeppelin.interpreter.InterpreterOption;
+import org.apache.zeppelin.interpreter.InterpreterInfo;
 import org.apache.zeppelin.interpreter.InterpreterSetting;
+import org.apache.zeppelin.interpreter.InterpreterSettingManager;
+import org.apache.zeppelin.interpreter.RemoteInterpreterEventServer;
 import org.apache.zeppelin.interpreter.remote.RemoteInterpreter;
 import org.apache.zeppelin.user.AuthenticationInfo;
 import org.junit.jupiter.api.AfterEach;
@@ -35,8 +38,15 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.List;
+import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class LocalRecoveryStorageTest extends AbstractInterpreterTest {
   private File recoveryDir = null;
@@ -113,5 +123,80 @@ class LocalRecoveryStorageTest extends AbstractInterpreterTest {
 
     interpreterSetting.close();
     assertEquals(0, interpreterSettingManager.getRecoveryStorage().restore().size());
+  }
+
+  @Test
+  void endpointFailureWithoutShutdownAckRetainsQuarantineAcrossRestart() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        RecoveredProcessSupervisor.currentProviderIdentity() != null);
+    Process oldInterpreter = new ProcessBuilder("sh", "-c", "exec sleep 30").start();
+    try {
+      ProcessHandle handle = oldInterpreter.toHandle();
+      String providerHandle = RecoveredProcessSupervisor.createLocalHandle(handle);
+      String record = "terminal-group\t127.0.0.1:1\t"
+          + RecoveryUtils.TERMINAL_AUTH_CAPABILITY + "\t"
+          + RecoveryUtils.TERMINAL_AUTH_PENDING + "\t" + providerHandle;
+      File recoveryFile = new File(recoveryDir, "terminal.recovery");
+      org.apache.zeppelin.util.FileUtils.atomicWriteToFile(record, recoveryFile);
+
+      InterpreterSettingManager manager = terminalSettingManager();
+      LocalRecoveryStorage firstRestart = new LocalRecoveryStorage(zConf, manager);
+      attachTerminalJournal(firstRestart, manager);
+      assertThrows(IOException.class, firstRestart::restore);
+      assertFalse(oldInterpreter.isAlive());
+      assertEquals(record, org.apache.zeppelin.util.FileUtils.readFromFile(recoveryFile));
+
+      LocalRecoveryStorage secondRestart = new LocalRecoveryStorage(zConf, manager);
+      attachTerminalJournal(secondRestart, manager);
+      assertThrows(IOException.class, secondRestart::restore);
+    } finally {
+      oldInterpreter.destroyForcibly();
+    }
+  }
+
+  @Test
+  void crashAfterProviderShutdownBeforeRewriteIsRecoveredIdempotently() throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        RecoveredProcessSupervisor.currentProviderIdentity() != null);
+    Process oldInterpreter = new ProcessBuilder("sh", "-c", "exec sleep 30").start();
+    ProcessHandle handle = oldInterpreter.toHandle();
+    String providerHandle = RecoveredProcessSupervisor.createLocalHandle(handle);
+    assertTrue(RecoveredProcessSupervisor.terminate(providerHandle, 5_000));
+    String record = "terminal-group\t127.0.0.1:1\t"
+        + RecoveryUtils.TERMINAL_AUTH_CAPABILITY + "\t"
+        + RecoveryUtils.TERMINAL_AUTH_CAPABILITY + ":process\t" + providerHandle;
+    File recoveryFile = new File(recoveryDir, "terminal.recovery");
+    org.apache.zeppelin.util.FileUtils.atomicWriteToFile(record, recoveryFile);
+
+    InterpreterSettingManager manager = terminalSettingManager();
+    LocalRecoveryStorage restart = new LocalRecoveryStorage(zConf, manager);
+    attachTerminalJournal(restart, manager);
+    assertThrows(IOException.class, restart::restore);
+    assertEquals(record, org.apache.zeppelin.util.FileUtils.readFromFile(recoveryFile));
+  }
+
+  private InterpreterSettingManager terminalSettingManager() {
+    InterpreterSetting setting = mock(InterpreterSetting.class);
+    when(setting.getInterpreterInfos()).thenReturn(List.of(new InterpreterInfo(
+        "org.apache.zeppelin.shell.TerminalInterpreter", "terminal", true, null, null)));
+    when(setting.hasTerminalInterpreter()).thenReturn(true);
+    when(setting.getJavaProperties()).thenReturn(new Properties());
+    InterpreterSettingManager manager = mock(InterpreterSettingManager.class);
+    RemoteInterpreterEventServer eventServer = mock(RemoteInterpreterEventServer.class);
+    when(eventServer.getHost()).thenReturn("127.0.0.1");
+    when(eventServer.getPort()).thenReturn(1);
+    when(manager.getInterpreterEventServer()).thenReturn(eventServer);
+    when(manager.getByName("terminal")).thenReturn(setting);
+    return manager;
+  }
+
+  private void attachTerminalJournal(
+      RecoveryStorage storage, InterpreterSettingManager manager) throws IOException {
+    storage.attachInterpreterSettingManager(manager);
+    storage.setTerminalRecoveryJournalForTesting(
+        new TerminalRecoveryJournal(zConf, manager,
+            recoveryDir.toPath().resolve("terminal-supervision"),
+            RecoveredProcessSupervisor.currentProviderIdentity(),
+            RecoveredProcessSupervisor.createLocalHandle(ProcessHandle.current()), false));
   }
 }

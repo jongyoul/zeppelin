@@ -28,6 +28,10 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -54,8 +58,10 @@ import org.apache.zeppelin.interpreter.thrift.InterpreterCompletion;
 import org.apache.zeppelin.resource.ResourcePool;
 import org.apache.zeppelin.scheduler.Job;
 import org.apache.zeppelin.scheduler.JobWithProgressPoller;
+import org.apache.zeppelin.ticket.TicketContainer;
 import org.apache.zeppelin.user.AuthenticationInfo;
 import org.apache.zeppelin.user.Credentials;
+import org.apache.zeppelin.user.SessionProof;
 import org.apache.zeppelin.user.UserCredentials;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -69,6 +75,15 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
     JsonSerializable {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(Paragraph.class);
+  private static final String TERMINAL_SERVER_GENERATION = SessionProof.generateKey();
+  private static final long TERMINAL_LEASE_RENEWAL_INTERVAL_MILLIS =
+      TimeUnit.SECONDS.toMillis(10);
+  private static final ScheduledExecutorService TERMINAL_LEASE_EXECUTOR =
+      Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "terminal-control-lease-renewal");
+        thread.setDaemon(true);
+        return thread;
+      });
 
   private String title;
   // text is composed of intpText and scriptText.
@@ -91,6 +106,10 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
   private transient String interpreterGroupId;
   private transient Note note;
   private transient AuthenticationInfo subject;
+  private transient volatile AuthenticationInfo terminalExecutionAuth;
+  private transient volatile Interpreter terminalExecutionInterpreter;
+  private transient ScheduledFuture<?> terminalLeaseRenewalTask;
+  private transient long terminalLeaseSequence;
   // personalized
   private transient Map<String, Paragraph> userParagraphMap = new HashMap<>();
   private transient Map<String, String> localProperties = new HashMap<>();
@@ -161,6 +180,9 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
   }
 
   public void clearUserParagraphs() {
+    for (Paragraph userParagraph : userParagraphMap.values()) {
+      userParagraph.revokeTerminalExecution();
+    }
     userParagraphMap.clear();
   }
 
@@ -195,6 +217,188 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
 
   public AuthenticationInfo getAuthenticationInfo() {
     return subject;
+  }
+
+  public AuthenticationInfo getTerminalExecutionAuth() {
+    return terminalExecutionAuth;
+  }
+
+  public enum TerminalAuthorizationState {
+    CURRENT,
+    PENDING,
+    DENIED
+  }
+
+  public synchronized TerminalAuthorizationState terminalAuthorizationState(
+      AuthenticationInfo executionAuth) {
+    if (!hasCompleteTerminalExecutionIdentity(executionAuth)
+        || !sameTerminalExecution(terminalExecutionAuth, executionAuth)
+        || terminalExecutionInterpreter == null
+        || !isCurrentTerminalParagraph(executionAuth)
+        || (terminalExecutionInterpreter instanceof RemoteInterpreter
+            && !((RemoteInterpreter) terminalExecutionInterpreter)
+                .isTerminalExecutionCurrent(executionAuth))) {
+      return TerminalAuthorizationState.DENIED;
+    }
+    return LiveTerminalExecutionRegistry.instance.isCurrent(this, executionAuth)
+        ? TerminalAuthorizationState.CURRENT : TerminalAuthorizationState.PENDING;
+  }
+
+  public synchronized boolean isTerminalExecutionCurrent(AuthenticationInfo executionAuth) {
+    return terminalAuthorizationState(executionAuth) == TerminalAuthorizationState.CURRENT;
+  }
+
+  private static boolean hasCompleteTerminalExecutionIdentity(AuthenticationInfo auth) {
+    return auth != null
+        && !StringUtils.isEmpty(auth.getUser())
+        && !StringUtils.isEmpty(auth.getTicket())
+        && !StringUtils.isEmpty(auth.getTerminalRoleFingerprint())
+        && !StringUtils.isEmpty(auth.getTerminalAuthorizationId())
+        && !StringUtils.isEmpty(auth.getTerminalExecutionGeneration())
+        && !StringUtils.isEmpty(auth.getTerminalSessionGeneration())
+        && !StringUtils.isEmpty(auth.getTerminalInterpreterProcessId())
+        && !StringUtils.isEmpty(auth.getTerminalInterpreterSessionId())
+        && !StringUtils.isEmpty(auth.getTerminalInterpreterProtocolId())
+        && !StringUtils.isEmpty(auth.getTerminalServerGeneration());
+  }
+
+  public void revokeTerminalExecution() {
+    revokeTerminalExecution(null);
+  }
+
+  public boolean revokeTerminalExecution(AuthenticationInfo expectedExecutionAuth) {
+    AuthenticationInfo executionAuth;
+    Interpreter executionInterpreter;
+    synchronized (this) {
+      executionAuth = terminalExecutionAuth;
+      executionInterpreter = terminalExecutionInterpreter;
+      if (executionAuth == null
+          || (expectedExecutionAuth != null
+              && !sameTerminalExecution(executionAuth, expectedExecutionAuth))) {
+        return false;
+      }
+      cancelTerminalLeaseRenewal();
+      terminalExecutionAuth = null;
+      terminalExecutionInterpreter = null;
+    }
+    RuntimeException failure = null;
+    if (executionInterpreter != null) {
+      Map<String, String> revocationProperties = new HashMap<>(localProperties);
+      revocationProperties.put(
+          AuthenticationInfo.TERMINAL_REVOCATION_LOCAL_PROPERTY,
+          AuthenticationInfo.TERMINAL_REVOCATION_VERSION);
+      try {
+        executionInterpreter.cancel(
+            getInterpreterContext(executionAuth, revocationProperties));
+      } catch (InterpreterException e) {
+        failure = new IllegalStateException("Unable to revoke terminal execution", e);
+      }
+    }
+    LiveTerminalExecutionRegistry.instance.unregister(this, executionAuth);
+    if (failure != null) {
+      throw failure;
+    }
+    return true;
+  }
+
+  private static boolean sameTerminalExecution(
+      AuthenticationInfo left, AuthenticationInfo right) {
+    return left == right
+        || (left != null && right != null
+            && StringUtils.equals(left.getTicket(), right.getTicket())
+            && StringUtils.equals(
+                left.getTerminalServerGeneration(), right.getTerminalServerGeneration())
+            && StringUtils.equals(
+                left.getTerminalExecutionGeneration(),
+                right.getTerminalExecutionGeneration())
+            && StringUtils.equals(
+                left.getTerminalAuthorizationId(), right.getTerminalAuthorizationId())
+            && StringUtils.equals(
+                left.getTerminalSessionGeneration(), right.getTerminalSessionGeneration())
+            && StringUtils.equals(
+                left.getTerminalInterpreterProcessId(),
+                right.getTerminalInterpreterProcessId())
+            && StringUtils.equals(
+                left.getTerminalInterpreterSessionId(),
+                right.getTerminalInterpreterSessionId())
+            && StringUtils.equals(
+                left.getTerminalInterpreterProtocolId(),
+                right.getTerminalInterpreterProtocolId()));
+  }
+
+  private synchronized void cancelTerminalLeaseRenewal() {
+    if (terminalLeaseRenewalTask != null) {
+      terminalLeaseRenewalTask.cancel(false);
+      terminalLeaseRenewalTask = null;
+    }
+  }
+
+  private void startTerminalLeaseRenewal(
+      AuthenticationInfo executionAuth, Interpreter executionInterpreter)
+      throws InterpreterException {
+    renewTerminalLease(executionAuth, executionInterpreter);
+    synchronized (this) {
+      if (!sameTerminalExecution(terminalExecutionAuth, executionAuth)
+          || terminalExecutionInterpreter != executionInterpreter) {
+        return;
+      }
+      cancelTerminalLeaseRenewal();
+      terminalLeaseRenewalTask = TERMINAL_LEASE_EXECUTOR.scheduleWithFixedDelay(() -> {
+        try {
+          renewTerminalLease(executionAuth, executionInterpreter);
+        } catch (InterpreterException | RuntimeException e) {
+          LOGGER.error("Terminal control lease renewal failed", e);
+          try {
+            revokeTerminalExecution();
+          } catch (RuntimeException revokeFailure) {
+            LOGGER.error("Terminal execution could not be revoked after lease failure",
+                revokeFailure);
+          }
+        }
+      }, TERMINAL_LEASE_RENEWAL_INTERVAL_MILLIS,
+          TERMINAL_LEASE_RENEWAL_INTERVAL_MILLIS, TimeUnit.MILLISECONDS);
+    }
+  }
+
+  private void renewTerminalLease(
+      AuthenticationInfo executionAuth, Interpreter executionInterpreter)
+      throws InterpreterException {
+    synchronized (this) {
+      if (!sameTerminalExecution(terminalExecutionAuth, executionAuth)
+          || terminalExecutionInterpreter != executionInterpreter) {
+        return;
+      }
+      if (!LiveTerminalExecutionRegistry.instance.isCurrent(this, executionAuth)) {
+        throw new InterpreterException(
+            "Terminal authentication or note authorization is no longer current");
+      }
+      if (!isCurrentTerminalParagraph(executionAuth)) {
+        throw new InterpreterException(
+            "Terminal paragraph execution is no longer current");
+      }
+      executionAuth.setTerminalControlLeaseSequence(++terminalLeaseSequence);
+    }
+    Map<String, String> leaseProperties = new HashMap<>(localProperties);
+    leaseProperties.put(
+        AuthenticationInfo.TERMINAL_LEASE_RENEWAL_LOCAL_PROPERTY,
+        AuthenticationInfo.TERMINAL_LEASE_VERSION);
+    executionInterpreter.cancel(getInterpreterContext(executionAuth, leaseProperties));
+    if (executionInterpreter instanceof RemoteInterpreter
+        && !((RemoteInterpreter) executionInterpreter)
+            .isTerminalExecutionCurrent(executionAuth)) {
+      throw new InterpreterException(
+          "Terminal interpreter process changed during control lease renewal");
+    }
+  }
+
+  private boolean isCurrentTerminalParagraph(AuthenticationInfo executionAuth) {
+    if (note == null || note.isRemoved()) {
+      return false;
+    }
+    Paragraph current = note.getParagraph(getId());
+    return current == this
+        || (current != null
+            && current.getUserParagraphMap().get(executionAuth.getUser()) == this);
   }
 
   public void setAuthenticationInfo(AuthenticationInfo subject) {
@@ -455,7 +659,34 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
 
       LOGGER.debug("RUN : {}", script);
       try {
-        InterpreterContext context = getInterpreterContext();
+        AuthenticationInfo executionAuth = subject;
+        if ("org.apache.zeppelin.shell.TerminalInterpreter".equals(interpreter.getClassName())) {
+          revokeTerminalExecution();
+          executionAuth = new AuthenticationInfo(
+              executionAuth.getUser(), executionAuth.getRoles(), executionAuth.getTicket());
+          executionAuth.setUserCredentials(subject.getUserCredentials());
+          executionAuth.setExecutionProofKey(SessionProof.generateKey());
+          executionAuth.setTerminalAuthorizationId(SessionProof.generateKey());
+          executionAuth.setTerminalExecutionGeneration(SessionProof.generateKey());
+          executionAuth.setTerminalSessionGeneration(SessionProof.generateKey());
+          executionAuth.setTerminalServerGeneration(TERMINAL_SERVER_GENERATION);
+          executionAuth.setTerminalControlLeaseKey(SessionProof.generateKey());
+          executionAuth.setTerminalControlLeaseSequence(0);
+          executionAuth.setTerminalPersonalizedExecution(note.isPersonalizedMode());
+          TicketContainer.Entry ticketEntry = TicketContainer.instance.getCurrentTicketEntry(
+              executionAuth.getUser(), executionAuth.getTicket());
+          if (ticketEntry == null) {
+            throw new InterpreterException(
+                "Terminal authentication session is no longer current");
+          }
+          executionAuth.setTerminalRoleFingerprint(ticketEntry.getRoleFingerprint());
+          terminalLeaseSequence = 0;
+          terminalExecutionAuth = executionAuth;
+          terminalExecutionInterpreter = interpreter;
+        } else {
+          revokeTerminalExecution();
+        }
+        InterpreterContext context = getInterpreterContext(executionAuth);
         InterpreterContext.set(context);
 
         // Inject credentials
@@ -472,6 +703,26 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
           ret = credinjector.hidePasswords(ret);
         } else {
           ret = interpreter.interpret(script, context);
+        }
+        if (terminalExecutionAuth == executionAuth) {
+          if (ret.code() == Code.SUCCESS) {
+            try {
+              if (!LiveTerminalExecutionRegistry.instance.register(this, executionAuth)) {
+                throw new InterpreterException(
+                    "Terminal note generation was evicted before registration");
+              }
+              startTerminalLeaseRenewal(executionAuth, interpreter);
+            } catch (InterpreterException | RuntimeException e) {
+              try {
+                revokeTerminalExecution(executionAuth);
+              } catch (RuntimeException cleanupFailure) {
+                e.addSuppressed(cleanupFailure);
+              }
+              throw e;
+            }
+          } else {
+            revokeTerminalExecution();
+          }
         }
 
         if (interpreter.getFormType() == FormType.NATIVE) {
@@ -515,6 +766,15 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
   }
 
   private InterpreterContext getInterpreterContext() {
+    return getInterpreterContext(subject);
+  }
+
+  private InterpreterContext getInterpreterContext(AuthenticationInfo authInfo) {
+    return getInterpreterContext(authInfo, localProperties);
+  }
+
+  private InterpreterContext getInterpreterContext(
+      AuthenticationInfo authInfo, Map<String, String> contextLocalProperties) {
     AngularObjectRegistry registry = null;
     ResourcePool resourcePool = null;
     String replName = null;
@@ -527,15 +787,15 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
     }
 
     Credentials credentials = note.getCredentials();
-    if (subject != null) {
+    if (authInfo != null) {
       UserCredentials userCredentials;
       try {
-        userCredentials = credentials.getUserCredentials(subject.getUser());
+        userCredentials = credentials.getUserCredentials(authInfo.getUser());
       } catch (IOException e) {
         LOGGER.warn("Unable to get Usercredentials. Working with empty UserCredentials", e);
         userCredentials = new UserCredentials();
       }
-      subject.setUserCredentials(userCredentials);
+      authInfo.setUserCredentials(userCredentials);
     }
 
     return InterpreterContext.builder()
@@ -545,8 +805,8 @@ public class Paragraph extends JobWithProgressPoller<InterpreterResult> implemen
             .setReplName(replName)
             .setParagraphTitle(title)
             .setParagraphText(text)
-            .setAuthenticationInfo(subject)
-            .setLocalProperties(localProperties)
+            .setAuthenticationInfo(authInfo)
+            .setLocalProperties(contextLocalProperties)
             .setConfig(config)
             .setGUI(settings)
             .setNoteGUI(getNoteGui())
