@@ -827,4 +827,50 @@ describe('Message connection lifecycle', () => {
     expect(ControlledWebSocket.attempts).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('ignores a delayed abnormal close from the socket closed before a new ticket is bootstrapped', () => {
+    const message = createMessage();
+    const closed = vi.fn();
+    message.closed().subscribe(closed);
+    message.bootstrap({ ...ticket, ticket: 'old-ticket' }, url);
+    const old = latestSocket();
+    old.open();
+    const staleClose = old.onclose;
+
+    message.close();
+    message.bootstrap({ ...ticket, ticket: 'new-ticket' }, url);
+    expect(old.close).toHaveBeenCalledOnce();
+    expect(ControlledWebSocket.attempts).toBe(1);
+    old.finishClose(1005);
+    expect(ControlledWebSocket.attempts).toBe(2);
+    const replacement = latestSocket();
+    replacement.open();
+    staleClose?.(new CloseEvent('close', { code: 1005 }));
+    vi.advanceTimersByTime(5000);
+    message.listNodes();
+
+    expect(ControlledWebSocket.attempts).toBe(2);
+    expect(ControlledWebSocket.maxConcurrent).toBe(1);
+    expect(message.connectedStatus).toBe(true);
+    expect(closed).not.toHaveBeenCalled();
+    expect(old.sent).toEqual([]);
+    expect(replacement.sent.map(data => JSON.parse(data))).toEqual([
+      expect.objectContaining({ op: OP.LIST_NOTES, ticket: 'new-ticket' })
+    ]);
+  });
+
+  it('cancels the pending reconnect of an abnormally closed socket on explicit close', () => {
+    const message = createMessage();
+    message.bootstrap({ ...ticket, ticket: 'expired-ticket' }, url);
+    const socket = latestSocket();
+    socket.open();
+    socket.finishClose(1006);
+
+    message.close();
+    vi.advanceTimersByTime(60000);
+
+    expect(ControlledWebSocket.attempts).toBe(1);
+    expect(message.getWsInstance()).toBeNull();
+    expect(message.connectedStatus).toBe(false);
+  });
 });

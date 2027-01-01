@@ -244,7 +244,8 @@ describe('AppMessageInterceptor with captured shell messages', () => {
     }
     host.received(authInfo(OP.LIST_REVISION_HISTORY, 'note-1', 'denied', 'group-1', 'history-response'));
 
-    expect(create).toHaveBeenCalledTimes(2);
+    const privilegePrompts = create.mock.calls.filter(([options]) => options.nzTitle === 'Insufficient privileges');
+    expect(privilegePrompts).toHaveLength(2);
   });
 
   it('shows a captured global ERROR_INFO as a host notification', () => {

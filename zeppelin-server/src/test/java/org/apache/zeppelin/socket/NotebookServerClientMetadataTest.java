@@ -36,6 +36,7 @@ import org.apache.zeppelin.interpreter.InterpreterOption;
 import org.apache.zeppelin.interpreter.InterpreterSetting;
 import org.apache.zeppelin.interpreter.InterpreterSettingManager;
 import org.apache.zeppelin.notebook.Notebook;
+import org.apache.zeppelin.ticket.TestTickets;
 import org.apache.zeppelin.ticket.TicketContainer;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -85,11 +86,12 @@ class NotebookServerClientMetadataTest {
   private JsonObject responseFor(String principal, Set<String> roles, OP request, OP response)
       throws IOException {
     server.setZeppelinConfiguration(conf);
-    NotebookSocket socket = mock(NotebookSocket.class);
+    NotebookSocket socket = NotebookServerTest.createWebSocket();
     when(socket.getUser()).thenReturn(principal);
+    TicketContainer.Entry ticket = TestTickets.issue(principal, roles);
     Message message = new Message(request);
     message.principal = principal;
-    message.ticket = TicketContainer.instance.getTicket(principal, roles);
+    message.ticket = ticket.getTicket();
     try {
       server.onMessage(socket, message.toJson());
       ArgumentCaptor<String> wire = ArgumentCaptor.forClass(String.class);
@@ -98,7 +100,7 @@ class NotebookServerClientMetadataTest {
       assertEquals(response.name(), reply.get("op").getAsString());
       return reply.getAsJsonObject("data");
     } finally {
-      TicketContainer.instance.removeTicket(principal);
+      TestTickets.revoke(ticket);
     }
   }
 }

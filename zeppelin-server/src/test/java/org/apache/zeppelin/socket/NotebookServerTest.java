@@ -49,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import com.google.gson.JsonParser;
@@ -82,6 +83,7 @@ import org.apache.zeppelin.scheduler.Job.Status;
 import org.apache.zeppelin.service.JobManagerService;
 import org.apache.zeppelin.service.NotebookService;
 import org.apache.zeppelin.service.ServiceContext;
+import org.apache.zeppelin.ticket.TestTickets;
 import org.apache.zeppelin.ticket.TicketContainer;
 import org.apache.zeppelin.user.AuthenticationInfo;
 import org.junit.jupiter.api.AfterAll;
@@ -759,6 +761,8 @@ class NotebookServerTest extends AbstractTestRestApi {
             .put("paragraphId", "paragraphId");
 
     try {
+      // Note broadcasts are delivered only for notes with an authorization record.
+      authorizationService.createNoteAuth("noteId", anonymous);
       final Notebook notebook = mock(Notebook.class);
       notebookServer.setNotebook(() -> notebook);
       notebookServer.setNotebookService(() -> notebookService);
@@ -780,8 +784,8 @@ class NotebookServerTest extends AbstractTestRestApi {
       when(mdRegistry.addAndNotifyRemoteProcess(varName, value, "noteId", "paragraphId"))
               .thenReturn(ao1);
 
-      NotebookSocket conn = mock(NotebookSocket.class);
-      NotebookSocket otherConn = mock(NotebookSocket.class);
+      NotebookSocket conn = createWebSocket();
+      NotebookSocket otherConn = createWebSocket();
 
       final String mdMsg1 = notebookServer.serializeMessage(new Message(OP.ANGULAR_OBJECT_UPDATE)
               .put("angularObject", ao1)
@@ -805,6 +809,8 @@ class NotebookServerTest extends AbstractTestRestApi {
       // reset these so that it won't affect other tests
       notebookServer.setNotebook(() -> NotebookServerTest.notebook);
       notebookServer.setNotebookService(() -> NotebookServerTest.notebookService);
+      notebookServer.getConnectionManager().noteSocketMap.remove("noteId");
+      authorizationService.removeNoteAuth("noteId");
     }
   }
 
@@ -819,6 +825,8 @@ class NotebookServerTest extends AbstractTestRestApi {
             .put("paragraphId", "paragraphId");
 
     try {
+      // Note broadcasts are delivered only for notes with an authorization record.
+      authorizationService.createNoteAuth("noteId", anonymous);
       final Notebook notebook = mock(Notebook.class);
       notebookServer.setNotebook(() -> notebook);
       notebookServer.setNotebookService(() -> notebookService);
@@ -836,8 +844,8 @@ class NotebookServerTest extends AbstractTestRestApi {
       final AngularObject<String> ao1 = AngularObjectBuilder.build(varName, value, "noteId",
               "paragraphId");
       when(mdRegistry.removeAndNotifyRemoteProcess(varName, "noteId", "paragraphId")).thenReturn(ao1);
-      NotebookSocket conn = mock(NotebookSocket.class);
-      NotebookSocket otherConn = mock(NotebookSocket.class);
+      NotebookSocket conn = createWebSocket();
+      NotebookSocket otherConn = createWebSocket();
 
       final String mdMsg1 = notebookServer.serializeMessage(new Message(OP.ANGULAR_OBJECT_REMOVE)
               .put("angularObject", ao1)
@@ -861,6 +869,8 @@ class NotebookServerTest extends AbstractTestRestApi {
       // reset these so that it won't affect other tests
       notebookServer.setNotebook(() -> NotebookServerTest.notebook);
       notebookServer.setNotebookService(() -> NotebookServerTest.notebookService);
+      notebookServer.getConnectionManager().noteSocketMap.remove("noteId");
+      authorizationService.removeNoteAuth("noteId");
     }
   }
 
@@ -877,12 +887,15 @@ class NotebookServerTest extends AbstractTestRestApi {
     when(noteInfo.getId()).thenReturn(noteId);
     when(otherNoteInfo.getId()).thenReturn(otherNoteId);
     when(mockedNotebook.getNotesInfo()).thenReturn(Arrays.asList(noteInfo, otherNoteInfo));
-    final NotebookSocket conn = mock(NotebookSocket.class);
-    final NotebookSocket otherConn = mock(NotebookSocket.class);
+    final NotebookSocket conn = createWebSocket();
+    final NotebookSocket otherConn = createWebSocket();
     notebookServer.getConnectionManager().noteSocketMap.put(noteId, Collections.singleton(conn));
     notebookServer.getConnectionManager().noteSocketMap.put(otherNoteId, Collections.singleton(otherConn));
 
     try {
+      // Note broadcasts are delivered only for notes with an authorization record.
+      authorizationService.createNoteAuth(noteId, anonymous);
+      authorizationService.createNoteAuth(otherNoteId, anonymous);
       notebookServer.setNotebook(() -> mockedNotebook);
       for (String paragraphId : Arrays.asList("paragraph", null)) {
         AngularObject<String> object = AngularObjectBuilder.build("value", "old", noteId, paragraphId);
@@ -913,6 +926,8 @@ class NotebookServerTest extends AbstractTestRestApi {
       notebookServer.setNotebook(() -> NotebookServerTest.notebook);
       notebookServer.getConnectionManager().noteSocketMap.remove(noteId);
       notebookServer.getConnectionManager().noteSocketMap.remove(otherNoteId);
+      authorizationService.removeNoteAuth(noteId);
+      authorizationService.removeNoteAuth(otherNoteId);
     }
   }
 
@@ -1100,7 +1115,7 @@ class NotebookServerTest extends AbstractTestRestApi {
   @Test
   void runnerDoesNotCreateParagraphWhenRunningLastParagraph() throws Exception {
     TicketContainer.Entry runnerTicket =
-        TicketContainer.instance.getTicketEntry("runner", Collections.singleton("runner"));
+        TestTickets.issue("runner", Collections.singleton("runner"));
     AuthenticationInfo owner = new AuthenticationInfo("owner");
     String noteId = authenticatedNotebook.createNote("/runner-no-create", owner);
     try {
@@ -1142,14 +1157,14 @@ class NotebookServerTest extends AbstractTestRestApi {
         });
     } finally {
       authenticatedNotebook.removeNote(noteId, owner);
-      TicketContainer.instance.removeTicket("runner");
+      TestTickets.revoke(runnerTicket);
     }
   }
 
   @Test
   void personalizedRunnerUsesCurrentStoredContentAndRuntimeParams() throws Exception {
     TicketContainer.Entry runnerTicket =
-        TicketContainer.instance.getTicketEntry("runner", Collections.singleton("runner"));
+        TestTickets.issue("runner", Collections.singleton("runner"));
     AuthenticationInfo owner = new AuthenticationInfo("owner");
     String noteId = authenticatedNotebook.createNote("/personalized-runner-content", owner);
     try {
@@ -1206,7 +1221,7 @@ class NotebookServerTest extends AbstractTestRestApi {
         });
     } finally {
       authenticatedNotebook.removeNote(noteId, owner);
-      TicketContainer.instance.removeTicket("runner");
+      TestTickets.revoke(runnerTicket);
     }
   }
 
@@ -1667,28 +1682,34 @@ class NotebookServerTest extends AbstractTestRestApi {
     assertTrue(actionRan[0]);
   }
 
-  private NotebookSocket createWebSocket() {
+  static NotebookSocket createWebSocket() {
     TicketContainer.Entry acceptedTicket = mock(TicketContainer.Entry.class);
     when(acceptedTicket.getPrincipal()).thenReturn("fixture-user");
     when(acceptedTicket.getTicket()).thenReturn("fixture-ticket");
     when(acceptedTicket.getRoles()).thenReturn(Collections.emptySet());
+    // Like the real socket, the fixture is bound to the ticket of the last admitted request.
+    AtomicReference<TicketContainer.Entry> boundTicket = new AtomicReference<>(acceptedTicket);
     return mock(NotebookSocket.class, invocation -> {
       String methodName = invocation.getMethod().getName();
       if ("acceptsTicket".equals(methodName)) {
         return true;
       }
+      if ("bindTicket".equals(methodName)) {
+        boundTicket.set(invocation.getArgument(0));
+        return null;
+      }
       if ("getAuthenticatedTicket".equals(methodName)) {
-        return acceptedTicket;
+        return boundTicket.get();
       }
       if ("sendIfBoundTo".equals(methodName)) {
-        if (invocation.getArgument(0) != acceptedTicket) {
+        if (invocation.getArgument(0) != boundTicket.get()) {
           return false;
         }
         ((NotebookSocket) invocation.getMock()).send((String) invocation.getArgument(1));
         return true;
       }
       if ("runIfBoundTo".equals(methodName)) {
-        if (invocation.getArgument(0) != acceptedTicket) {
+        if (invocation.getArgument(0) != boundTicket.get()) {
           return false;
         }
         ((Runnable) invocation.getArgument(1)).run();
